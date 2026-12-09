@@ -15,6 +15,45 @@ use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+#[cfg(test)]
+#[path = "distribution_tests.rs"]
+mod tests;
+
+fn verify_sha256(actual: &[u8], expected: &str) -> Result<()> {
+    let calculated = format!("sha256:{}", hex::encode(Sha256::digest(actual)));
+    if calculated != expected {
+        return Err(anyhow!(
+            "Checksum mismatch: expected {}, got {}",
+            expected,
+            calculated
+        ));
+    }
+    Ok(())
+}
+
+fn finish_blob_download(
+    mut file: File,
+    temp_path: &Path,
+    dest_path: &Path,
+    hasher: Sha256,
+    expected: &str,
+) -> Result<()> {
+    file.flush()?;
+    drop(file);
+    let calculated = format!("sha256:{}", hex::encode(hasher.finalize()));
+    if calculated != expected {
+        fs::remove_file(temp_path)
+            .with_context(|| format!("removing invalid download {}", temp_path.display()))?;
+        return Err(anyhow!(
+            "Checksum mismatch for blob: expected {}, got {}",
+            expected,
+            calculated
+        ));
+    }
+    fs::rename(temp_path, dest_path)?;
+    Ok(())
+}
+
 pub struct RegistryClient {
     client: Client,
     token: Option<String>,
@@ -1423,6 +1462,9 @@ impl RegistryClient {
             .to_string();
 
         let body_bytes = resp.bytes().await?;
+        if let Some(expected) = &reference.digest {
+            verify_sha256(&body_bytes, expected).context("verifying manifest digest")?;
+        }
 
         // Determine if this is an Index / Manifest List
         if content_type.contains("manifest.list")
@@ -1590,6 +1632,8 @@ impl RegistryClient {
                 {
                     Ok(resp) if resp.status().is_success() => {
                         let body_bytes = resp.bytes().await?.to_vec();
+                        verify_sha256(&body_bytes, &config_descriptor.digest)
+                            .context("verifying image configuration digest")?;
                         let mut config: ImageConfig = serde_json::from_slice(&body_bytes)
                             .context("Failed to parse image config JSON")?;
                         if config
@@ -1801,8 +1845,13 @@ impl RegistryClient {
                                     file.write_all(&chunk)?;
                                     hasher.update(&chunk);
                                 }
-                                file.flush()?;
-                                std::fs::rename(temp_path, dest_path)?;
+                                finish_blob_download(
+                                    file,
+                                    &temp_path,
+                                    dest_path,
+                                    hasher,
+                                    &descriptor.digest,
+                                )?;
                                 return Ok(());
                             }
                         }
@@ -1863,18 +1912,7 @@ impl RegistryClient {
                     hasher.update(&chunk);
                 }
 
-                file.flush()?;
-                let calculated_digest = format!("sha256:{}", hex::encode(hasher.finalize()));
-                if calculated_digest != descriptor.digest {
-                    let _ = std::fs::remove_file(&temp_path);
-                    return Err(anyhow!(
-                        "Checksum mismatch for blob {}: expected {}, got {}",
-                        descriptor.digest,
-                        descriptor.digest,
-                        calculated_digest
-                    ));
-                }
-                std::fs::rename(temp_path, dest_path)?;
+                finish_blob_download(file, &temp_path, dest_path, hasher, &descriptor.digest)?;
                 return Ok(());
             }
             if should_fallback && !is_primary {
