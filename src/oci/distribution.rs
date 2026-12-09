@@ -19,6 +19,19 @@ use std::path::{Path, PathBuf};
 #[path = "distribution_tests.rs"]
 mod tests;
 
+fn validate_sha256_digest(digest: &str) -> Result<()> {
+    let valid = digest.strip_prefix("sha256:").is_some_and(|hex| {
+        hex.len() == 64
+            && hex
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    });
+    if !valid {
+        return Err(anyhow!("invalid SHA-256 digest: {}", digest));
+    }
+    Ok(())
+}
+
 fn verify_sha256(actual: &[u8], expected: &str) -> Result<()> {
     let calculated = format!("sha256:{}", hex::encode(Sha256::digest(actual)));
     if calculated != expected {
@@ -1580,6 +1593,10 @@ impl RegistryClient {
             }
         }
 
+        for layer in &manifest.layers {
+            validate_sha256_digest(&layer.digest).context("validating layer digest")?;
+        }
+
         let digest = format!("sha256:{}", hex::encode(Sha256::digest(&body_bytes)));
         Ok((manifest, digest, body_bytes.to_vec()))
     }
@@ -1738,6 +1755,7 @@ impl RegistryClient {
         dest_path: &Path,
         broken_mirrors: &mut std::collections::HashSet<usize>,
     ) -> Result<()> {
+        validate_sha256_digest(&descriptor.digest).context("validating blob digest")?;
         let endpoints = resolve_registry_endpoints(&reference.registry);
         if endpoints.len() <= 1 && dest_path.exists() {
             // Verify existing cached file matches the expected SHA-256 digest

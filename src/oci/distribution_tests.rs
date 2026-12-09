@@ -81,3 +81,42 @@ fn blob_download_does_not_publish_mismatched_content() {
     finish_blob_download(file, &temp, &destination, hasher, &digest("payload")).unwrap();
     assert_eq!(fs::read(destination).unwrap(), b"payload");
 }
+
+#[tokio::test]
+async fn rejects_unsafe_layer_digest_before_touching_cached_files() {
+    const BAD_MANIFEST: &str = r#"{"schemaVersion":2,"config":{"mediaType":"application/vnd.oci.image.config.v1+json","digest":"sha256:unused","size":1},"layers":[{"mediaType":"application/vnd.oci.image.layer.v1.tar","digest":"../../outside","size":1}]}"#;
+    let app = Router::new()
+        .route("/v2/", get(|| async { "ok" }))
+        .route("/v2/test/manifests/{tag}", get(|| async { BAD_MANIFEST }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let mut client = RegistryClient::for_registry(&address.to_string());
+    client.use_http = true;
+    let reference = ImageReference {
+        registry: address.to_string(),
+        repository: "test".into(),
+        tag: "latest".into(),
+        digest: None,
+    };
+    let error = client.fetch_manifest(&reference).await.unwrap_err();
+    assert!(format!("{error:#}").contains("validating layer digest"));
+
+    let dir = tempfile::tempdir().unwrap();
+    let existing = dir.path().join("existing");
+    fs::write(&existing, b"preserve").unwrap();
+    let descriptor = Descriptor {
+        media_type: media_types::OCI_LAYER_TAR.into(),
+        digest: "../../outside".into(),
+        size: 1,
+        platform: None,
+        annotations: None,
+    };
+    let error = client
+        .download_blob_to_file(&reference, &descriptor, &existing)
+        .await
+        .unwrap_err();
+    assert!(format!("{error:#}").contains("validating blob digest"));
+    assert_eq!(fs::read(existing).unwrap(), b"preserve");
+    server.abort();
+}
