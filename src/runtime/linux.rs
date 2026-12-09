@@ -5692,6 +5692,45 @@ fn userns_mapping_mode_from_spec(spec: &Spec) -> crate::security::UsernsMappingM
     }
 }
 
+fn strict_system_paths(spec: &Spec) -> bool {
+    spec.annotations
+        .as_ref()
+        .is_some_and(|annotations| annotations.contains_key("boxr.cri.strictSystemPaths"))
+}
+
+fn protect_system_path(result: Result<()>, strict: bool) -> Result<()> {
+    if strict { result } else { Ok(()) }
+}
+
+fn mask_system_path(path: &Path) -> Result<()> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error).with_context(|| format!("reading {}", path.display())),
+    };
+    if meta.is_symlink() {
+        anyhow::bail!("cannot mask symlink {}", path.display());
+    }
+    if meta.is_dir() {
+        mount(
+            Some("tmpfs"),
+            path,
+            Some("tmpfs"),
+            MsFlags::MS_RDONLY | MsFlags::MS_NOSUID | MsFlags::MS_NODEV | MsFlags::MS_NOEXEC,
+            Some("mode=555"),
+        )
+    } else {
+        mount(
+            Some(Path::new("/dev/null")),
+            path,
+            None::<&str>,
+            MsFlags::MS_BIND,
+            None::<&str>,
+        )
+    }
+    .with_context(|| format!("masking {}", path.display()))
+}
+
 fn userns_idmapped_bind_mounts(spec: &Spec) -> bool {
     spec.annotations
         .as_ref()
@@ -6040,6 +6079,12 @@ fn run_container_child(
             .unwrap_or(&default_masked);
         for masked in masked_list {
             let target = rootfs.join(masked.trim_start_matches('/'));
+            if strict_system_paths(spec) {
+                if !masked.starts_with("/proc/") {
+                    mask_system_path(&target)?;
+                }
+                continue;
+            }
             if let Ok(meta) = fs::symlink_metadata(&target) {
                 if meta.is_dir() {
                     let _ = mount(
@@ -7691,17 +7736,24 @@ fn run_container_child(
             .unwrap_or(&default_readonly);
         for ro_p in ro_list {
             let target = Path::new(ro_p);
-            if target.exists() {
-                if mount(
+            let strict = strict_system_paths(spec);
+            let exists = if strict {
+                target.try_exists()?
+            } else {
+                target.exists()
+            };
+            if exists {
+                let bind = mount(
                     Some(target),
                     target,
                     None::<&str>,
                     MsFlags::MS_BIND | MsFlags::MS_REC,
                     None::<&str>,
-                )
-                .is_ok()
-                {
-                    let _ = mount(
+                );
+                let bound = bind.is_ok();
+                protect_system_path(bind.with_context(|| format!("binding {ro_p}")), strict)?;
+                if bound {
+                    let remount = mount(
                         None::<&str>,
                         target,
                         None::<&str>,
@@ -7712,7 +7764,9 @@ fn run_container_child(
                             | MsFlags::MS_NODEV
                             | MsFlags::MS_NOEXEC,
                         None::<&str>,
-                    );
+                    )
+                    .with_context(|| format!("making {ro_p} read-only"));
+                    protect_system_path(remount, strict)?;
                 }
             }
         }
@@ -7737,6 +7791,10 @@ fn run_container_child(
                 continue;
             }
             let target = Path::new(masked);
+            if strict_system_paths(spec) {
+                mask_system_path(target)?;
+                continue;
+            }
             if let Ok(meta) = fs::symlink_metadata(target) {
                 if meta.is_dir() {
                     let _ = mount(

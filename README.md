@@ -510,6 +510,8 @@ explicit `/sys/fs/cgroup/...` parents must already lie within it.
 Unsupported security and resource options are rejected rather than ignored.
 Kubelet's default user-namespace option does not disable Boxr's rootless
 isolation. Kubernetes-managed pod user namespaces (`hostUsers: false`) are not supported.
+CRI containers accept kubelet's standard masked and read-only system paths;
+custom system paths are rejected.
 Mount SELinux relabel requests are a no-op only when the kernel reports SELinux
 inactive; active SELinux relabeling is not yet supported.
 Container stats report actual cgroup CPU/memory/fault counters and physical writable-layer

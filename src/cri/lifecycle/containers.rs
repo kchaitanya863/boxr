@@ -197,6 +197,18 @@ impl Lifecycle {
             spec.annotations
                 .get_or_insert_with(Default::default)
                 .insert("boxr.cri.stdinOnce".into(), config.stdin_once.to_string());
+            if config
+                .linux
+                .as_ref()
+                .and_then(|linux| linux.security_context.as_ref())
+                .is_some_and(|security| {
+                    !security.masked_paths.is_empty() || !security.readonly_paths.is_empty()
+                })
+            {
+                spec.annotations
+                    .get_or_insert_with(Default::default)
+                    .insert("boxr.cri.strictSystemPaths".into(), "true".into());
+            }
             spec.save_to_bundle(&bundle)?;
             // Members use the sandbox DNS files, without reconfiguring its network namespace.
             for name in ["resolv.conf", "hosts"] {

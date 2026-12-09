@@ -117,16 +117,22 @@ pub(super) fn container_args(config: &ContainerConfig, args: &mut RunArgs) -> Re
             )?;
             args.group_add = groups(&security.supplemental_groups)?;
             validate_group_policy(security.supplemental_groups_policy)?;
-            if !security.masked_paths.is_empty()
-                || !security.readonly_paths.is_empty()
-                || security
-                    .capabilities
-                    .as_ref()
-                    .is_some_and(|caps| !caps.add_ambient_capabilities.is_empty())
+            if security
+                .capabilities
+                .as_ref()
+                .is_some_and(|caps| !caps.add_ambient_capabilities.is_empty())
             {
                 return Err(Status::unimplemented(
-                    "requested path or ambient capability configuration is unsupported",
+                    "ambient capabilities are unsupported",
                 ));
+            }
+            validate_system_paths(security)?;
+            if security
+                .masked_paths
+                .iter()
+                .any(|path| path == "/proc/asound")
+            {
+                args.security_opt.push("mask=/proc/asound".into());
             }
             profiles(
                 args,
@@ -214,6 +220,51 @@ pub(super) fn namespaces(
     if options.pid != NamespaceMode::Target as i32 && !options.target_id.is_empty() {
         return Err(Status::invalid_argument(
             "namespace target requires TARGET PID mode",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_system_paths(security: &LinuxContainerSecurityContext) -> Result<(), Status> {
+    const MASKED: &[&str] = &[
+        "/proc/acpi",
+        "/proc/asound",
+        "/proc/interrupts",
+        "/proc/kcore",
+        "/proc/keys",
+        "/proc/latency_stats",
+        "/proc/sched_debug",
+        "/proc/scsi",
+        "/proc/timer_list",
+        "/proc/timer_stats",
+        "/sys/devices/virtual/powercap",
+        "/sys/firmware",
+    ];
+    const READ_ONLY: &[&str] = &[
+        "/proc/asound",
+        "/proc/bus",
+        "/proc/fs",
+        "/proc/irq",
+        "/proc/sys",
+        "/proc/sysrq-trigger",
+    ];
+    if security.masked_paths.iter().any(|path| {
+        !MASKED.contains(&path.as_str())
+            && !path
+                .strip_prefix("/sys/devices/system/cpu/cpu")
+                .and_then(|tail| tail.strip_suffix("/thermal_throttle"))
+                .is_some_and(|cpu| {
+                    !cpu.is_empty()
+                        && cpu.bytes().all(|byte| byte.is_ascii_digit())
+                        && Path::new(path).exists()
+                })
+    }) || security
+        .readonly_paths
+        .iter()
+        .any(|path| !READ_ONLY.contains(&path.as_str()))
+    {
+        return Err(Status::unimplemented(
+            "custom system path protections are unsupported",
         ));
     }
     Ok(())
@@ -336,6 +387,21 @@ fn profiles(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn kubelet_system_paths_do_not_allow_arbitrary_mount_targets() {
+        let mut security = LinuxContainerSecurityContext {
+            masked_paths: vec!["/proc/asound".into(), "/sys/firmware".into()],
+            readonly_paths: vec!["/proc/sys".into()],
+            ..Default::default()
+        };
+        assert!(validate_system_paths(&security).is_ok());
+        security.masked_paths.push("/proc/../etc".into());
+        assert!(validate_system_paths(&security).is_err());
+        security.masked_paths.pop();
+        security.readonly_paths.push("/etc".into());
+        assert!(validate_system_paths(&security).is_err());
+    }
 
     #[test]
     fn kubelet_default_does_not_enable_kubernetes_managed_user_namespaces() {
