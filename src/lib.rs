@@ -40,6 +40,8 @@ pub mod cgroups;
 pub mod cli;
 pub mod completions;
 pub mod compose;
+#[cfg(unix)]
+pub mod cri;
 pub mod daemon;
 pub mod events;
 pub mod farm;
@@ -1606,6 +1608,18 @@ pub async fn run_cli(cli: Cli) -> Result<i32> {
         Commands::Daemon(args) => {
             daemon::start_daemon(args.socket.as_deref()).await?;
             Ok(0)
+        }
+        Commands::Cri(args) => {
+            #[cfg(target_os = "linux")]
+            {
+                cri::serve(&args.socket).await?;
+                Ok(0)
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                let _ = args;
+                anyhow::bail!("CRI is only supported on Linux")
+            }
         }
         Commands::Builder(args) => match args.command {
             BuilderAction::Prune(_) => {

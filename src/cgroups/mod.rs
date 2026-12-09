@@ -4,6 +4,9 @@ use anyhow::{Context, Result};
 use std::fs;
 use std::path::PathBuf;
 
+mod strict;
+pub use strict::StrictResourceUpdate;
+
 #[derive(Debug, Clone, Default)]
 pub struct ResourceLimits {
     pub memory_max_bytes: Option<i64>,

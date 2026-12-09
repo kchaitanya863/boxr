@@ -1,7 +1,7 @@
 use crate::oci::image::ImageConfig;
 use crate::oci::reference::ImageReference;
 use crate::storage::boxr_home;
-use anyhow::{Result, anyhow};
+use anyhow::{Context, Result, anyhow};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -348,6 +348,23 @@ impl ImageStore {
             Ok(self.load_unlocked().images)
         })
         .unwrap_or_default()
+    }
+
+    /// Read the primary image index, reporting corrupt or inaccessible data.
+    pub fn list_primary_checked(&self) -> Result<Vec<ImageRecord>> {
+        crate::storage::index_lock::with_index_lock(&self.index_file, || {
+            let content = match fs::read_to_string(&self.index_file) {
+                Ok(content) => content,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+                Err(error) => {
+                    return Err(error)
+                        .with_context(|| format!("reading {}", self.index_file.display()));
+                }
+            };
+            let data: ImageStoreData = serde_json::from_str(&content)
+                .with_context(|| format!("parsing {}", self.index_file.display()))?;
+            Ok(data.images)
+        })
     }
 
     pub fn find(&self, query: &str) -> Option<ImageRecord> {

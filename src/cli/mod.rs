@@ -1216,6 +1216,9 @@ pub enum Commands {
     /// Start the Boxr daemon process
     Daemon(DaemonArgs),
 
+    /// Start the experimental Linux CRI endpoint
+    Cri(CriArgs),
+
     /// List containers
     Ps(PsArgs),
 

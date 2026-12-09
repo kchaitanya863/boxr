@@ -180,7 +180,7 @@ Install precompiled `boxr` binaries, shell completions, and environment PATH con
   curl -fsSL https://raw.githubusercontent.com/kchaitanya863/boxr/main/install.sh | sh
 
   # Install a specific version:
-  curl -fsSL https://raw.githubusercontent.com/kchaitanya863/boxr/main/install.sh | sh -s -- -v 0.1.68
+  curl -fsSL https://raw.githubusercontent.com/kchaitanya863/boxr/main/install.sh | sh -s -- -v 0.1.74
   ```
 
 - **Windows PowerShell**:
@@ -189,7 +189,7 @@ Install precompiled `boxr` binaries, shell completions, and environment PATH con
   irm https://raw.githubusercontent.com/kchaitanya863/boxr/main/install.ps1 | iex
 
   # Install a specific version:
-  $env:VERSION="0.1.68"; irm https://raw.githubusercontent.com/kchaitanya863/boxr/main/install.ps1 | iex
+  $env:VERSION="0.1.74"; irm https://raw.githubusercontent.com/kchaitanya863/boxr/main/install.ps1 | iex
   ```
 
 #### Homebrew (macOS & Linux)
@@ -207,28 +207,28 @@ brew services start boxr
 
 #### Debian / Ubuntu (`.deb`)
 
-Download and install the native `.deb` package from the [latest release](https://github.com/kchaitanya863/homebrew-tap/releases):
+Download and install the native `.deb` package. These examples pin [Boxr v0.1.74](https://github.com/kchaitanya863/boxr/releases/tag/v0.1.74):
 
 ```bash
 # x86_64 / amd64:
-curl -fsSLO https://github.com/kchaitanya863/homebrew-tap/releases/latest/download/boxr_0.1.68_amd64.deb
-sudo dpkg -i boxr_*_amd64.deb
+curl -fsSLO https://github.com/kchaitanya863/boxr/releases/download/v0.1.74/boxr_0.1.74_amd64.deb
+sudo dpkg -i boxr_0.1.74_amd64.deb
 
 # ARM64 / aarch64:
-curl -fsSLO https://github.com/kchaitanya863/homebrew-tap/releases/latest/download/boxr_0.1.68_arm64.deb
-sudo dpkg -i boxr_*_arm64.deb
+curl -fsSLO https://github.com/kchaitanya863/boxr/releases/download/v0.1.74/boxr_0.1.74_arm64.deb
+sudo dpkg -i boxr_0.1.74_arm64.deb
 ```
 
 #### Fedora / RHEL / CentOS (`.rpm` / YUM / DNF)
 
-Download and install the native `.rpm` package from the [latest release](https://github.com/kchaitanya863/homebrew-tap/releases):
+Install the native `.rpm` package from the same pinned release:
 
 ```bash
-# Install via dnf or rpm:
-sudo dnf install https://github.com/kchaitanya863/homebrew-tap/releases/latest/download/boxr-0.1.68-1.x86_64.rpm
+# x86_64:
+sudo dnf install https://github.com/kchaitanya863/boxr/releases/download/v0.1.74/boxr-0.1.74-1.x86_64.rpm
 
-# Or via rpm directly:
-sudo rpm -ivh boxr-*.rpm
+# ARM64 / aarch64:
+sudo dnf install https://github.com/kchaitanya863/boxr/releases/download/v0.1.74/boxr-0.1.74-1.aarch64.rpm
 ```
 
 #### Windows (Chocolatey & Winget)
@@ -239,10 +239,10 @@ Install via Chocolatey:
 choco install boxr
 ```
 
-Or extract the precompiled Windows `.zip` package from the [latest release](https://github.com/kchaitanya863/homebrew-tap/releases):
+Or extract the precompiled Windows `.zip` package from the [latest release](https://github.com/kchaitanya863/boxr/releases/latest):
 
 ```powershell
-Invoke-WebRequest -Uri https://github.com/kchaitanya863/homebrew-tap/releases/latest/download/boxr-windows-x86_64.zip -OutFile boxr.zip
+Invoke-WebRequest -Uri https://github.com/kchaitanya863/boxr/releases/latest/download/boxr-windows-x86_64.zip -OutFile boxr.zip
 Expand-Archive boxr.zip -DestinationPath C:\ProgramData\boxr
 [Environment]::SetEnvironmentVariable("Path", $env:Path + ";C:\ProgramData\boxr\bin", "Machine")
 ```
@@ -488,6 +488,18 @@ boxr service status
 boxr service stop
 boxr service uninstall
 ```
+
+### Experimental CRI endpoint (Linux)
+
+`boxr cri --socket PATH` exposes the CRI v1 gRPC services on a Unix socket.
+Version, not-ready status, and image list/status from the primary local image
+index are implemented; alternate image stores are not included. Sandbox,
+container, image pull/removal, streaming, and stats operations return
+`UNIMPLEMENTED`. It cannot run Kubernetes workloads or pass CRI conformance yet.
+The default socket is `/run/boxr/cri.sock`;
+its parent directory must already exist, be owned by the current user, and be
+inaccessible to group and others. Existing socket paths are never replaced: remove
+a stale socket explicitly after stopping its owner.
 
 ### Stats & Events Monitoring
 

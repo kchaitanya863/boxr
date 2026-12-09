@@ -9,6 +9,14 @@ pub struct DaemonArgs {
 
 #[derive(Args, Debug)]
 #[command(help_template = crate::cli::PODMAN_LEAF_HELP)]
+pub struct CriArgs {
+    /// Path to the CRI Unix socket
+    #[arg(long, default_value = "/run/boxr/cri.sock")]
+    pub socket: std::path::PathBuf,
+}
+
+#[derive(Args, Debug)]
+#[command(help_template = crate::cli::PODMAN_LEAF_HELP)]
 pub struct SpecArgs {
     /// Path to bundle directory where config.json should be created (default: current directory)
     #[arg(short = 'b', long = "bundle")]

@@ -5,6 +5,9 @@ use std::path::PathBuf;
 use std::thread;
 use std::time::Duration;
 
+mod strict;
+pub use strict::{CgroupV2Stats, read_cgroup_v2_stats};
+
 #[derive(Debug, Clone)]
 pub struct ContainerStats {
     pub id: String,

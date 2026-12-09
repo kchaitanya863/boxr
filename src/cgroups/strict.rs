@@ -1,0 +1,183 @@
+use super::CgroupV2Manager;
+use anyhow::{Context, Result, bail};
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::Path;
+
+/// Resource values for an existing cgroup v2. `None` leaves the value unchanged;
+/// `-1` removes a memory or CPU quota limit.
+#[derive(Debug, Default)]
+pub struct StrictResourceUpdate {
+    pub memory_max_bytes: Option<i64>,
+    pub cpu_quota_us: Option<i64>,
+    pub cpu_period_us: Option<u64>,
+}
+
+impl CgroupV2Manager {
+    /// Apply requested values without creating cgroups or modifying their parents.
+    ///
+    /// Kernel writes are not transactional: a later write can fail after an
+    /// earlier one succeeded. Callers must propagate the error.
+    pub fn apply_v2_limits_strict(&self, update: &StrictResourceUpdate) -> Result<()> {
+        let path = self.cgroup_path();
+        if !path.is_dir() {
+            bail!("cgroup does not exist: {}", path.display());
+        }
+        if update.memory_max_bytes.is_some_and(|v| v == 0 || v < -1) {
+            bail!("memory limit must be positive or -1");
+        }
+        if update.cpu_quota_us.is_some_and(|v| v == 0 || v < -1) {
+            bail!("CPU quota must be positive or -1");
+        }
+        if update
+            .cpu_period_us
+            .is_some_and(|v| !(1_000..=1_000_000).contains(&v))
+        {
+            bail!("CPU period must be between 1000 and 1000000 microseconds");
+        }
+
+        let cpu = if update.cpu_quota_us.is_some() || update.cpu_period_us.is_some() {
+            let current = fs::read_to_string(path.join("cpu.max"))
+                .with_context(|| format!("reading {}/cpu.max", path.display()))?;
+            let mut fields = current.split_whitespace();
+            let quota = fields.next().context("missing CPU quota in cpu.max")?;
+            let period = fields.next().context("missing CPU period in cpu.max")?;
+            if fields.next().is_some()
+                || (quota != "max" && quota.parse::<u64>().is_err())
+                || period.parse::<u64>().is_err()
+            {
+                bail!("invalid cpu.max in {}", path.display());
+            }
+            let quota = match update.cpu_quota_us {
+                Some(-1) => "max".to_string(),
+                Some(value) => value.to_string(),
+                None => quota.to_string(),
+            };
+            let period = update
+                .cpu_period_us
+                .map_or_else(|| period.to_string(), |value| value.to_string());
+            Some(format!("{quota} {period}"))
+        } else {
+            None
+        };
+        if let Some(memory) = update.memory_max_bytes {
+            let value = if memory == -1 {
+                "max".to_string()
+            } else {
+                memory.to_string()
+            };
+            write_existing(&path.join("memory.max"), &value)?;
+        }
+        if let Some(cpu) = cpu {
+            write_existing(&path.join("cpu.max"), &cpu)?;
+        }
+        Ok(())
+    }
+}
+
+fn write_existing(path: &Path, value: &str) -> Result<()> {
+    let mut file = OpenOptions::new()
+        .write(true)
+        .truncate(true)
+        .open(path)
+        .with_context(|| format!("opening {}", path.display()))?;
+    file.write_all(value.as_bytes())
+        .with_context(|| format!("writing {}", path.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn updates_values_and_preserves_unspecified_cpu_field() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("memory.max"), "max").unwrap();
+        fs::write(dir.path().join("cpu.max"), "20000 100000").unwrap();
+        let manager = CgroupV2Manager::from_path(dir.path().to_path_buf());
+        manager
+            .apply_v2_limits_strict(&StrictResourceUpdate {
+                memory_max_bytes: Some(4096),
+                cpu_quota_us: Some(-1),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(
+            fs::read_to_string(dir.path().join("memory.max")).unwrap(),
+            "4096"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.path().join("cpu.max")).unwrap(),
+            "max 100000"
+        );
+        manager
+            .apply_v2_limits_strict(&StrictResourceUpdate {
+                cpu_period_us: Some(200000),
+                memory_max_bytes: Some(-1),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(
+            fs::read_to_string(dir.path().join("memory.max")).unwrap(),
+            "max"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.path().join("cpu.max")).unwrap(),
+            "max 200000"
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_request_before_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let memory = dir.path().join("memory.max");
+        fs::write(&memory, "8192").unwrap();
+        let manager = CgroupV2Manager::from_path(dir.path().to_path_buf());
+        assert!(
+            manager
+                .apply_v2_limits_strict(&StrictResourceUpdate {
+                    memory_max_bytes: Some(4096),
+                    cpu_period_us: Some(999),
+                    ..Default::default()
+                })
+                .is_err()
+        );
+        assert_eq!(fs::read_to_string(memory).unwrap(), "8192");
+    }
+
+    #[test]
+    fn rejects_missing_cgroup_or_control_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = CgroupV2Manager::from_path(dir.path().join("absent"));
+        assert!(
+            manager
+                .apply_v2_limits_strict(&StrictResourceUpdate::default())
+                .is_err()
+        );
+        let manager = CgroupV2Manager::from_path(dir.path().to_path_buf());
+        assert!(
+            manager
+                .apply_v2_limits_strict(&StrictResourceUpdate {
+                    memory_max_bytes: Some(4096),
+                    ..Default::default()
+                })
+                .is_err()
+        );
+        assert!(!dir.path().join("memory.max").exists());
+    }
+
+    #[test]
+    fn rejects_malformed_existing_cpu_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("cpu.max"), "broken").unwrap();
+        let manager = CgroupV2Manager::from_path(dir.path().to_path_buf());
+        assert!(
+            manager
+                .apply_v2_limits_strict(&StrictResourceUpdate {
+                    cpu_quota_us: Some(50000),
+                    ..Default::default()
+                })
+                .is_err()
+        );
+    }
+}
