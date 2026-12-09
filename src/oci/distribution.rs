@@ -4,7 +4,7 @@ use crate::oci::image::{
 };
 use crate::oci::reference::ImageReference;
 use crate::storage::ImageRecord;
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, bail};
 use futures_util::StreamExt;
 use indicatif::{ProgressBar, ProgressStyle};
 use reqwest::Client;
@@ -71,6 +71,9 @@ pub struct RegistryClient {
     client: Client,
     token: Option<String>,
     basic_auth: Option<String>,
+    request_credentials: Option<Option<(String, String)>>,
+    request_identity_token: Option<String>,
+    explicit_registry_token: bool,
     use_http: bool,
     pub last_list_digest: Option<String>,
 }
@@ -135,8 +138,11 @@ fn registry_connect_host(registry: &str) -> &str {
     registry
 }
 
-fn build_registry_http_client(registry_for_resolve: Option<&str>) -> Client {
-    let opts = crate::oci::registry_options::registry_options_snapshot();
+fn build_registry_http_client(
+    registry_for_resolve: Option<&str>,
+    opts: &crate::oci::registry_options::RegistryOptions,
+    discover_cert_dir: bool,
+) -> Client {
     let mut builder = Client::builder().user_agent("boxr/0.1.0").no_proxy();
     if let Some(reg) = registry_for_resolve {
         if let Some(port) = reg.strip_prefix("localhost:") {
@@ -146,7 +152,7 @@ fn build_registry_http_client(registry_for_resolve: Option<&str>) -> Client {
         }
     }
     let mut effective_cert_dir = opts.cert_dir.clone();
-    if effective_cert_dir.is_none() {
+    if effective_cert_dir.is_none() && discover_cert_dir {
         if let Some(reg) = registry_for_resolve {
             let host_only = reg
                 .trim()
@@ -449,6 +455,46 @@ impl RegistryClient {
     }
 
     pub fn for_registry(registry: &str) -> Self {
+        Self::new_for_registry(registry, None)
+    }
+
+    /// Create an isolated client for a single request; no process-global or
+    /// credential-store credentials are used.
+    pub fn for_request(registry: &str, credentials: Option<(String, String)>) -> Self {
+        Self::new_for_registry(registry, Some(credentials))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn use_test_http(&mut self) {
+        self.use_http = true;
+    }
+
+    pub fn set_request_registry_token(&mut self, token: String) -> Result<()> {
+        if self.request_credentials.is_none() {
+            return Err(anyhow!(
+                "registry token requires an isolated request client"
+            ));
+        }
+        HeaderValue::from_str(&format!("Bearer {token}")).context("invalid registry token")?;
+        self.token = Some(token);
+        self.explicit_registry_token = true;
+        Ok(())
+    }
+
+    pub fn set_request_identity_token(&mut self, token: String) -> Result<()> {
+        if self.request_credentials.is_none() || token.is_empty() {
+            return Err(anyhow!(
+                "identity token requires an isolated request client"
+            ));
+        }
+        self.request_identity_token = Some(token);
+        Ok(())
+    }
+
+    fn new_for_registry(
+        registry: &str,
+        request_credentials: Option<Option<(String, String)>>,
+    ) -> Self {
         let resolve = if registry.is_empty() {
             None
         } else {
@@ -456,10 +502,18 @@ impl RegistryClient {
         };
         let endpoints = resolve_registry_endpoints(registry);
         let insecure = endpoints.first().is_some_and(|e| e.insecure);
+        let opts = if request_credentials.is_some() {
+            Default::default()
+        } else {
+            crate::oci::registry_options::registry_options_snapshot()
+        };
         Self {
-            client: build_registry_http_client(resolve),
+            client: build_registry_http_client(resolve, &opts, request_credentials.is_none()),
             token: None,
             basic_auth: None,
+            request_credentials,
+            request_identity_token: None,
+            explicit_registry_token: false,
             use_http: insecure,
             last_list_digest: None,
         }
@@ -469,8 +523,19 @@ impl RegistryClient {
         if self.use_http { "http" } else { "https" }
     }
 
-    fn allow_http_fallback() -> bool {
-        let opts = crate::oci::registry_options::registry_options_snapshot();
+    fn options(&self) -> crate::oci::registry_options::RegistryOptions {
+        if self.request_credentials.is_some() {
+            Default::default()
+        } else {
+            crate::oci::registry_options::registry_options_snapshot()
+        }
+    }
+
+    fn allow_http_fallback(&self) -> bool {
+        if self.request_credentials.is_some() {
+            return false;
+        }
+        let opts = self.options();
         if opts.tls_verify == Some(false) {
             return true;
         }
@@ -484,12 +549,18 @@ impl RegistryClient {
         false
     }
     fn inline_credentials(&self) -> Option<(String, String)> {
-        crate::oci::registry_options::registry_options_snapshot().inline_creds
+        match &self.request_credentials {
+            Some(credentials) => credentials.clone(),
+            None => self.options().inline_creds,
+        }
     }
 
     fn store_credentials(&self, reference: &ImageReference) -> Option<(String, String)> {
         if let Some(c) = self.inline_credentials() {
             return Some(c);
+        }
+        if self.request_credentials.is_some() {
+            return None;
         }
         crate::auth::CredentialStore::new()
             .get_credentials_for_ref(&reference.registry, &reference.repository)
@@ -502,7 +573,7 @@ impl RegistryClient {
             .trim_start_matches("http://")
             .trim_end_matches('/');
         let host_only = clean.split('/').next().unwrap_or(clean);
-        let opts = crate::oci::registry_options::registry_options_snapshot();
+        let opts = self.options();
         check_tls_details_handshake(host_only, opts.cert_dir.is_some())?;
         let ping_url = format!("https://{}/v2/", registry_connect_host(host_only));
         let encoded = crate::auth::custom_base64_encode(&format!("{}:{}", username, password));
@@ -512,7 +583,7 @@ impl RegistryClient {
         }
         let resp = match req.send().await {
             Ok(r) => r,
-            Err(_) if Self::allow_http_fallback() => {
+            Err(_) if self.allow_http_fallback() => {
                 let http_url = format!("http://{}/v2/", registry_connect_host(host_only));
                 let mut hreq = self.client.get(&http_url);
                 if let Ok(val) = HeaderValue::from_str(&format!("Basic {}", encoded)) {
@@ -558,9 +629,13 @@ impl RegistryClient {
             .trim_start_matches("https://")
             .trim_start_matches("http://")
             .trim_end_matches('/');
-        let creds = self
-            .inline_credentials()
-            .or_else(|| crate::auth::CredentialStore::new().get_credentials(clean));
+        let creds = self.inline_credentials().or_else(|| {
+            if self.request_credentials.is_none() {
+                crate::auth::CredentialStore::new().get_credentials(clean)
+            } else {
+                None
+            }
+        });
         let url = format!("https://{}/v2/_catalog", registry_connect_host(clean));
         let mut req = self.client.get(&url);
         if let Some((u, p)) = &creds {
@@ -597,8 +672,10 @@ impl RegistryClient {
     /// Authenticate against registry if needed (e.g. Docker Hub auth token or private registry).
     pub async fn authenticate(&mut self, reference: &ImageReference) -> Result<()> {
         let creds = self.store_credentials(reference);
-        let opts = crate::oci::registry_options::registry_options_snapshot();
-        check_tls_details_handshake(&reference.registry, opts.cert_dir.is_some())?;
+        let opts = self.options();
+        if self.request_credentials.is_none() {
+            check_tls_details_handshake(&reference.registry, opts.cert_dir.is_some())?;
+        }
 
         let endpoints = resolve_registry_endpoints(&reference.registry);
         let primary_host = endpoints
@@ -612,7 +689,13 @@ impl RegistryClient {
             self.scheme(),
             registry_connect_host(primary_host)
         );
-        let resp = match self.client.get(&ping_url).send().await {
+        let resp = match self
+            .client
+            .get(&ping_url)
+            .headers(self.auth_headers())
+            .send()
+            .await
+        {
             Ok(r) => r,
             Err(e) => {
                 use std::error::Error;
@@ -625,7 +708,7 @@ impl RegistryClient {
                 if !self.use_http
                     && (opts.tls_verify == Some(false)
                         || is_insecure_ep
-                        || Self::allow_http_fallback())
+                        || self.allow_http_fallback())
                 {
                     let http_ping = format!("http://{}/v2/", registry_connect_host(primary_host));
                     if let Ok(r) = self.client.get(&http_ping).send().await {
@@ -663,8 +746,22 @@ impl RegistryClient {
         };
 
         if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
+            if self.explicit_registry_token {
+                return Err(anyhow!(
+                    "{}/{}: registry token rejected",
+                    reference.registry,
+                    reference.repository
+                ));
+            }
             if let Some(auth_header) = resp.headers().get("www-authenticate") {
                 let auth_str = auth_header.to_str()?;
+                if let Some(identity_token) = &self.request_identity_token {
+                    self.token = Some(
+                        self.exchange_identity_token(auth_str, reference, identity_token)
+                            .await?,
+                    );
+                    return Ok(());
+                }
                 if auth_str.starts_with("Basic ") {
                     if let Some((u, p)) = &creds {
                         let encoded = crate::auth::custom_base64_encode(&format!("{}:{}", u, p));
@@ -697,8 +794,9 @@ impl RegistryClient {
                     .fetch_bearer_token(auth_str, reference, creds.as_ref())
                     .await?;
                 if token.is_none() && creds.is_some() {
-                    if reference.registry == "docker.io"
-                        || reference.registry.ends_with(".docker.io")
+                    if self.request_credentials.is_none()
+                        && (reference.registry == "docker.io"
+                            || reference.registry.ends_with(".docker.io"))
                     {
                         self.basic_auth = None;
                         self.token = self.fetch_bearer_token(auth_str, reference, None).await?;
@@ -740,7 +838,17 @@ impl RegistryClient {
                 ));
             }
         } else if resp.status().is_success() {
+            if self.request_credentials.is_some() {
+                if let Some((user, password)) = &creds {
+                    self.basic_auth = Some(crate::auth::custom_base64_encode(&format!(
+                        "{}:{}",
+                        user, password
+                    )));
+                }
+            }
             return Ok(());
+        } else if self.request_credentials.is_some() {
+            bail!("registry ping failed: {}", resp.status());
         }
 
         if let Some((u, p)) = &creds {
@@ -786,6 +894,55 @@ impl RegistryClient {
             .await
     }
 
+    async fn exchange_identity_token(
+        &self,
+        auth_header: &str,
+        reference: &ImageReference,
+        identity_token: &str,
+    ) -> Result<String> {
+        let parameters = auth_header
+            .strip_prefix("Bearer ")
+            .context("registry did not offer bearer authentication")?;
+        let mut realm = None;
+        let mut service = None;
+        for part in parameters.split(',') {
+            if let Some((key, value)) = part.trim().split_once('=') {
+                match key {
+                    "realm" => realm = Some(value.trim_matches('"')),
+                    "service" => service = Some(value.trim_matches('"')),
+                    _ => {}
+                }
+            }
+        }
+        let realm = reqwest::Url::parse(realm.context("bearer challenge has no realm")?)?;
+        if realm.scheme() != "https" && !(self.use_http && realm.scheme() == "http") {
+            bail!("identity token exchange requires HTTPS");
+        }
+        let scope = format!("repository:{}:pull", reference.repository);
+        let mut form = vec![
+            ("grant_type", "refresh_token"),
+            ("refresh_token", identity_token),
+            ("scope", scope.as_str()),
+        ];
+        if let Some(service) = service {
+            form.push(("service", service));
+        }
+        let response = self.client.post(realm).form(&form).send().await?;
+        if !response.status().is_success() {
+            bail!("identity token exchange failed: {}", response.status());
+        }
+        let data: serde_json::Value = response.json().await?;
+        let token = data
+            .get("token")
+            .or_else(|| data.get("access_token"))
+            .and_then(|value| value.as_str())
+            .filter(|value| !value.is_empty())
+            .context("identity token exchange returned no access token")?;
+        HeaderValue::from_str(&format!("Bearer {token}"))
+            .context("invalid registry access token")?;
+        Ok(token.to_owned())
+    }
+
     async fn request_bearer_token(
         &self,
         realm: &str,
@@ -794,6 +951,12 @@ impl RegistryClient {
         creds: Option<&(String, String)>,
         scope_action: &str,
     ) -> Result<Option<String>> {
+        if self.request_credentials.is_some() && creds.is_some() {
+            let realm_url = reqwest::Url::parse(realm)?;
+            if realm_url.scheme() != "https" && !(self.use_http && realm_url.scheme() == "http") {
+                bail!("registry credential exchange requires HTTPS");
+            }
+        }
         let mut url = format!(
             "{}?scope=repository:{}:{}",
             realm, reference.repository, scope_action
@@ -807,7 +970,10 @@ impl RegistryClient {
             req = req.basic_auth(u, Some(p));
         }
         let resp = req.send().await?;
-        if resp.status() == reqwest::StatusCode::UNAUTHORIZED && creds.is_some() {
+        if resp.status() == reqwest::StatusCode::UNAUTHORIZED
+            && creds.is_some()
+            && self.request_credentials.is_none()
+        {
             // Stale credentials: retry anonymously (Docker Hub allows anonymous pull tokens)
             let resp = self.client.get(&url).send().await?;
             if !resp.status().is_success() {
@@ -843,7 +1009,7 @@ impl RegistryClient {
 
     /// Authenticate for push operations (pull,push scope).
     pub async fn authenticate_push(&mut self, reference: &ImageReference) -> Result<()> {
-        let opts = crate::oci::registry_options::registry_options_snapshot();
+        let opts = self.options();
         check_tls_details_handshake(&reference.registry, opts.cert_dir.is_some())?;
         let creds = self.store_credentials(reference);
         if let Some((u, p)) = &creds {
@@ -856,7 +1022,7 @@ impl RegistryClient {
             self.scheme(),
             registry_connect_host(&reference.registry)
         );
-        let opts = crate::oci::registry_options::registry_options_snapshot();
+        let opts = self.options();
         let mut req = self.client.get(&ping_url);
         if let Some(auth) = &self.basic_auth {
             if let Ok(val) = HeaderValue::from_str(&format!("Basic {}", auth)) {
@@ -873,7 +1039,7 @@ impl RegistryClient {
                     detail.push_str(&format!("; {s}"));
                     src = s.source();
                 }
-                if !self.use_http && (opts.tls_verify == Some(false) || Self::allow_http_fallback())
+                if !self.use_http && (opts.tls_verify == Some(false) || self.allow_http_fallback())
                 {
                     let http_ping =
                         format!("http://{}/v2/", registry_connect_host(&reference.registry));
@@ -1073,7 +1239,7 @@ impl RegistryClient {
         let layers_dir = crate::storage::boxr_home().join("layers");
         let _ = fs::create_dir_all(&layers_dir);
 
-        let opts = crate::oci::registry_options::registry_options_snapshot();
+        let opts = self.options();
         let is_encrypt = std::env::var_os("BOXR_PUSH_ENCRYPT").is_some();
         let req_comp = std::env::var("BOXR_PUSH_COMPRESSION_FORMAT")
             .ok()

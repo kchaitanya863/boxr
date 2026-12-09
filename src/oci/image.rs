@@ -7,6 +7,8 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use tar::Archive;
 
+mod whiteouts;
+
 /// Known OCI and Docker media types
 #[allow(dead_code)]
 pub mod media_types {
@@ -357,8 +359,20 @@ impl ImageConfig {
 /// - `.wh..wh..opq`: Opaque whiteout, marks parent directory as opaque (clears existing entries in destination)
 /// - `.wh.<name>`: Explicit whiteout, indicates that `<name>` in the same directory should be removed.
 pub fn unpack_layer(layer_archive_path: &Path, target_dir: &Path) -> Result<()> {
+    unpack_layer_impl(layer_archive_path, target_dir, false)
+}
+
+pub fn unpack_layer_strict(layer_archive_path: &Path, target_dir: &Path) -> Result<()> {
+    unpack_layer_impl(layer_archive_path, target_dir, true)
+}
+
+fn unpack_layer_impl(layer_archive_path: &Path, target_dir: &Path, strict: bool) -> Result<()> {
     fs::create_dir_all(target_dir)
         .with_context(|| format!("Failed to create target rootfs directory: {:?}", target_dir))?;
+
+    if strict {
+        whiteouts::apply(layer_archive_path, target_dir)?;
+    }
 
     let file = File::open(layer_archive_path)
         .with_context(|| format!("Failed to open layer archive: {:?}", layer_archive_path))?;
@@ -367,7 +381,11 @@ pub fn unpack_layer(layer_archive_path: &Path, target_dir: &Path) -> Result<()> 
     let mut header = [0u8; 9];
     let mut reader: Box<dyn Read> = {
         let mut f = File::open(layer_archive_path)?;
-        let n = f.read(&mut header).unwrap_or(0);
+        let n = if strict {
+            f.read(&mut header)?
+        } else {
+            f.read(&mut header).unwrap_or(0)
+        };
         if n >= 2 && header[0] == 0x1f && header[1] == 0x8b {
             Box::new(GzDecoder::new(file))
         } else if n >= 4 && header[0..4] == [0x28, 0xb5, 0x2f, 0xfd] {
@@ -383,9 +401,13 @@ pub fn unpack_layer(layer_archive_path: &Path, target_dir: &Path) -> Result<()> 
             {
                 if out.status.success() {
                     Box::new(std::io::Cursor::new(out.stdout))
+                } else if strict {
+                    return Err(anyhow!("failed to decompress zstd layer"));
                 } else {
                     return Ok(());
                 }
+            } else if strict {
+                return Err(anyhow!("zstd decompressor is unavailable"));
             } else {
                 return Ok(());
             }
@@ -398,6 +420,8 @@ pub fn unpack_layer(layer_archive_path: &Path, target_dir: &Path) -> Result<()> 
     // Don't unpack entries that match whiteout markers directly as regular files
     let mut pending_whiteouts: Vec<PathBuf> = Vec::new();
     let canon_target = target_dir.canonicalize()?;
+    #[cfg(unix)]
+    let mut changed_directories = std::collections::BTreeMap::new();
 
     for entry_result in archive.entries()? {
         let mut entry = entry_result?;
@@ -423,6 +447,10 @@ pub fn unpack_layer(layer_archive_path: &Path, target_dir: &Path) -> Result<()> 
             .and_then(|s| s.to_str())
             .unwrap_or("");
 
+        if strict && file_name.starts_with(".wh.") {
+            continue;
+        }
+
         if file_name == ".wh..wh..opq" {
             // Opaque whiteout: clear previous content in this directory
             if let Some(parent) = entry_path.parent() {
@@ -437,10 +465,13 @@ pub fn unpack_layer(layer_archive_path: &Path, target_dir: &Path) -> Result<()> 
                     }
                     for dir_entry in fs::read_dir(&dest_parent)? {
                         let path = dir_entry?.path();
-                        if path.is_dir() {
-                            let _ = fs::remove_dir_all(&path);
+                        let result = if path.is_dir() {
+                            fs::remove_dir_all(&path)
                         } else {
-                            let _ = fs::remove_file(&path);
+                            fs::remove_file(&path)
+                        };
+                        if strict {
+                            result.with_context(|| format!("removing {}", path.display()))?;
                         }
                     }
                 }
@@ -529,6 +560,12 @@ pub fn unpack_layer(layer_archive_path: &Path, target_dir: &Path) -> Result<()> 
             if parent.exists() {
                 let canon_parent = parent.canonicalize()?;
                 if !canon_parent.starts_with(&canon_target) {
+                    if strict {
+                        return Err(anyhow!(
+                            "Tar-slip path traversal rejected in layer: ancestor {:?} resolves outside target directory",
+                            parent
+                        ));
+                    }
                     if let Ok(meta) = fs::symlink_metadata(parent) {
                         if meta.file_type().is_symlink() {
                             return Err(anyhow!(
@@ -553,8 +590,18 @@ pub fn unpack_layer(layer_archive_path: &Path, target_dir: &Path) -> Result<()> 
                     let mut perms = meta.permissions();
                     let mode = perms.mode();
                     if mode & 0o700 != 0o700 {
+                        if strict {
+                            changed_directories
+                                .entry(p.to_path_buf())
+                                .or_insert_with(|| perms.clone());
+                        }
                         perms.set_mode(mode | 0o700);
-                        let _ = fs::set_permissions(p, perms);
+                        let result = fs::set_permissions(p, perms);
+                        if strict {
+                            result.with_context(|| {
+                                format!("setting permissions on {}", p.display())
+                            })?;
+                        }
                     }
                 }
             }
@@ -562,14 +609,22 @@ pub fn unpack_layer(layer_archive_path: &Path, target_dir: &Path) -> Result<()> 
 
         // Unpack entry safely
         let _is_dir = entry.header().entry_type().is_dir();
-        if let Err(e) = entry.unpack_in(target_dir) {
-            // On non-root platforms (like macOS), some chown/mknod operations in tar might fail.
-            // In that case, fallback to manually extracting content.
-            if !dest.exists() {
-                eprintln!(
-                    "Direct unpack warning ({}), attempting fallback: {:?}",
-                    e, dest
-                );
+        match entry.unpack_in(target_dir) {
+            Ok(true) => {}
+            Ok(false) if strict => {
+                return Err(anyhow!("unsafe layer entry rejected: {:?}", entry_path));
+            }
+            Ok(false) => {}
+            Err(error) if strict => {
+                return Err(error).with_context(|| format!("unpacking {:?}", entry_path));
+            }
+            Err(error) => {
+                if !dest.exists() {
+                    eprintln!(
+                        "Direct unpack warning ({}), attempting fallback: {:?}",
+                        error, dest
+                    );
+                }
             }
         }
 
@@ -591,7 +646,12 @@ pub fn unpack_layer(layer_archive_path: &Path, target_dir: &Path) -> Result<()> 
 
         // Restore original permissions from tar header (including sticky bit and world-write permissions)
         #[cfg(unix)]
-        if dest.exists() {
+        if dest.exists()
+            && (!strict
+                || !fs::symlink_metadata(&dest)
+                    .map(|metadata| metadata.file_type().is_symlink())
+                    .unwrap_or(false))
+        {
             use std::os::unix::fs::PermissionsExt;
             if let Ok(header_mode) = entry.header().mode() {
                 let target_mode = if _is_dir && header_mode == 0 {
@@ -599,7 +659,14 @@ pub fn unpack_layer(layer_archive_path: &Path, target_dir: &Path) -> Result<()> 
                 } else {
                     header_mode
                 };
-                let _ = fs::set_permissions(&dest, fs::Permissions::from_mode(target_mode));
+                let result = fs::set_permissions(&dest, fs::Permissions::from_mode(target_mode));
+                if strict {
+                    result.with_context(|| format!("setting permissions on {}", dest.display()))?;
+                    if _is_dir && changed_directories.contains_key(&dest) {
+                        changed_directories
+                            .insert(dest.clone(), fs::Permissions::from_mode(target_mode));
+                    }
+                }
             }
         }
     }
@@ -609,14 +676,30 @@ pub fn unpack_layer(layer_archive_path: &Path, target_dir: &Path) -> Result<()> 
         if wh.exists() || fs::symlink_metadata(&wh).is_ok() {
             if let Ok(canon_wh) = wh.canonicalize() {
                 if !canon_wh.starts_with(&canon_target) {
+                    if strict {
+                        return Err(anyhow!("whiteout escapes target directory: {:?}", wh));
+                    }
                     continue; // Skip any unsafe path outside target_dir
                 }
             }
-            if wh.is_dir() {
-                let _ = fs::remove_dir_all(&wh);
+            let result = if wh.is_dir() {
+                fs::remove_dir_all(&wh)
             } else {
-                let _ = fs::remove_file(&wh);
+                fs::remove_file(&wh)
+            };
+            if strict {
+                result.with_context(|| format!("removing whiteout {}", wh.display()))?;
             }
+        }
+    }
+
+    #[cfg(unix)]
+    if strict {
+        let mut directories = changed_directories.into_iter().collect::<Vec<_>>();
+        directories.sort_by_key(|(path, _)| std::cmp::Reverse(path.components().count()));
+        for (path, permissions) in directories {
+            fs::set_permissions(&path, permissions)
+                .with_context(|| format!("restoring permissions on {}", path.display()))?;
         }
     }
 

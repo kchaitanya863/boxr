@@ -120,3 +120,199 @@ async fn rejects_unsafe_layer_digest_before_touching_cached_files() {
     assert_eq!(fs::read(existing).unwrap(), b"preserve");
     server.abort();
 }
+
+#[tokio::test]
+async fn request_clients_keep_credentials_separate() {
+    use axum::http::{HeaderMap, StatusCode, header};
+    use axum::response::IntoResponse;
+
+    async fn ping(headers: HeaderMap) -> impl IntoResponse {
+        let auth = headers
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok());
+        if matches!(
+            auth,
+            Some("Basic dXNlcjE6cGFzczE=" | "Basic dXNlcjI6cGFzczI=")
+        ) {
+            StatusCode::OK.into_response()
+        } else {
+            (
+                StatusCode::UNAUTHORIZED,
+                [(header::WWW_AUTHENTICATE, "Basic realm=\"test\"")],
+            )
+                .into_response()
+        }
+    }
+
+    async fn manifest(
+        axum::extract::Path(repository): axum::extract::Path<String>,
+        headers: HeaderMap,
+    ) -> impl IntoResponse {
+        let expected = match repository.as_str() {
+            "one" => "Basic dXNlcjE6cGFzczE=",
+            "two" => "Basic dXNlcjI6cGFzczI=",
+            _ => "",
+        };
+        if headers
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            == Some(expected)
+        {
+            (StatusCode::OK, MANIFEST).into_response()
+        } else {
+            StatusCode::UNAUTHORIZED.into_response()
+        }
+    }
+
+    let app = Router::new()
+        .route("/v2/", get(ping))
+        .route("/v2/{repository}/manifests/latest", get(manifest));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let pull = |repository: &'static str, user: &'static str, password: &'static str| {
+        let address = address.clone();
+        async move {
+            let mut client =
+                RegistryClient::for_request(&address, Some((user.to_owned(), password.to_owned())));
+            client.use_http = true;
+            let reference = ImageReference {
+                registry: address,
+                repository: repository.into(),
+                tag: "latest".into(),
+                digest: None,
+            };
+            client.fetch_manifest(&reference).await
+        }
+    };
+    let (one, two) = tokio::join!(pull("one", "user1", "pass1"), pull("two", "user2", "pass2"));
+    assert!(one.is_ok());
+    assert!(two.is_ok());
+    assert!(pull("one", "user2", "pass2").await.is_err());
+    assert!(
+        RegistryClient::for_request(&address, None)
+            .store_credentials(&ImageReference {
+                registry: address,
+                repository: "one".into(),
+                tag: "latest".into(),
+                digest: None,
+            })
+            .is_none()
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn request_credentials_are_used_when_registry_ping_is_public() {
+    use axum::http::{HeaderMap, StatusCode, header};
+    use axum::response::IntoResponse;
+
+    async fn manifest(headers: HeaderMap) -> impl IntoResponse {
+        if headers
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            == Some("Basic dXNlcjE6cGFzczE=")
+        {
+            (StatusCode::OK, MANIFEST).into_response()
+        } else {
+            StatusCode::UNAUTHORIZED.into_response()
+        }
+    }
+
+    let app = Router::new()
+        .route("/v2/", get(|| async { "ok" }))
+        .route("/v2/test/manifests/latest", get(manifest));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let mut client = RegistryClient::for_request(&address, Some(("user1".into(), "pass1".into())));
+    client.use_http = true;
+    let reference = ImageReference {
+        registry: address,
+        repository: "test".into(),
+        tag: "latest".into(),
+        digest: None,
+    };
+    assert!(client.fetch_manifest(&reference).await.is_ok());
+    server.abort();
+}
+
+#[tokio::test]
+async fn request_tokens_authenticate_without_using_other_credentials() {
+    use axum::extract::State;
+    use axum::http::{HeaderMap, StatusCode, header};
+    use axum::response::IntoResponse;
+    use axum::routing::post;
+
+    async fn ping(State(realm): State<String>, headers: HeaderMap) -> impl IntoResponse {
+        if headers
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            == Some("Bearer access")
+        {
+            StatusCode::OK.into_response()
+        } else {
+            (
+                StatusCode::UNAUTHORIZED,
+                [(
+                    header::WWW_AUTHENTICATE,
+                    format!("Bearer realm=\"{realm}\",service=\"test\""),
+                )],
+            )
+                .into_response()
+        }
+    }
+
+    async fn token(body: String) -> impl IntoResponse {
+        if body.contains("grant_type=refresh_token") && body.contains("refresh_token=identity") {
+            (StatusCode::OK, r#"{"access_token":"access"}"#)
+        } else {
+            (StatusCode::UNAUTHORIZED, "{}")
+        }
+    }
+
+    async fn manifest(headers: HeaderMap) -> impl IntoResponse {
+        if headers
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            == Some("Bearer access")
+        {
+            (StatusCode::OK, MANIFEST)
+        } else {
+            (StatusCode::UNAUTHORIZED, "")
+        }
+    }
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+    let app = Router::new()
+        .route("/v2/", get(ping))
+        .route("/token", post(token))
+        .route("/v2/test/manifests/latest", get(manifest))
+        .with_state(format!("http://{address}/token"));
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let reference = ImageReference {
+        registry: address.clone(),
+        repository: "test".into(),
+        tag: "latest".into(),
+        digest: None,
+    };
+    let mut registry = RegistryClient::for_request(&address, None);
+    registry.use_http = true;
+    registry
+        .set_request_registry_token("access".into())
+        .unwrap();
+    assert!(registry.fetch_manifest(&reference).await.is_ok());
+    let mut identity = RegistryClient::for_request(&address, None);
+    identity.use_http = true;
+    identity
+        .set_request_identity_token("identity".into())
+        .unwrap();
+    assert!(identity.fetch_manifest(&reference).await.is_ok());
+    let mut invalid = RegistryClient::for_request(&address, None);
+    invalid.use_http = true;
+    invalid.set_request_registry_token("bad".into()).unwrap();
+    assert!(invalid.fetch_manifest(&reference).await.is_err());
+    server.abort();
+}

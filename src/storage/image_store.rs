@@ -232,6 +232,10 @@ impl ImageStore {
         }
     }
 
+    pub fn home(&self) -> &Path {
+        self.index_file.parent().unwrap_or(Path::new("."))
+    }
+
     fn load_unlocked(&self) -> ImageStoreData {
         let mut data: ImageStoreData = if let Ok(content) = fs::read_to_string(&self.index_file) {
             serde_json::from_str(&content).unwrap_or_default()
@@ -333,7 +337,11 @@ impl ImageStore {
                 parents: data.parents.clone(),
             }
         };
-        let content = serde_json::to_string_pretty(&filtered)?;
+        self.save_primary_unlocked(&filtered)
+    }
+
+    fn save_primary_unlocked(&self, data: &ImageStoreData) -> Result<()> {
+        let content = serde_json::to_string_pretty(data)?;
         let rand_suffix = hex::encode(crate::storage::container_store::rand_id());
         let temp_file = self
             .index_file
@@ -353,18 +361,23 @@ impl ImageStore {
     /// Read the primary image index, reporting corrupt or inaccessible data.
     pub fn list_primary_checked(&self) -> Result<Vec<ImageRecord>> {
         crate::storage::index_lock::with_index_lock(&self.index_file, || {
-            let content = match fs::read_to_string(&self.index_file) {
-                Ok(content) => content,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-                Err(error) => {
-                    return Err(error)
-                        .with_context(|| format!("reading {}", self.index_file.display()));
-                }
-            };
-            let data: ImageStoreData = serde_json::from_str(&content)
-                .with_context(|| format!("parsing {}", self.index_file.display()))?;
-            Ok(data.images)
+            Ok(self.load_primary_checked()?.images)
         })
+    }
+
+    fn load_primary_checked(&self) -> Result<ImageStoreData> {
+        let content = match fs::read_to_string(&self.index_file) {
+            Ok(content) => content,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(ImageStoreData::default());
+            }
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("reading {}", self.index_file.display()));
+            }
+        };
+        serde_json::from_str(&content)
+            .with_context(|| format!("parsing {}", self.index_file.display()))
     }
 
     pub fn find(&self, query: &str) -> Option<ImageRecord> {
@@ -474,8 +487,70 @@ impl ImageStore {
     }
 
     pub fn add(&self, record: ImageRecord) -> Result<()> {
+        self.add_impl(record, false)
+    }
+
+    pub fn add_primary_checked(&self, record: ImageRecord) -> Result<()> {
+        self.add_impl(record, true)
+    }
+
+    /// Remove all primary-index aliases for the image identified by `query`.
+    /// Image data is retained so existing container root filesystems remain safe.
+    pub fn remove_primary_image_checked(&self, query: &str) -> Result<bool> {
         crate::storage::index_lock::with_index_lock(&self.index_file, || {
-            let mut data = self.load_unlocked();
+            let mut data = self.load_primary_checked()?;
+            let Some(selected) = data
+                .images
+                .iter()
+                .rev()
+                .find(|image| query_matches_image(image, query))
+            else {
+                return Ok(false);
+            };
+            let identifier = if selected.config_digest.is_empty() {
+                selected.id.clone()
+            } else {
+                selected.config_digest.clone()
+            };
+            let removed_ids = data
+                .images
+                .iter()
+                .filter(|image| {
+                    let id = if image.config_digest.is_empty() {
+                        &image.id
+                    } else {
+                        &image.config_digest
+                    };
+                    *id == identifier
+                })
+                .map(|image| image.id.clone())
+                .collect::<std::collections::HashSet<_>>();
+            data.images.retain(|image| {
+                let id = if image.config_digest.is_empty() {
+                    &image.id
+                } else {
+                    &image.config_digest
+                };
+                *id != identifier
+            });
+            for id in removed_ids {
+                if !data.images.iter().any(|image| image.id == id) {
+                    data.parents.remove(&id);
+                    data.intermediates.remove(&id);
+                }
+            }
+            self.save_primary_unlocked(&data)?;
+            Ok(true)
+        })
+    }
+
+    fn add_impl(&self, record: ImageRecord, checked: bool) -> Result<()> {
+        crate::storage::index_lock::with_index_lock(&self.index_file, || {
+            let mut data = if checked {
+                self.load_primary_checked()?
+            } else {
+                self.load_unlocked()
+            };
             fn norm_arch(a: &str) -> &str {
                 match a {
                     "x86_64" => "amd64",
@@ -518,7 +593,11 @@ impl ImageStore {
                 }
             }
             data.images.push(record);
-            self.save_unlocked(&data)?;
+            if checked {
+                self.save_primary_unlocked(&data)?;
+            } else {
+                self.save_unlocked(&data)?;
+            }
             Ok(())
         })
     }

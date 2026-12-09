@@ -10,6 +10,9 @@ use tokio::net::UnixListener;
 use tokio_stream::wrappers::UnixListenerStream;
 use tonic::{Request, Response, Status, transport::Server};
 
+mod image_fs;
+mod pull;
+
 pub mod v1 {
     tonic::include_proto!("runtime.v1");
 }
@@ -117,62 +120,142 @@ runtime_service! {
     update_pod_sandbox_resources: UpdatePodSandboxResourcesRequest => UpdatePodSandboxResourcesResponse,
 }
 
-macro_rules! image_service {
-    ($( $method:ident : $request:ty => $response:ty ),* $(,)?) => {
-        #[tonic::async_trait]
-        impl ImageService for Cri {
-            type StreamImagesStream = tokio_stream::Iter<std::vec::IntoIter<Result<StreamImagesResponse, Status>>>;
-            async fn stream_images(&self, request: Request<StreamImagesRequest>) -> Result<Response<Self::StreamImagesStream>, Status> {
-                let images = self.list_images(request.into_inner().filter)?;
-                let batches = images.into_iter().map(|image| Ok(StreamImagesResponse { images: vec![image] })).collect::<Vec<_>>();
-                Ok(Response::new(tokio_stream::iter(batches)))
-            }
-            async fn list_images(&self, request: Request<ListImagesRequest>) -> Result<Response<ListImagesResponse>, Status> {
-                let images = self.list_images(request.into_inner().filter)?;
-                Ok(Response::new(ListImagesResponse { images }))
-            }
+#[tonic::async_trait]
+impl ImageService for Cri {
+    type StreamImagesStream =
+        tokio_stream::Iter<std::vec::IntoIter<Result<StreamImagesResponse, Status>>>;
+    async fn stream_images(
+        &self,
+        request: Request<StreamImagesRequest>,
+    ) -> Result<Response<Self::StreamImagesStream>, Status> {
+        let images = self.list_images(request.into_inner().filter)?;
+        let batches = images
+            .into_iter()
+            .map(|image| {
+                Ok(StreamImagesResponse {
+                    images: vec![image],
+                })
+            })
+            .collect::<Vec<_>>();
+        Ok(Response::new(tokio_stream::iter(batches)))
+    }
+    async fn list_images(
+        &self,
+        request: Request<ListImagesRequest>,
+    ) -> Result<Response<ListImagesResponse>, Status> {
+        let images = self.list_images(request.into_inner().filter)?;
+        Ok(Response::new(ListImagesResponse { images }))
+    }
 
-            async fn image_status(&self, request: Request<ImageStatusRequest>) -> Result<Response<ImageStatusResponse>, Status> {
-                let request = request.into_inner();
-                let spec = request.image.ok_or_else(|| Status::invalid_argument("image is required"))?;
-                if spec.image.is_empty() {
-                    return Err(Status::invalid_argument("image must not be empty"));
-                }
-                let records = self.images.list_primary_checked()
-                    .map_err(|error| Status::internal(format!("reading image store: {error:#}")))?;
-                let record = records.iter().rev().find(|record| query_matches_image(record, &spec.image));
-                let mut info = std::collections::HashMap::new();
-                if request.verbose {
-                    if let Some(record) = &record {
-                        let metadata = serde_json::json!({
-                            "architecture": record.config.architecture,
-                            "os": record.config.os,
-                            "manifest_digest": record.manifest_digest,
-                            "diff_ids": record.config.rootfs.as_ref().map(|rootfs| &rootfs.diff_ids),
-                        });
-                        info.insert("image".to_owned(), metadata.to_string());
-                    }
-                }
-                let id = record.map(image_identifier).map(str::to_owned);
-                let image = grouped_images(records, Some(&spec.image))?
-                    .into_iter().find(|image| Some(&image.id) == id.as_ref());
-                Ok(Response::new(ImageStatusResponse { image, info }))
-            }
-
-            $(
-                async fn $method(&self, _: Request<$request>) -> Result<Response<$response>, Status> {
-                    Err(Status::unimplemented(concat!(stringify!($method), " is not implemented")))
-                }
-            )*
+    async fn image_status(
+        &self,
+        request: Request<ImageStatusRequest>,
+    ) -> Result<Response<ImageStatusResponse>, Status> {
+        let request = request.into_inner();
+        let spec = request
+            .image
+            .ok_or_else(|| Status::invalid_argument("image is required"))?;
+        if spec.image.is_empty() {
+            return Err(Status::invalid_argument("image must not be empty"));
         }
-    };
+        let records = self
+            .images
+            .list_primary_checked()
+            .map_err(|error| Status::internal(format!("reading image store: {error:#}")))?;
+        let record = records
+            .iter()
+            .rev()
+            .find(|record| query_matches_image(record, &spec.image));
+        let mut info = std::collections::HashMap::new();
+        if request.verbose {
+            if let Some(record) = &record {
+                let metadata = serde_json::json!({
+                    "architecture": record.config.architecture,
+                    "os": record.config.os,
+                    "manifest_digest": record.manifest_digest,
+                    "diff_ids": record.config.rootfs.as_ref().map(|rootfs| &rootfs.diff_ids),
+                });
+                info.insert("image".to_owned(), metadata.to_string());
+            }
+        }
+        let id = record.map(image_identifier).map(str::to_owned);
+        let image = grouped_images(records, Some(&spec.image))?
+            .into_iter()
+            .find(|image| Some(&image.id) == id.as_ref());
+        Ok(Response::new(ImageStatusResponse { image, info }))
+    }
+
+    async fn pull_image(
+        &self,
+        request: Request<PullImageRequest>,
+    ) -> Result<Response<PullImageResponse>, Status> {
+        let request = request.into_inner();
+        let spec = request
+            .image
+            .ok_or_else(|| Status::invalid_argument("image is required"))?;
+        if spec.image.trim().is_empty() {
+            return Err(Status::invalid_argument("image must not be empty"));
+        }
+        if !spec.runtime_handler.is_empty() {
+            return Err(Status::invalid_argument("unknown runtime handler"));
+        }
+        let reference =
+            crate::oci::reference::ImageReference::parse(&spec.image).map_err(|error| {
+                Status::invalid_argument(format!("invalid image reference: {error:#}"))
+            })?;
+        let (credentials, registry_token, identity_token) =
+            pull_credentials(request.auth, &reference)?;
+        let record = pull::pull(
+            &self.images,
+            &reference,
+            credentials,
+            registry_token,
+            identity_token,
+        )
+        .await
+        .map_err(|error| Status::internal(format!("pulling image: {error:#}")))?;
+        Ok(Response::new(PullImageResponse {
+            image_ref: image_identifier(&record).to_owned(),
+        }))
+    }
+
+    async fn image_fs_info(
+        &self,
+        _: Request<ImageFsInfoRequest>,
+    ) -> Result<Response<ImageFsInfoResponse>, Status> {
+        let image_filesystems = image_fs::usage(&self.images).map_err(|error| {
+            Status::internal(format!("reading image filesystem usage: {error:#}"))
+        })?;
+        Ok(Response::new(ImageFsInfoResponse {
+            image_filesystems,
+            container_filesystems: Vec::new(),
+        }))
+    }
+
+    async fn remove_image(
+        &self,
+        request: Request<RemoveImageRequest>,
+    ) -> Result<Response<RemoveImageResponse>, Status> {
+        let spec = request
+            .into_inner()
+            .image
+            .ok_or_else(|| Status::invalid_argument("image is required"))?;
+        if spec.image.trim().is_empty() {
+            return Err(Status::invalid_argument("image must not be empty"));
+        }
+        self.images
+            .remove_primary_image_checked(&spec.image)
+            .map_err(|error| Status::internal(format!("removing image: {error:#}")))?;
+        Ok(Response::new(RemoveImageResponse {}))
+    }
 }
 
 impl Cri {
     fn list_images(&self, filter: Option<ImageFilter>) -> Result<Vec<Image>, Status> {
         let query = filter
             .and_then(|filter| filter.image)
-            .map(|spec| spec.image);
+            .map(|spec| spec.image)
+            .filter(|image| !image.is_empty());
         let records = self
             .images
             .list_primary_checked()
@@ -213,10 +296,75 @@ fn grouped_images(records: Vec<ImageRecord>, query: Option<&str>) -> Result<Vec<
         .collect())
 }
 
-image_service! {
-    pull_image: PullImageRequest => PullImageResponse,
-    remove_image: RemoveImageRequest => RemoveImageResponse,
-    image_fs_info: ImageFsInfoRequest => ImageFsInfoResponse,
+type PullCredentials = (Option<(String, String)>, Option<String>, Option<String>);
+
+fn pull_credentials(
+    auth: Option<AuthConfig>,
+    reference: &crate::oci::reference::ImageReference,
+) -> Result<PullCredentials, Status> {
+    let Some(auth) = auth else {
+        return Ok((None, None, None));
+    };
+    if !auth.server_address.is_empty() {
+        let address = if auth.server_address.contains("://") {
+            auth.server_address.clone()
+        } else {
+            format!("https://{}", auth.server_address)
+        };
+        let url = reqwest::Url::parse(&address)
+            .map_err(|_| Status::invalid_argument("invalid registry address"))?;
+        let host = url
+            .host_str()
+            .ok_or_else(|| Status::invalid_argument("invalid registry address"))?;
+        let host = match host {
+            "docker.io" | "index.docker.io" => "registry-1.docker.io",
+            other => other,
+        };
+        let host = match url.port() {
+            Some(port) => format!("{host}:{port}"),
+            None => host.to_owned(),
+        };
+        if host != reference.registry {
+            return Err(Status::invalid_argument(
+                "authentication registry does not match image registry",
+            ));
+        }
+    }
+    let credentials = if !auth.username.is_empty() || !auth.password.is_empty() {
+        if auth.username.is_empty() {
+            return Err(Status::invalid_argument(
+                "authentication username is required",
+            ));
+        }
+        Some((auth.username, auth.password))
+    } else if !auth.auth.is_empty() {
+        let decoded = crate::auth::custom_base64_decode(&auth.auth)
+            .and_then(|bytes| String::from_utf8(bytes).ok())
+            .ok_or_else(|| Status::invalid_argument("invalid encoded authentication"))?;
+        let canonical = crate::auth::custom_base64_encode(&decoded);
+        if auth.auth != canonical && auth.auth != canonical.trim_end_matches('=') {
+            return Err(Status::invalid_argument("invalid encoded authentication"));
+        }
+        let (username, password) = decoded
+            .split_once(':')
+            .filter(|(username, _)| !username.is_empty())
+            .ok_or_else(|| Status::invalid_argument("invalid encoded authentication"))?;
+        Some((username.to_owned(), password.to_owned()))
+    } else {
+        None
+    };
+    let registry_token = (!auth.registry_token.is_empty()).then_some(auth.registry_token);
+    let identity_token = (!auth.identity_token.is_empty()).then_some(auth.identity_token);
+    if usize::from(credentials.is_some())
+        + usize::from(registry_token.is_some())
+        + usize::from(identity_token.is_some())
+        > 1
+    {
+        return Err(Status::invalid_argument(
+            "multiple authentication methods were provided",
+        ));
+    }
+    Ok((credentials, registry_token, identity_token))
 }
 
 fn image_identifier(record: &ImageRecord) -> &str {

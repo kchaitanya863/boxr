@@ -1,9 +1,9 @@
 #![cfg(unix)]
 
 use boxr::cri::v1::{
-    ImageFilter, ImageSpec, ImageStatusRequest, ListImagesRequest, RunPodSandboxRequest,
-    StatusRequest, StreamImagesRequest, VersionRequest, image_service_client::ImageServiceClient,
-    runtime_service_client::RuntimeServiceClient,
+    ImageFilter, ImageSpec, ImageStatusRequest, ListImagesRequest, RemoveImageRequest,
+    RunPodSandboxRequest, StatusRequest, StreamImagesRequest, VersionRequest,
+    image_service_client::ImageServiceClient, runtime_service_client::RuntimeServiceClient,
 };
 use boxr::oci::image::{ExecutionConfig, ImageConfig, RootFsConfig};
 use boxr::storage::{ImageRecord, ImageStore};
@@ -119,6 +119,20 @@ async fn grpc_unix_socket_reports_not_ready_and_rejects_unimplemented_operations
         Code::Unimplemented
     );
     let mut images = ImageServiceClient::new(channel);
+    assert_eq!(
+        images
+            .list_images(ListImagesRequest {
+                filter: Some(ImageFilter {
+                    image: Some(ImageSpec::default()),
+                }),
+            })
+            .await
+            .unwrap()
+            .into_inner()
+            .images
+            .len(),
+        2
+    );
     let spec = ImageSpec {
         image: "alpine".into(),
         ..Default::default()
@@ -177,10 +191,74 @@ async fn grpc_unix_socket_reports_not_ready_and_rejects_unimplemented_operations
             .info
             .is_empty()
     );
+    images
+        .remove_image(RemoveImageRequest {
+            image: Some(ImageSpec {
+                image: "alpine".into(),
+                ..Default::default()
+            }),
+        })
+        .await
+        .unwrap();
+    assert!(
+        images
+            .image_status(ImageStatusRequest {
+                image: Some(ImageSpec {
+                    image: "alpine:3.19".into(),
+                    ..Default::default()
+                }),
+                verbose: false,
+            })
+            .await
+            .unwrap()
+            .into_inner()
+            .image
+            .is_none()
+    );
+    assert_eq!(
+        images
+            .list_images(ListImagesRequest::default())
+            .await
+            .unwrap()
+            .into_inner()
+            .images
+            .len(),
+        1
+    );
+    images
+        .remove_image(RemoveImageRequest {
+            image: Some(ImageSpec {
+                image: "alpine".into(),
+                ..Default::default()
+            }),
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        images
+            .remove_image(RemoveImageRequest::default())
+            .await
+            .unwrap_err()
+            .code(),
+        Code::InvalidArgument
+    );
     std::fs::write(images_dir.join("images.json"), "not-json").unwrap();
     assert_eq!(
         images
             .list_images(ListImagesRequest::default())
+            .await
+            .unwrap_err()
+            .code(),
+        Code::Internal
+    );
+    assert_eq!(
+        images
+            .remove_image(RemoveImageRequest {
+                image: Some(ImageSpec {
+                    image: "busybox".into(),
+                    ..Default::default()
+                }),
+            })
             .await
             .unwrap_err()
             .code(),
