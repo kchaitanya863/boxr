@@ -525,8 +525,10 @@ single-use URLs that expire after 60 seconds. Inbound SPDY streams are limited t
 or closes an exec/attach session rather than silently discarding input.
 Attach uses the running init process's actual pipes or terminal, preserves logging,
 honors `stdin_once`, and supports reattachment without replaying log history.
-Its native I/O broker survives CRI server restarts; containers created before this
-support must be recreated to enable Attach. WebSocket streaming is not yet supported.
+Its native I/O broker survives CRI server restarts and serializes live container
+log reopening with writes after rotation; reopening a stopped container returns an
+error. Containers created before these broker features must be recreated to use
+them. WebSocket streaming is not yet supported.
 Experimental SPDY port forwarding connects to TCP ports in the sandbox network
 namespace. A failed connection is reported on its error stream; clients may close
 the entire forwarding session when they receive that error.

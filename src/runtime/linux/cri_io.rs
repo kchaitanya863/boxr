@@ -14,6 +14,7 @@ pub(crate) const STDOUT: u8 = 1;
 pub(crate) const STDERR: u8 = 2;
 pub(crate) const EOF: u8 = 3;
 pub(crate) const RESIZE: u8 = 4;
+pub(crate) const REOPEN_LOG: u8 = 4;
 const LIMIT: usize = 16384;
 
 pub(super) fn release_supervisor_stdin(spec: &super::Spec) -> Result<()> {
@@ -70,6 +71,7 @@ pub(super) struct Hub(Arc<Shared>);
 struct Shared {
     output: Mutex<Output>,
     input: Mutex<Option<File>>,
+    log: Mutex<PathBuf>,
     tty: bool,
     stdin_once: bool,
 }
@@ -87,7 +89,7 @@ pub(super) struct Broker {
 }
 
 impl Broker {
-    pub fn start(bundle: &Path, tty: bool, stdin_once: bool) -> Result<Self> {
+    pub fn start(bundle: &Path, log: PathBuf, tty: bool, stdin_once: bool) -> Result<Self> {
         if unsafe { libc::signal(libc::SIGPIPE, libc::SIG_IGN) } == libc::SIG_ERR {
             return Err(io::Error::last_os_error()).context("protecting CRI I/O supervisor");
         }
@@ -111,6 +113,7 @@ impl Broker {
                 ended: if tty { STDERR } else { 0 },
             }),
             input: Mutex::new(None),
+            log: Mutex::new(log),
             tty,
             stdin_once,
         }));
@@ -152,6 +155,32 @@ impl Drop for Broker {
 }
 
 impl Hub {
+    fn reopen_log(&self) -> Result<()> {
+        let path = self
+            .0
+            .log
+            .lock()
+            .map_err(|_| anyhow::anyhow!("CRI log lock poisoned"))?;
+        fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&*path)
+            .context("reopening container log")?;
+        Ok(())
+    }
+
+    fn log(&self, stream: &str, data: &[u8]) -> Result<()> {
+        let path = self
+            .0
+            .log
+            .lock()
+            .map_err(|_| anyhow::anyhow!("CRI log lock poisoned"))?;
+        for part in data.split_inclusive(|&byte| byte == b'\n') {
+            crate::logging::append_k8s_log_chunk(&path, stream, part)?;
+        }
+        Ok(())
+    }
+
     pub fn set_input(&self, input: File) -> Result<()> {
         let descriptor = input.as_raw_fd();
         let flags = unsafe { libc::fcntl(descriptor, libc::F_GETFL) };
@@ -166,6 +195,24 @@ impl Hub {
             .lock()
             .map_err(|_| anyhow::anyhow!("CRI stdin lock poisoned"))? = Some(input);
         Ok(())
+    }
+
+    pub(super) fn tee_log<R: Read>(mut reader: R, hub: Hub, stream: &str) {
+        let mut buffer = [0; 8192];
+        loop {
+            match reader.read(&mut buffer) {
+                Ok(0) => break,
+                Ok(count) => {
+                    if let Err(error) = hub.log(stream, &buffer[..count]) {
+                        eprintln!("Writing CRI container log: {error:#}");
+                    }
+                }
+                Err(error) => {
+                    eprintln!("Reading CRI container log: {error}");
+                    break;
+                }
+            }
+        }
     }
 
     fn publish(&self, kind: u8, data: &[u8]) {
@@ -336,6 +383,13 @@ async fn serve(
 
 async fn connection(mut socket: tokio::net::UnixStream, hub: Hub) -> Result<()> {
     let flags = tokio::time::timeout(Duration::from_secs(5), socket.read_u8()).await??;
+    if flags == REOPEN_LOG {
+        match hub.reopen_log() {
+            Ok(()) => write_frame(&mut socket, STDIN, &[]).await?,
+            Err(error) => write_frame(&mut socket, 255, error.to_string().as_bytes()).await?,
+        }
+        return Ok(());
+    }
     if flags & !3 != 0 || (flags & 2 != 0) != hub.0.tty {
         bail!("invalid container I/O selection");
     }

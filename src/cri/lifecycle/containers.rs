@@ -301,6 +301,54 @@ impl Lifecycle {
         Ok(StopContainerResponse {})
     }
 
+    pub async fn reopen_container_log(
+        &self,
+        request: ReopenContainerLogRequest,
+    ) -> Result<ReopenContainerLogResponse, Status> {
+        use crate::runtime::linux::cri_io;
+        use tokio::io::AsyncWriteExt;
+
+        let state = self.state.lock().await;
+        let container = state
+            .containers
+            .get(&request.container_id)
+            .filter(|container| !container.creating)
+            .ok_or_else(|| Status::not_found("container not found"))?;
+        if !container
+            .process
+            .as_ref()
+            .map(Process::running)
+            .transpose()
+            .map_err(internal)?
+            .unwrap_or(false)
+        {
+            return Err(Status::failed_precondition("container is not running"));
+        }
+        let bundle = self.bundle(&request.container_id).map_err(internal)?;
+        let (_directory, path) = cri_io::socket_path(&bundle).map_err(internal)?;
+        let operation = async {
+            let mut socket = tokio::net::UnixStream::connect(path).await?;
+            if socket.peer_cred()?.uid() != unsafe { libc::geteuid() } {
+                anyhow::bail!("container I/O broker has an unexpected owner");
+            }
+            socket.write_u8(cri_io::REOPEN_LOG).await?;
+            let (kind, data) = cri_io::read_frame(&mut socket).await?;
+            match kind {
+                cri_io::STDIN if data.is_empty() => Ok(()),
+                255 => anyhow::bail!(
+                    "reopening container log: {}",
+                    String::from_utf8_lossy(&data)
+                ),
+                _ => anyhow::bail!("invalid reopen container log response"),
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(5), operation)
+            .await
+            .map_err(|_| Status::deadline_exceeded("reopening container log timed out"))?
+            .map_err(internal)?;
+        Ok(ReopenContainerLogResponse {})
+    }
+
     pub(super) async fn stop_container_locked(
         &self,
         state: &mut State,

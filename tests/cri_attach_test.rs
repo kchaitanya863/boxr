@@ -3,7 +3,7 @@
 use boxr::cri::v1::{
     AttachRequest, ContainerConfig, ContainerMetadata, ContainerState, ContainerStatusRequest,
     CreateContainerRequest, ImageSpec, LinuxContainerConfig, RemoveContainerRequest,
-    StartContainerRequest, StatusRequest, StopContainerRequest,
+    ReopenContainerLogRequest, StartContainerRequest, StatusRequest, StopContainerRequest,
     runtime_service_client::RuntimeServiceClient,
 };
 use hyper_util::rt::TokioIo;
@@ -13,6 +13,75 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 use tonic::transport::{Channel, Endpoint};
 use tower::service_fn;
+
+#[tokio::test]
+#[ignore = "requires an isolated delegated Linux CRI fixture and real crictl"]
+async fn reopen_log_rotates_live_output_and_rejects_stopped_containers() {
+    let id = container(
+        &["/bin/sh", "-c", "while :; do echo marker; sleep 0.1; done"],
+        false,
+        false,
+    )
+    .await;
+    let mut client = client().await;
+    let status = client
+        .container_status(ContainerStatusRequest {
+            container_id: id.clone(),
+            verbose: false,
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .status
+        .unwrap();
+    let log = std::path::PathBuf::from(status.log_path);
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !log.exists() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let rotated = log.with_extension("rotated");
+    std::fs::rename(&log, &rotated).unwrap();
+    client
+        .reopen_container_log(ReopenContainerLogRequest {
+            container_id: id.clone(),
+        })
+        .await
+        .unwrap();
+    let old_len = std::fs::metadata(&rotated).unwrap().len();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while std::fs::metadata(&log).unwrap().len() == 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(std::fs::metadata(&rotated).unwrap().len(), old_len);
+    assert!(std::fs::read_to_string(&log).unwrap().contains("marker"));
+    client
+        .stop_container(StopContainerRequest {
+            container_id: id.clone(),
+            timeout: 0,
+        })
+        .await
+        .unwrap();
+    std::fs::remove_file(&log).unwrap();
+    assert_eq!(
+        client
+            .reopen_container_log(ReopenContainerLogRequest {
+                container_id: id.clone(),
+            })
+            .await
+            .unwrap_err()
+            .code(),
+        tonic::Code::FailedPrecondition
+    );
+    assert!(!log.exists());
+    remove(id).await;
+    std::fs::remove_file(rotated).unwrap();
+}
 
 async fn client() -> RuntimeServiceClient<Channel> {
     let path = std::env::var("BOXR_CRI_TEST_SOCKET").expect("private CRI socket required");

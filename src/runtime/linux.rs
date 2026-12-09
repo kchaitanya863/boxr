@@ -1383,7 +1383,12 @@ pub fn run_conmon_supervisor(args: &[String]) -> Result<i32> {
                     .and_then(|spec| spec.annotations.as_ref())
                     .and_then(|annotations| annotations.get("boxr.cri.stdinOnce"))
                     .is_some_and(|value| value == "true");
-                Some(cri_io::Broker::start(bundle_path, wants_pty, stdin_once)?)
+                Some(cri_io::Broker::start(
+                    bundle_path,
+                    k8s_log_path.clone(),
+                    wants_pty,
+                    stdin_once,
+                )?)
             } else {
                 None
             };
@@ -1418,8 +1423,12 @@ pub fn run_conmon_supervisor(args: &[String]) -> Result<i32> {
                 let path = k8s_log_path.clone();
                 let hub = native_io.as_ref().map(|io| io.hub.clone());
                 h_pty = Some(thread::spawn(move || {
-                    let reader = cri_io::Reader::new(master_file, hub, cri_io::STDOUT);
-                    crate::logging::tee_k8s_stream(reader, path, "stdout", false);
+                    let reader = cri_io::Reader::new(master_file, hub.clone(), cri_io::STDOUT);
+                    if let Some(hub) = hub {
+                        cri_io::Hub::tee_log(reader, hub, "stdout");
+                    } else {
+                        crate::logging::tee_k8s_stream(reader, path, "stdout", false);
+                    }
                 }));
             }
             let mut child = cmd
@@ -1470,9 +1479,11 @@ pub fn run_conmon_supervisor(args: &[String]) -> Result<i32> {
                 let h_out = stdout.map(|pipe| {
                     let path = path.clone();
                     thread::spawn(move || {
-                        let pipe = cri_io::Reader::new(pipe, hub, cri_io::STDOUT);
+                        let pipe = cri_io::Reader::new(pipe, hub.clone(), cri_io::STDOUT);
                         if is_j {
                             tee_reader_to_journal(pipe, Some(path), "stdout");
+                        } else if let Some(hub) = hub {
+                            cri_io::Hub::tee_log(pipe, hub, "stdout");
                         } else {
                             crate::logging::tee_k8s_stream(pipe, path, "stdout", false);
                         }
@@ -1481,9 +1492,11 @@ pub fn run_conmon_supervisor(args: &[String]) -> Result<i32> {
                 let h_err = stderr.map(|pipe| {
                     let path = k8s_log_path.clone();
                     thread::spawn(move || {
-                        let pipe = cri_io::Reader::new(pipe, error_hub, cri_io::STDERR);
+                        let pipe = cri_io::Reader::new(pipe, error_hub.clone(), cri_io::STDERR);
                         if is_j {
                             tee_reader_to_journal(pipe, Some(path), "stderr");
+                        } else if let Some(hub) = error_hub {
+                            cri_io::Hub::tee_log(pipe, hub, "stderr");
                         } else {
                             crate::logging::tee_k8s_stream(pipe, path, "stderr", false);
                         }

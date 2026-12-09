@@ -136,9 +136,9 @@ runtime_service! {
     exec: ExecRequest => ExecResponse,
     attach: AttachRequest => AttachResponse,
     port_forward: PortForwardRequest => PortForwardResponse,
+    reopen_container_log: ReopenContainerLogRequest => ReopenContainerLogResponse,
     }
     pending {
-    reopen_container_log: ReopenContainerLogRequest => ReopenContainerLogResponse,
     pod_sandbox_stats: PodSandboxStatsRequest => PodSandboxStatsResponse,
     list_pod_sandbox_stats: ListPodSandboxStatsRequest => ListPodSandboxStatsResponse,
     update_runtime_config: UpdateRuntimeConfigRequest => UpdateRuntimeConfigResponse,
