@@ -91,10 +91,15 @@ impl Lifecycle {
                     "mount paths containing ':' are unsupported",
                 ));
             }
-            if mount.selinux_relabel || mount.propagation != 0 || mount.recursive_read_only {
+            if mount.propagation != 0 || mount.recursive_read_only {
                 return Err(Status::unimplemented(
-                    "requested mount labeling or propagation is unsupported",
+                    "requested mount propagation is unsupported",
                 ));
+            }
+            if mount.selinux_relabel {
+                let active = fs::read_to_string("/sys/kernel/security/lsm")
+                    .map_err(|error| internal(error.into()))?;
+                validate_selinux_relabel(&active)?;
             }
             args.volumes.push(format!(
                 "{}:{}:{}",
@@ -557,4 +562,36 @@ pub(super) fn apply_resources(
             Some(u64::try_from(resources.cpu_period).context("CPU period must not be negative")?)
         },
     })
+}
+
+fn validate_selinux_relabel(active: &str) -> Result<(), Status> {
+    if active.trim().is_empty() {
+        return Err(Status::failed_precondition(
+            "active security modules are unknown",
+        ));
+    }
+    if active.split(',').any(|module| module.trim() == "selinux") {
+        return Err(Status::unimplemented("SELinux relabeling is unsupported"));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn relabel_is_only_a_noop_when_selinux_is_inactive() {
+        assert!(validate_selinux_relabel("lockdown,capability,apparmor\n").is_ok());
+        assert_eq!(
+            validate_selinux_relabel("capability,selinux,apparmor")
+                .unwrap_err()
+                .code(),
+            tonic::Code::Unimplemented
+        );
+        assert_eq!(
+            validate_selinux_relabel("\n").unwrap_err().code(),
+            tonic::Code::FailedPrecondition
+        );
+    }
 }
