@@ -8305,7 +8305,7 @@ pub async fn start_container_with_home(
     }
 
     let rootfs = bundle_path.join("rootfs");
-    if !rootfs.join("bin").exists() && !rootfs.join("usr/bin").exists() {
+    if !rootfs.exists() || fs::read_dir(&rootfs)?.next().transpose()?.is_none() {
         let img_store = match home_opt {
             Some(h) => ImageStore::with_home(h.to_path_buf()),
             None => ImageStore::new(),
@@ -8320,7 +8320,8 @@ pub async fn start_container_with_home(
                 }
             })
         {
-            let _ = OverlayDriver::create_hardlink_tree(Path::new(&img_rec.rootfs_path), &rootfs);
+            OverlayDriver::create_hardlink_tree(Path::new(&img_rec.rootfs_path), &rootfs)
+                .context("restoring empty container rootfs")?;
         }
     }
     if let Ok(am_str) = fs::read_to_string(bundle_path.join("artifact_mounts.json")) {

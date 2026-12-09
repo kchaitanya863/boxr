@@ -441,6 +441,12 @@ fn unpack_layer_impl(layer_archive_path: &Path, target_dir: &Path, strict: bool)
                 ));
             }
         }
+        let is_root = entry_path
+            .components()
+            .all(|component| component == std::path::Component::CurDir);
+        if is_root && !entry.header().entry_type().is_dir() {
+            return Err(anyhow!("non-directory layer entry targets image root"));
+        }
 
         let file_name = entry_path
             .file_name()
@@ -556,7 +562,7 @@ fn unpack_layer_impl(layer_archive_path: &Path, target_dir: &Path, strict: bool)
 
         // Validate that no existing ancestor of dest is a symlink resolving outside target_dir
         let mut curr = dest.as_path();
-        while let Some(parent) = curr.parent() {
+        while let Some(parent) = curr.parent().filter(|_| !is_root) {
             if parent.exists() {
                 let canon_parent = parent.canonicalize()?;
                 if !canon_parent.starts_with(&canon_target) {
@@ -581,7 +587,7 @@ fn unpack_layer_impl(layer_archive_path: &Path, target_dir: &Path, strict: bool)
         }
 
         // Ensure parent directory exists and has write permissions
-        if let Some(p) = dest.parent() {
+        if let Some(p) = dest.parent().filter(|_| !is_root) {
             fs::create_dir_all(p)?;
             #[cfg(unix)]
             {
@@ -851,6 +857,33 @@ mod tests {
     use flate2::Compression;
     use flate2::write::GzEncoder;
     use tempfile::tempdir;
+
+    #[test]
+    fn strict_layers_accept_directory_entries_for_the_image_root() {
+        let temp = tempdir().unwrap();
+        for (index, path) in ["", ".", "./"].iter().enumerate() {
+            let archive_path = temp.path().join(format!("root-{index}.tar"));
+            let mut archive = tar::Builder::new(File::create(&archive_path).unwrap());
+            let mut root = tar::Header::new_gnu();
+            root.set_entry_type(tar::EntryType::Directory);
+            root.set_size(0);
+            root.set_mode(0o755);
+            root.as_mut_bytes()[..path.len()].copy_from_slice(path.as_bytes());
+            root.set_cksum();
+            archive.append(&root, std::io::empty()).unwrap();
+            let mut file = tar::Header::new_gnu();
+            file.set_size(5);
+            file.set_mode(0o644);
+            file.set_cksum();
+            archive
+                .append_data(&mut file, "hello", &b"world"[..])
+                .unwrap();
+            archive.finish().unwrap();
+            let destination = temp.path().join(format!("rootfs-{index}"));
+            unpack_layer_strict(&archive_path, &destination).unwrap();
+            assert_eq!(fs::read(destination.join("hello")).unwrap(), b"world");
+        }
+    }
 
     #[test]
     fn test_unpack_tar_gz_layer() {

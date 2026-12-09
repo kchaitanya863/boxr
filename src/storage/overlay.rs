@@ -138,48 +138,26 @@ impl OverlayDriver {
             }
         }
         let mut seen_inodes = std::collections::HashMap::new();
-        Self::create_hardlink_tree_inner(src, src, dst, &mut seen_inodes)
-    }
-
-    fn is_readonly_library_tree(root: &Path, path: &Path) -> bool {
-        let Ok(rel) = path.strip_prefix(root) else {
-            return false;
-        };
-        let rel_str = rel.to_string_lossy();
-        rel_str.starts_with("usr/")
-            || rel_str.starts_with("lib/")
-            || rel_str.starts_with("lib64/")
-            || rel_str.starts_with("bin/")
-            || rel_str.starts_with("sbin/")
+        Self::create_hardlink_tree_inner(src, dst, &mut seen_inodes)
     }
 
     fn create_hardlink_tree_inner(
-        root_src: &Path,
         src: &Path,
         dst: &Path,
         seen_inodes: &mut std::collections::HashMap<(u64, u64), PathBuf>,
     ) -> Result<()> {
-        let _ = fs::create_dir_all(dst);
-        let entries = match fs::read_dir(src) {
-            Ok(e) => e,
-            Err(_) => return Ok(()),
-        };
+        fs::create_dir_all(dst)?;
+        let entries = fs::read_dir(src)?;
         for entry in entries {
-            let entry = match entry {
-                Ok(e) => e,
-                Err(_) => continue,
-            };
-            let ty = match entry.file_type() {
-                Ok(t) => t,
-                Err(_) => continue,
-            };
+            let entry = entry?;
+            let ty = entry.file_type()?;
             let from = entry.path();
             let to = dst.join(entry.file_name());
 
             if ty.is_dir() {
-                let _ = Self::create_hardlink_tree_inner(root_src, &from, &to, seen_inodes);
+                Self::create_hardlink_tree_inner(&from, &to, seen_inodes)?;
                 #[cfg(unix)]
-                if !Self::is_readonly_library_tree(root_src, &from) {
+                {
                     if let Ok(m) = fs::symlink_metadata(&from) {
                         use std::os::unix::fs::MetadataExt;
                         use std::os::unix::fs::PermissionsExt;
@@ -247,48 +225,39 @@ impl OverlayDriver {
                     }
                 }
             } else {
-                let meta = fs::metadata(&from);
+                let meta = fs::metadata(&from)?;
+                match fs::remove_file(&to) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(error).context("replacing rootfs file"),
+                }
                 #[cfg(unix)]
                 let mut linked = false;
                 #[cfg(unix)]
-                if Self::is_readonly_library_tree(root_src, &from) {
-                    let _ = fs::remove_file(&to);
-                    if fs::hard_link(&from, &to).is_ok() {
-                        continue;
-                    }
-                }
-                #[cfg(unix)]
-                if let Ok(m) = &meta {
+                {
                     use std::os::unix::fs::MetadataExt;
-                    let key = (m.dev(), m.ino());
-                    if m.nlink() > 1 {
+                    let key = (meta.dev(), meta.ino());
+                    if meta.nlink() > 1 {
                         if let Some(first_to) = seen_inodes.get(&key) {
-                            let _ = fs::remove_file(&to);
-                            if fs::hard_link(first_to, &to).is_ok() {
-                                linked = true;
-                            }
-                        } else if fs::copy(&from, &to).is_ok() {
-                            Self::preserve_file_timestamps(&from, &to, m);
+                            fs::hard_link(first_to, &to)
+                                .context("preserving container-local hardlink")?;
+                        } else {
+                            fs::copy(&from, &to).context("copying rootfs file")?;
+                            Self::preserve_file_timestamps(&from, &to, &meta);
                             seen_inodes.insert(key, to.clone());
-                            linked = true;
                         }
-                    } else if m.len() > 262_144 && fs::hard_link(&from, &to).is_ok() {
                         linked = true;
                     }
                 }
                 #[cfg(unix)]
                 if !linked {
-                    let _ = fs::copy(&from, &to);
-                    if let Ok(meta) = meta {
-                        Self::preserve_file_timestamps(&from, &to, &meta);
-                    }
+                    fs::copy(&from, &to).context("copying rootfs file")?;
+                    Self::preserve_file_timestamps(&from, &to, &meta);
                 }
                 #[cfg(not(unix))]
                 {
-                    let _ = fs::copy(&from, &to);
-                    if let Ok(meta) = meta {
-                        Self::preserve_file_timestamps(&from, &to, &meta);
-                    }
+                    fs::copy(&from, &to).context("copying rootfs file")?;
+                    Self::preserve_file_timestamps(&from, &to, &meta);
                 }
             }
         }
@@ -352,6 +321,50 @@ impl OverlayDriver {
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    #[test]
+    fn repeated_rootfs_copy_never_shares_writable_image_inodes() -> Result<()> {
+        let temp = tempdir()?;
+        let source = temp.path().join("image");
+        let destination = temp.path().join("container");
+        fs::create_dir_all(source.join("usr/bin"))?;
+        let payload = vec![b'x'; 300_000];
+        for path in ["pause", "usr/bin/tool"] {
+            fs::write(source.join(path), &payload)?;
+        }
+        OverlayDriver::create_hardlink_tree(&source, &destination)?;
+        OverlayDriver::create_hardlink_tree(&source, &destination)?;
+        for path in ["pause", "usr/bin/tool"] {
+            assert_eq!(fs::read(destination.join(path))?, payload);
+            fs::write(destination.join(path), b"container changes")?;
+            assert_eq!(fs::read(source.join(path))?, payload);
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rootfs_hardlinks_are_preserved_only_inside_the_container() -> Result<()> {
+        use std::os::unix::fs::MetadataExt;
+        let temp = tempdir()?;
+        let source = temp.path().join("image");
+        let destination = temp.path().join("container");
+        fs::create_dir(&source)?;
+        fs::write(source.join("one"), b"image content")?;
+        fs::hard_link(source.join("one"), source.join("two"))?;
+        OverlayDriver::create_hardlink_tree(&source, &destination)?;
+        assert_eq!(
+            fs::metadata(destination.join("one"))?.ino(),
+            fs::metadata(destination.join("two"))?.ino()
+        );
+        assert_ne!(
+            fs::metadata(source.join("one"))?.ino(),
+            fs::metadata(destination.join("one"))?.ino()
+        );
+        fs::write(destination.join("two"), b"container changes")?;
+        assert_eq!(fs::read(source.join("one"))?, b"image content");
+        Ok(())
+    }
 
     #[test]
     fn test_hardlink_cow_tree() -> Result<()> {
