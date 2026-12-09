@@ -210,7 +210,14 @@ impl Lifecycle {
                 nix::mount::umount2(&mount, nix::mount::MntFlags::MNT_DETACH)
                     .with_context(|| format!("unmounting {}", mount.display()))?;
             }
-            fs::remove_dir_all(&bundle).context("removing CRI container bundle")?;
+            match fs::remove_dir_all(&bundle) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+                    crate::runtime::linux::remove_cri_bundle(&bundle)
+                        .context("removing CRI container bundle in mapped user namespace")?;
+                }
+                Err(error) => return Err(error).context("removing CRI container bundle"),
+            }
         }
         crate::storage::ContainerStore::with_home(self.home.clone()).remove_primary_checked(id)?;
         Ok(())

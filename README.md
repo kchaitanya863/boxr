@@ -503,6 +503,8 @@ the native runtime, persist state across server restarts, and recover pending
 starts only after verifying process identity and cgroup ownership. They require
 a dedicated writable cgroup v2 scope with delegated CPU, memory, and pids controllers,
 unprivileged user namespaces, and `/dev/net/tun` for pod networking.
+Removing a container with subordinate-UID-owned files also requires usable
+subordinate UID/GID mappings.
 Sandbox cgroup-parent names are scoped beneath that delegated runtime root;
 explicit `/sys/fs/cgroup/...` parents must already lie within it.
 Unsupported security and resource options are rejected rather than ignored.

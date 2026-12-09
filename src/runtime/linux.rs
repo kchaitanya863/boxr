@@ -23,6 +23,7 @@ use crate::storage::container_store::ContainerStore;
 #[path = "linux/namespace_tests.rs"]
 mod namespace_tests;
 
+mod cri_cleanup;
 #[path = "linux/cri_exec.rs"]
 mod cri_exec;
 mod cri_forward;
@@ -34,6 +35,14 @@ pub fn run_cri_exec(args: &[String]) -> Result<i32> {
 
 pub fn run_cri_forward(args: &[String]) -> Result<i32> {
     cri_forward::run(args)
+}
+
+pub fn run_cri_cleanup(args: &[String]) -> Result<i32> {
+    cri_cleanup::run(args)
+}
+
+pub(crate) fn remove_cri_bundle(path: &std::path::Path) -> Result<()> {
+    cri_cleanup::remove_bundle(path)
 }
 
 struct TargetNamespaceFds {

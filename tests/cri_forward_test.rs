@@ -62,6 +62,7 @@ async fn port_forward_preserves_binary_data_reuses_pairs_and_cleans_up_disconnec
             tonic::Code::InvalidArgument
         );
     }
+
     let server = runtime.create_container(CreateContainerRequest {
         pod_sandbox_id: pod.clone(), sandbox_config: None,
         config: Some(ContainerConfig {
@@ -242,4 +243,91 @@ async fn port_forward_preserves_binary_data_reuses_pairs_and_cleans_up_disconnec
         })
         .await
         .unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires an isolated delegated Linux CRI fixture with subordinate UID mappings"]
+async fn removes_bundle_with_subordinate_owned_private_directory() {
+    use std::os::unix::fs::MetadataExt;
+
+    let pod = std::env::var("BOXR_CRI_TEST_POD").expect("isolated pod required");
+    let mut runtime = client().await;
+    let id = runtime
+        .create_container(CreateContainerRequest {
+            pod_sandbox_id: pod,
+            sandbox_config: None,
+            config: Some(ContainerConfig {
+                metadata: Some(ContainerMetadata {
+                    name: "cleanup-subuid".into(),
+                    attempt: 0,
+                }),
+                image: Some(ImageSpec {
+                    image: "docker.io/library/busybox:1.37.0".into(),
+                    ..Default::default()
+                }),
+                command: ["/bin/sleep", "120"].map(str::to_owned).into(),
+                linux: Some(LinuxContainerConfig::default()),
+                ..Default::default()
+            }),
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .container_id;
+    runtime
+        .start_container(StartContainerRequest {
+            container_id: id.clone(),
+        })
+        .await
+        .unwrap();
+    let result = runtime
+        .exec_sync(ExecSyncRequest {
+            container_id: id.clone(),
+            cmd: [
+                "/bin/sh",
+                "-c",
+                "mkdir -p /tmp/private-dir && chown 100:0 /tmp/private-dir && chmod 700 /tmp/private-dir",
+            ]
+            .map(str::to_owned)
+            .into(),
+            timeout: 10,
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(
+        result.exit_code,
+        0,
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let status = runtime
+        .status(StatusRequest { verbose: true })
+        .await
+        .unwrap()
+        .into_inner();
+    let config: serde_json::Value = serde_json::from_str(&status.info["config"]).unwrap();
+    let bundle = PathBuf::from(config["home"].as_str().unwrap())
+        .join("containers")
+        .join(&id);
+    let private = bundle.join("rootfs/tmp/private-dir");
+    assert_ne!(std::fs::metadata(&private).unwrap().uid(), unsafe {
+        libc::geteuid()
+    });
+    assert_eq!(
+        std::fs::read_dir(&private).unwrap_err().kind(),
+        std::io::ErrorKind::PermissionDenied
+    );
+    runtime
+        .stop_container(StopContainerRequest {
+            container_id: id.clone(),
+            timeout: 0,
+        })
+        .await
+        .unwrap();
+    runtime
+        .remove_container(RemoveContainerRequest { container_id: id })
+        .await
+        .unwrap();
+    assert!(!bundle.exists());
 }

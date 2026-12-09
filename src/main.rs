@@ -19,6 +19,11 @@ fn main() -> Result<()> {
     }
     if args.len() > 1 {
         #[cfg(target_os = "linux")]
+        if args[1] == "__internal-cri-cleanup" {
+            let code = boxr::runtime::linux::run_cri_cleanup(&args[2..])?;
+            std::process::exit(code);
+        }
+        #[cfg(target_os = "linux")]
         if args[1] == "__internal-cri-forward" {
             let code = boxr::runtime::linux::run_cri_forward(&args[2..])?;
             std::process::exit(code);
