@@ -13,11 +13,13 @@ mod cgroups;
 mod containers;
 mod exec;
 mod options;
+mod pty;
 mod resources;
 mod sandboxes;
 mod state;
 mod stats;
 mod status;
+pub(super) mod streaming;
 
 use state::{Process, State, Store};
 
@@ -26,6 +28,7 @@ pub(super) struct Lifecycle {
     images: Arc<ImageStore>,
     store: Store,
     state: Mutex<State>,
+    streaming: streaming::Registry,
 }
 
 impl Lifecycle {
@@ -56,6 +59,7 @@ impl Lifecycle {
             images,
             store,
             state: Mutex::new(state),
+            streaming: streaming::Registry::default(),
         })
     }
 }

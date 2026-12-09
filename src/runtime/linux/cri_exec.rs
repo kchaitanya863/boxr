@@ -35,8 +35,8 @@ pub(super) fn run(args: &[String]) -> Result<i32> {
 }
 
 fn execute(args: &[String], status: &mut Option<File>) -> Result<i32> {
-    if args.len() < 6 {
-        bail!("CRI exec requires bundle, process identity, cgroup, and command");
+    if args.len() < 7 || !matches!(args[5].as_str(), "pipe" | "tty") {
+        bail!("CRI exec requires bundle, process identity, cgroup, I/O mode, and command");
     }
     let bundle = Path::new(&args[0]);
     let pid: i32 = args[1].parse().context("invalid CRI exec PID")?;
@@ -63,7 +63,8 @@ fn execute(args: &[String], status: &mut Option<File>) -> Result<i32> {
     {
         bail!("exec cgroup is not owned by the target container");
     }
-    let command = args[5..]
+    let terminal = args[5] == "tty";
+    let command = args[6..]
         .iter()
         .map(|arg| CString::new(arg.as_str()))
         .collect::<std::result::Result<Vec<_>, _>>()
@@ -232,6 +233,13 @@ fn execute(args: &[String], status: &mut Option<File>) -> Result<i32> {
                 bail!("invalid exec worker synchronization");
             }
             drop(child_gate);
+            if terminal {
+                nix::unistd::setsid().context("creating exec terminal session")?;
+                if unsafe { libc::ioctl(0, libc::TIOCSCTTY, 0) } != 0 {
+                    return Err(std::io::Error::last_os_error())
+                        .context("setting exec controlling terminal");
+                }
+            }
             if unsafe { libc::syscall(libc::SYS_close_range, 4u32, u32::MAX, 0u32) } != 0 {
                 return Err(std::io::Error::last_os_error())
                     .context("closing inherited host descriptors");

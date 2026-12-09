@@ -514,7 +514,10 @@ ExecSync runs inside the actual container namespaces and root with its configure
 identity, environment, capabilities, no-new-privileges, and seccomp filter. Output is
 limited to 16 MiB per stream; excess bytes are discarded without stopping the command.
 Timeouts and cancelled requests clean up their private execution cgroups.
-Streaming exec, attach, and port forwarding still return `UNIMPLEMENTED`;
+Streaming exec supports the Kubernetes SPDY transport, including real terminal resize,
+binary stdin/stdout/stderr, and v4 exit status. It uses loopback HTTP with random,
+single-use URLs that expire after 60 seconds and bounded I/O queues.
+The WebSocket transport is not yet supported. Attach and port forwarding still return `UNIMPLEMENTED`;
 this is not yet a Kubernetes-ready or CRI-conformant runtime.
 The default socket is `/run/boxr/cri.sock`;
 its parent directory must already exist, be owned by the current user, and be

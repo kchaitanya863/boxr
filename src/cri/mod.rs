@@ -133,10 +133,10 @@ runtime_service! {
     list_container_stats: ListContainerStatsRequest => ListContainerStatsResponse,
     runtime_config: RuntimeConfigRequest => RuntimeConfigResponse,
     exec_sync: ExecSyncRequest => ExecSyncResponse,
+    exec: ExecRequest => ExecResponse,
     }
     pending {
     reopen_container_log: ReopenContainerLogRequest => ReopenContainerLogResponse,
-    exec: ExecRequest => ExecResponse,
     attach: AttachRequest => AttachResponse,
     port_forward: PortForwardRequest => PortForwardResponse,
     pod_sandbox_stats: PodSandboxStatsRequest => PodSandboxStatsResponse,
@@ -473,6 +473,8 @@ pub async fn serve_with_image_store(path: &Path, image_store: ImageStore) -> Res
     let images = Arc::new(image_store);
     #[cfg(target_os = "linux")]
     let lifecycle = Arc::new(lifecycle::Lifecycle::open(Arc::clone(&images))?);
+    #[cfg(target_os = "linux")]
+    let _streaming = lifecycle::streaming::start(&lifecycle).await?;
     let listener = UnixListener::bind(path)
         .with_context(|| format!("binding CRI socket {}", path.display()))?;
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
