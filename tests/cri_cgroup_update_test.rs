@@ -30,6 +30,34 @@ fn strict_update_uses_existing_cgroup_and_reports_missing_controls() {
     assert!(!cgroup.join("memory.max").exists());
 }
 
+#[test]
+fn combined_memory_and_swap_limits_translate_to_swap_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let memory = dir.path().join("memory.max");
+    let swap = dir.path().join("memory.swap.max");
+    fs::write(&memory, "8192").unwrap();
+    fs::write(&swap, "max").unwrap();
+    let manager = CgroupV2Manager::from_path(dir.path().to_path_buf());
+    assert!(
+        manager
+            .apply_v2_limits_strict(&StrictResourceUpdate {
+                memory_max_bytes: Some(4096),
+                memory_and_swap_max_bytes: Some(2048),
+                ..Default::default()
+            })
+            .is_err()
+    );
+    assert_eq!(fs::read_to_string(&memory).unwrap(), "8192");
+    assert_eq!(fs::read_to_string(&swap).unwrap(), "max");
+    manager
+        .apply_v2_limits_strict(&StrictResourceUpdate {
+            memory_and_swap_max_bytes: Some(8192),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(fs::read_to_string(&swap).unwrap(), "0");
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 #[ignore = "requires an explicitly delegated writable cgroup v2"]
@@ -44,6 +72,7 @@ fn strict_update_writes_real_cgroup_controls() {
             cpu_quota_us: Some(50_000),
             cpu_period_us: Some(100_000),
             cpu_shares: Some(1024),
+            ..Default::default()
         })
         .unwrap();
     assert_eq!(

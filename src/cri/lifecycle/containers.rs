@@ -591,13 +591,14 @@ pub(super) fn apply_resources(
         || !resources.cpuset_mems.is_empty()
         || !resources.hugepage_limits.is_empty()
         || !resources.unified.is_empty()
-        || resources.memory_swap_limit_in_bytes != 0
     {
         bail!("requested resource controls are not yet supported");
     }
     CgroupV2Manager::from_path(path.to_path_buf()).apply_v2_limits_strict(&StrictResourceUpdate {
         memory_max_bytes: (resources.memory_limit_in_bytes != 0)
             .then_some(resources.memory_limit_in_bytes),
+        memory_and_swap_max_bytes: (resources.memory_swap_limit_in_bytes != 0)
+            .then_some(resources.memory_swap_limit_in_bytes),
         cpu_quota_us: (resources.cpu_quota != 0).then_some(resources.cpu_quota),
         cpu_shares: if resources.cpu_shares == 0 {
             None

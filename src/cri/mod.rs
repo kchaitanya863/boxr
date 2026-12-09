@@ -137,6 +137,8 @@ runtime_service! {
     attach: AttachRequest => AttachResponse,
     port_forward: PortForwardRequest => PortForwardResponse,
     reopen_container_log: ReopenContainerLogRequest => ReopenContainerLogResponse,
+    list_metric_descriptors: ListMetricDescriptorsRequest => ListMetricDescriptorsResponse,
+    list_pod_sandbox_metrics: ListPodSandboxMetricsRequest => ListPodSandboxMetricsResponse,
     }
     pending {
     pod_sandbox_stats: PodSandboxStatsRequest => PodSandboxStatsResponse,
@@ -145,8 +147,6 @@ runtime_service! {
     checkpoint_container: CheckpointContainerRequest => CheckpointContainerResponse,
     checkpoint_pod: CheckpointPodRequest => CheckpointPodResponse,
     restore_pod: RestorePodRequest => RestorePodResponse,
-    list_metric_descriptors: ListMetricDescriptorsRequest => ListMetricDescriptorsResponse,
-    list_pod_sandbox_metrics: ListPodSandboxMetricsRequest => ListPodSandboxMetricsResponse,
     update_pod_sandbox_resources: UpdatePodSandboxResourcesRequest => UpdatePodSandboxResourcesResponse,
     }
 }

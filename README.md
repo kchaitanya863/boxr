@@ -512,7 +512,10 @@ Mount SELinux relabel requests are a no-op only when the kernel reports SELinux
 inactive; active SELinux relabeling is not yet supported.
 Container stats report actual cgroup CPU/memory/fault counters and physical writable-layer
 storage usage. Live updates support memory limits, CPU quota/period/shares, and permitted
-OOM adjustments; omitted controls are preserved. Failed multi-control updates can be
+OOM adjustments, plus combined memory and swap limits; omitted controls are preserved.
+CRI metric descriptors and pod metric listings expose cgroup, filesystem, process and
+network counters. I/O and file descriptor samples are omitted when unavailable.
+Failed multi-control updates can be
 partially applied, and return errors. RuntimeConfig reports the cgroupfs driver.
 ExecSync runs inside the actual container namespaces and root with its configured
 identity, environment, capabilities, no-new-privileges, and seccomp filter. Output is

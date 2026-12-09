@@ -13,6 +13,7 @@ mod cgroups;
 mod containers;
 mod exec;
 mod forward;
+mod metrics;
 mod options;
 mod pty;
 mod resources;

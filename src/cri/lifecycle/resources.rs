@@ -105,6 +105,9 @@ fn merge_resources(current: &mut LinuxContainerResources, update: &LinuxContaine
     if update.memory_limit_in_bytes != 0 {
         current.memory_limit_in_bytes = update.memory_limit_in_bytes;
     }
+    if update.memory_swap_limit_in_bytes != 0 {
+        current.memory_swap_limit_in_bytes = update.memory_swap_limit_in_bytes;
+    }
     if update.cpu_quota != 0 {
         current.cpu_quota = update.cpu_quota;
     }

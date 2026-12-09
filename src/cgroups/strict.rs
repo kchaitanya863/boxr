@@ -9,6 +9,7 @@ use std::path::Path;
 #[derive(Debug, Default)]
 pub struct StrictResourceUpdate {
     pub memory_max_bytes: Option<i64>,
+    pub memory_and_swap_max_bytes: Option<i64>,
     pub cpu_quota_us: Option<i64>,
     pub cpu_period_us: Option<u64>,
     pub cpu_shares: Option<u64>,
@@ -34,6 +35,25 @@ impl CgroupV2Manager {
         if update.memory_max_bytes.is_some_and(|v| v == 0 || v < -1) {
             bail!("memory limit must be positive or -1");
         }
+        let swap = match update.memory_and_swap_max_bytes {
+            None => None,
+            Some(-1) => Some("max".to_owned()),
+            Some(total) => {
+                let memory = match update.memory_max_bytes {
+                    Some(memory) => memory,
+                    None => fs::read_to_string(path.join("memory.max"))?
+                        .trim()
+                        .parse::<i64>()
+                        .context("a finite combined memory and swap limit requires a finite memory limit")?,
+                };
+                if memory <= 0 || total < memory {
+                    bail!(
+                        "combined memory and swap limit must be at least the finite memory limit"
+                    );
+                }
+                Some((total - memory).to_string())
+            }
+        };
         if update.cpu_quota_us.is_some_and(|v| v == 0 || v < -1) {
             bail!("CPU quota must be positive or -1");
         }
@@ -81,6 +101,9 @@ impl CgroupV2Manager {
                 memory.to_string()
             };
             write_existing(&path.join("memory.max"), &value)?;
+        }
+        if let Some(swap) = swap {
+            write_existing(&path.join("memory.swap.max"), &swap)?;
         }
         if let Some(cpu) = cpu {
             write_existing(&path.join("cpu.max"), &cpu)?;

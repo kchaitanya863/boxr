@@ -58,17 +58,8 @@ impl Lifecycle {
         }
         let counters = read_cgroup_v2_stats(&container.cgroup)?;
         let config = container.config()?;
-        let bundle = self.bundle(&container.id)?;
-        let spec: Spec = serde_json::from_slice(&fs::read(bundle.join("config.json"))?)?;
-        let layer = spec
-            .annotations
-            .as_ref()
-            .and_then(|annotations| annotations.get("boxr.cri.writableLayer"))
-            .context("missing writable layer storage metadata")?;
-        if !matches!(layer.as_str(), "upper" | "rootfs") {
-            bail!("invalid writable layer storage metadata");
-        }
-        let writable_layer = super::super::image_fs::path_usage(&bundle.join(layer))?;
+        let writable_layer =
+            super::super::image_fs::path_usage(&self.writable_layer(&container.id)?)?;
         let timestamp = timestamp()?;
         Ok(ContainerStats {
             attributes: Some(ContainerAttributes {
@@ -109,5 +100,19 @@ impl Lifecycle {
             writable_layer: Some(writable_layer),
             ..Default::default()
         })
+    }
+
+    pub(super) fn writable_layer(&self, id: &str) -> Result<PathBuf> {
+        let bundle = self.bundle(id)?;
+        let spec: Spec = serde_json::from_slice(&fs::read(bundle.join("config.json"))?)?;
+        let layer = spec
+            .annotations
+            .as_ref()
+            .and_then(|annotations| annotations.get("boxr.cri.writableLayer"))
+            .context("missing writable layer storage metadata")?;
+        if !matches!(layer.as_str(), "upper" | "rootfs") {
+            bail!("invalid writable layer storage metadata");
+        }
+        Ok(bundle.join(layer))
     }
 }
