@@ -11,6 +11,7 @@ use tonic::Status;
 
 mod cgroups;
 mod containers;
+mod exec;
 mod options;
 mod resources;
 mod sandboxes;
@@ -48,6 +49,7 @@ impl Lifecycle {
         }) {
             container.process = recover_process(&home, &container.id, &container.cgroup)?;
         }
+        exec::cleanup_pending(&state)?;
         store.save(&state)?;
         Ok(Self {
             home,

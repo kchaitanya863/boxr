@@ -23,6 +23,13 @@ use crate::storage::container_store::ContainerStore;
 #[path = "linux/namespace_tests.rs"]
 mod namespace_tests;
 
+#[path = "linux/cri_exec.rs"]
+mod cri_exec;
+
+pub fn run_cri_exec(args: &[String]) -> Result<i32> {
+    cri_exec::run(args)
+}
+
 struct TargetNamespaceFds {
     user: Option<fs::File>,
     ipc: Option<fs::File>,
@@ -5722,8 +5729,12 @@ fn run_container_child(
         a.get("boxr.uts_host").is_some_and(|v| v == "true")
             || a.get("boxr.uts").is_some_and(|s| s == "host")
     });
+    let uts_shared = spec.annotations.as_ref().is_some_and(|a| {
+        a.get("boxr.uts")
+            .is_some_and(|value| value.starts_with("container:"))
+    });
     if !skip_hostname_file {
-        let host_label = if uts_host {
+        let host_label = if uts_host || uts_shared {
             fs::read_to_string("/proc/sys/kernel/hostname")
                 .or_else(|_| fs::read_to_string("/etc/hostname"))
                 .ok()
@@ -5745,7 +5756,7 @@ fn run_container_child(
         let _ = fs::write(&hostname_path, format!("{host_label}\n"));
     }
     if let Some(hostname) = &spec.hostname {
-        if !skip_hostname_file && !uts_host {
+        if !skip_hostname_file && !uts_host && !uts_shared {
             let host_c = CString::new(hostname.as_str())?;
             unsafe {
                 libc::sethostname(host_c.as_ptr(), host_c.as_bytes().len());

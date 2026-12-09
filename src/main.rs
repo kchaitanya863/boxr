@@ -18,6 +18,11 @@ fn main() -> Result<()> {
         std::process::exit(0);
     }
     if args.len() > 1 {
+        #[cfg(target_os = "linux")]
+        if args[1] == "__internal-cri-exec" {
+            let code = boxr::runtime::linux::run_cri_exec(&args[2..])?;
+            std::process::exit(code);
+        }
         if args[1] == "__internal-trampoline" {
             #[cfg(target_os = "linux")]
             {

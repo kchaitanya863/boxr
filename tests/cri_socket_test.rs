@@ -302,3 +302,58 @@ async fn refuses_a_socket_directory_accessible_to_other_users() {
     assert!(boxr::cri::serve(&path).await.is_err());
     assert!(!path.exists());
 }
+
+#[tokio::test]
+#[cfg(target_os = "linux")]
+async fn grpc_cli_survives_disconnected_clients_and_sigpipe() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let socket = dir.path().join("cri.sock");
+    let binary = std::env::var_os("BOXR_CRI_TEST_BINARY")
+        .unwrap_or_else(|| env!("CARGO_BIN_EXE_boxr").into());
+    let diagnostics = dir.path().join("server.log");
+    let mut server = tokio::process::Command::new(binary)
+        .args(["cri", "--socket"])
+        .arg(&socket)
+        .env("BOXR_HOME", dir.path().join("home"))
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::fs::File::create(&diagnostics).unwrap())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !socket.exists() {
+            assert!(
+                server.try_wait().unwrap().is_none(),
+                "{}",
+                std::fs::read_to_string(&diagnostics).unwrap()
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    for _ in 0..8 {
+        drop(UnixStream::connect(&socket).await.unwrap());
+    }
+    assert_eq!(
+        unsafe { libc::kill(server.id().unwrap() as i32, libc::SIGPIPE) },
+        0
+    );
+    let channel = Endpoint::from_static("http://[::]:50051")
+        .connect_with_connector(service_fn(move |_| {
+            let socket = socket.clone();
+            async move { UnixStream::connect(socket).await.map(TokioIo::new) }
+        }))
+        .await
+        .unwrap();
+    let version = RuntimeServiceClient::new(channel)
+        .version(VersionRequest::default())
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(version.runtime_name, "boxr");
+    server.kill().await.unwrap();
+}

@@ -510,7 +510,11 @@ Container stats report actual cgroup CPU/memory/fault counters and physical writ
 storage usage. Live updates support memory limits, CPU quota/period/shares, and permitted
 OOM adjustments; omitted controls are preserved. Failed multi-control updates can be
 partially applied, and return errors. RuntimeConfig reports the cgroupfs driver.
-Exec, attach, and port forwarding still return `UNIMPLEMENTED`;
+ExecSync runs inside the actual container namespaces and root with its configured
+identity, environment, capabilities, no-new-privileges, and seccomp filter. Output is
+limited to 16 MiB per stream; excess bytes are discarded without stopping the command.
+Timeouts and cancelled requests clean up their private execution cgroups.
+Streaming exec, attach, and port forwarding still return `UNIMPLEMENTED`;
 this is not yet a Kubernetes-ready or CRI-conformant runtime.
 The default socket is `/run/boxr/cri.sock`;
 its parent directory must already exist, be owned by the current user, and be

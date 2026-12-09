@@ -1,0 +1,234 @@
+use super::*;
+use std::io;
+use std::os::fd::AsRawFd;
+use std::os::unix::net::UnixStream;
+use std::os::unix::process::ExitStatusExt;
+use std::process::Stdio;
+use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::process::Command;
+
+const OUTPUT_LIMIT: usize = 16 * 1024 * 1024;
+
+impl Lifecycle {
+    pub async fn exec_sync(&self, request: ExecSyncRequest) -> Result<ExecSyncResponse, Status> {
+        if request.cmd.is_empty()
+            || request.cmd[0].is_empty()
+            || request.cmd.iter().any(|arg| arg.contains('\0'))
+        {
+            return Err(Status::invalid_argument(
+                "exec command must be nonempty and contain no NUL",
+            ));
+        }
+        let timeout = if request.timeout < 0 {
+            return Err(Status::invalid_argument(
+                "exec timeout must not be negative",
+            ));
+        } else if request.timeout == 0 {
+            None
+        } else {
+            let duration = Duration::from_secs(request.timeout as u64);
+            tokio::time::Instant::now()
+                .checked_add(duration)
+                .ok_or_else(|| Status::invalid_argument("exec timeout is too large"))?;
+            Some(duration)
+        };
+        let state = self.state.lock().await;
+        let container = state
+            .containers
+            .get(&request.container_id)
+            .filter(|container| !container.creating)
+            .ok_or_else(|| Status::not_found("container not found or creation is incomplete"))?;
+        let process = container
+            .process
+            .as_ref()
+            .ok_or_else(|| Status::failed_precondition("container is not running"))?;
+        if !process.running().map_err(internal)? {
+            return Err(Status::failed_precondition("container is not running"));
+        }
+        let mut group = ExecGroup::create(&container.cgroup).map_err(internal)?;
+        let (reader, writer) = UnixStream::pair().map_err(|error| internal(error.into()))?;
+        reader
+            .set_nonblocking(true)
+            .map_err(|error| internal(error.into()))?;
+        let setup =
+            tokio::net::UnixStream::from_std(reader).map_err(|error| internal(error.into()))?;
+        let descriptor = writer.as_raw_fd();
+        let mut command =
+            Command::new(std::env::current_exe().map_err(|error| internal(error.into()))?);
+        command
+            .arg("__internal-cri-exec")
+            .arg(self.bundle(&container.id).map_err(internal)?)
+            .arg(process.pid.to_string())
+            .arg(process.start_time.to_string())
+            .arg(&process.boot_id)
+            .arg(&group.path)
+            .args(&request.cmd)
+            .env_clear()
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        unsafe {
+            command.pre_exec(move || {
+                if libc::dup2(descriptor, 3) < 0 || libc::fcntl(3, libc::F_SETFD, 0) < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let mut child = match command.spawn() {
+            Ok(child) => child,
+            Err(error) => return Err(rollback_error(error.into(), group.finish())),
+        };
+        drop(command);
+        drop(writer);
+        drop(state);
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| Status::internal("exec stdout is unavailable"))?;
+        let stderr = child
+            .stderr
+            .take()
+            .ok_or_else(|| Status::internal("exec stderr is unavailable"))?;
+        let operation = async {
+            let wait = async {
+                let status = child.wait().await.map_err(|error| internal(error.into()))?;
+                cgroups::kill(&group.path).map_err(internal)?;
+                Ok::<_, Status>(status)
+            };
+            let (status, stdout, stderr, setup_error) =
+                tokio::try_join!(wait, capture(stdout), capture(stderr), setup_result(setup))?;
+            if !setup_error.is_empty() {
+                return Err(Status::internal(format!(
+                    "container exec setup failed: {}",
+                    String::from_utf8_lossy(&setup_error)
+                )));
+            }
+            let exit_code = status
+                .code()
+                .or_else(|| status.signal().map(|signal| 128 + signal))
+                .ok_or_else(|| Status::internal("exec did not report an exit status"))?;
+            Ok(ExecSyncResponse {
+                stdout,
+                stderr,
+                exit_code,
+            })
+        };
+        let result = if let Some(duration) = timeout {
+            match tokio::time::timeout(duration, operation).await {
+                Ok(result) => result,
+                Err(_) => Err(Status::deadline_exceeded("container exec timed out")),
+            }
+        } else {
+            operation.await
+        };
+        let stop = child.kill().await;
+        let cleanup = group.finish();
+        if let Err(error) = stop {
+            return Err(rollback_error(error.into(), cleanup));
+        }
+        if let Err(error) = cleanup {
+            return Err(internal(error.context("cleaning up CRI exec")));
+        }
+        result
+    }
+}
+
+async fn capture(mut pipe: impl AsyncRead + Unpin) -> Result<Vec<u8>, Status> {
+    let mut output = Vec::new();
+    let mut chunk = [0; 8192];
+    loop {
+        let count = pipe
+            .read(&mut chunk)
+            .await
+            .map_err(|error| internal(error.into()))?;
+        if count == 0 {
+            return Ok(output);
+        }
+        let retained = count.min(OUTPUT_LIMIT.saturating_sub(output.len()));
+        output.extend_from_slice(&chunk[..retained]);
+    }
+}
+
+async fn setup_result(pipe: tokio::net::UnixStream) -> Result<Vec<u8>, Status> {
+    let mut result = Vec::new();
+    pipe.take(8193)
+        .read_to_end(&mut result)
+        .await
+        .map_err(|error| internal(error.into()))?;
+    if result.len() > 8192 {
+        return Err(Status::internal("exec setup diagnostic exceeds its limit"));
+    }
+    Ok(result)
+}
+
+struct ExecGroup {
+    path: PathBuf,
+    removed: bool,
+}
+
+impl ExecGroup {
+    fn create(parent: &Path) -> Result<Self> {
+        cgroups::validate_path(parent)?;
+        let path = parent.join(format!("exec_{}", crate::new_container_id()));
+        fs::create_dir(&path).context("creating isolated exec cgroup")?;
+        Ok(Self {
+            path,
+            removed: false,
+        })
+    }
+
+    fn finish(&mut self) -> Result<()> {
+        if !self.removed {
+            cgroups::kill(&self.path)?;
+            cgroups::remove(&self.path)?;
+            self.removed = true;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for ExecGroup {
+    fn drop(&mut self) {
+        if let Err(error) = self.finish() {
+            eprintln!("CRI exec cleanup failed: {error:#}");
+        }
+    }
+}
+
+pub(super) fn cleanup_pending(state: &State) -> Result<()> {
+    for container in state.containers.values() {
+        let entries = match fs::read_dir(&container.cgroup) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error).context("reading pending exec cgroups"),
+        };
+        for entry in entries {
+            let entry = entry?;
+            let name = entry.file_name();
+            if let Some(id) = name.to_str().and_then(|name| name.strip_prefix("exec_")) {
+                state::validate_id(id)?;
+                cgroups::kill(&entry.path()).context("cleaning up interrupted exec")?;
+                cgroups::remove(&entry.path())?;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn exec_capture_caps_each_stream_and_drains_excess_without_error() {
+        for size in [OUTPUT_LIMIT, OUTPUT_LIMIT + 8192] {
+            let mut input = std::io::Cursor::new(vec![b'x'; size]);
+            let result = capture(&mut input).await.unwrap();
+            assert_eq!(result.len(), OUTPUT_LIMIT);
+            assert_eq!(input.position(), size as u64);
+            assert!(result.iter().all(|byte| *byte == b'x'));
+        }
+    }
+}

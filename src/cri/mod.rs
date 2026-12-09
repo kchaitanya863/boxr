@@ -132,10 +132,10 @@ runtime_service! {
     container_stats: ContainerStatsRequest => ContainerStatsResponse,
     list_container_stats: ListContainerStatsRequest => ListContainerStatsResponse,
     runtime_config: RuntimeConfigRequest => RuntimeConfigResponse,
+    exec_sync: ExecSyncRequest => ExecSyncResponse,
     }
     pending {
     reopen_container_log: ReopenContainerLogRequest => ReopenContainerLogResponse,
-    exec_sync: ExecSyncRequest => ExecSyncResponse,
     exec: ExecRequest => ExecResponse,
     attach: AttachRequest => AttachResponse,
     port_forward: PortForwardRequest => PortForwardResponse,
@@ -451,6 +451,10 @@ pub async fn serve(path: &Path) -> Result<()> {
 }
 
 pub async fn serve_with_image_store(path: &Path, image_store: ImageStore) -> Result<()> {
+    // The CLI's pipeline behavior must not terminate a server when a client disconnects.
+    if unsafe { libc::signal(libc::SIGPIPE, libc::SIG_IGN) } == libc::SIG_ERR {
+        return Err(std::io::Error::last_os_error()).context("ignoring CRI transport SIGPIPE");
+    }
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
