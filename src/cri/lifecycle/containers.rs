@@ -527,8 +527,7 @@ pub(super) fn apply_resources(
     let Some(resources) = resources else {
         return Ok(());
     };
-    if resources.cpu_shares != 0
-        || !resources.cpuset_cpus.is_empty()
+    if !resources.cpuset_cpus.is_empty()
         || !resources.cpuset_mems.is_empty()
         || !resources.hugepage_limits.is_empty()
         || !resources.unified.is_empty()
@@ -540,6 +539,11 @@ pub(super) fn apply_resources(
         memory_max_bytes: (resources.memory_limit_in_bytes != 0)
             .then_some(resources.memory_limit_in_bytes),
         cpu_quota_us: (resources.cpu_quota != 0).then_some(resources.cpu_quota),
+        cpu_shares: if resources.cpu_shares == 0 {
+            None
+        } else {
+            Some(u64::try_from(resources.cpu_shares).context("CPU shares must not be negative")?)
+        },
         cpu_period_us: if resources.cpu_period == 0 {
             None
         } else {

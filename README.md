@@ -506,8 +506,12 @@ unprivileged user namespaces, and `/dev/net/tun` for pod networking.
 Sandbox cgroup-parent names are scoped beneath that delegated runtime root;
 explicit `/sys/fs/cgroup/...` parents must already lie within it.
 Unsupported security and resource options are rejected rather than ignored.
-Exec, attach, port forwarding, container stats, and dynamic resource updates still
-return `UNIMPLEMENTED`; this is not yet a Kubernetes-ready or CRI-conformant runtime.
+Container stats report actual cgroup CPU/memory/fault counters and physical writable-layer
+storage usage. Live updates support memory limits, CPU quota/period/shares, and permitted
+OOM adjustments; omitted controls are preserved. Failed multi-control updates can be
+partially applied, and return errors. RuntimeConfig reports the cgroupfs driver.
+Exec, attach, and port forwarding still return `UNIMPLEMENTED`;
+this is not yet a Kubernetes-ready or CRI-conformant runtime.
 The default socket is `/run/boxr/cri.sock`;
 its parent directory must already exist, be owned by the current user, and be
 inaccessible to group and others. Existing socket paths are never replaced: remove

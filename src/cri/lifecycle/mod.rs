@@ -12,8 +12,10 @@ use tonic::Status;
 mod cgroups;
 mod containers;
 mod options;
+mod resources;
 mod sandboxes;
 mod state;
+mod stats;
 mod status;
 
 use state::{Process, State, Store};
@@ -115,6 +117,14 @@ impl Lifecycle {
             &fs::read(bundle.join("config.json")).context("reading CRI OCI configuration")?,
         )
         .context("decoding CRI OCI configuration")?;
+        let overlay = super::image_fs::parse_mounts(&fs::read("/proc/self/mountinfo")?)?
+            .contains(&bundle.join("rootfs"));
+        spec.annotations
+            .get_or_insert_with(Default::default)
+            .insert(
+                "boxr.cri.writableLayer".into(),
+                if overlay { "upper" } else { "rootfs" }.into(),
+            );
         spec.annotations
             .get_or_insert_with(Default::default)
             .insert(

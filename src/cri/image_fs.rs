@@ -4,8 +4,12 @@ use crate::storage::ImageStore;
 use anyhow::bail;
 use anyhow::{Context, Result};
 use std::collections::{BTreeMap, HashSet};
+use std::ffi::CString;
 use std::fs;
+use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 pub(super) fn usage(store: &ImageStore) -> Result<Vec<FilesystemUsage>> {
@@ -29,15 +33,86 @@ pub(super) fn usage(store: &ImageStore) -> Result<Vec<FilesystemUsage>> {
         let mount = find_mount(&path, &mounts)?;
         pending.push((path, mount));
     }
+    collect_usage(pending, totals, &mounts)
+}
 
+#[cfg(target_os = "linux")]
+pub(super) fn path_usage(path: &Path) -> Result<FilesystemUsage> {
+    let path = path.canonicalize().context("resolving writable layer")?;
+    let mounts = mounts(&path)?;
+    let mount = find_mount(&path, &mounts)?;
+    collect_usage(
+        vec![(path, mount.clone())],
+        BTreeMap::from([(mount, (0, 0))]),
+        &mounts,
+    )?
+    .pop()
+    .context("missing writable layer filesystem")
+}
+
+fn collect_usage(
+    roots: Vec<(PathBuf, PathBuf)>,
+    mut totals: BTreeMap<PathBuf, (u64, u64)>,
+    mounts: &[PathBuf],
+) -> Result<Vec<FilesystemUsage>> {
+    let mut roots = roots.into_iter();
+    let mut directories = Vec::<UsageDirectory>::new();
     let mut seen = HashSet::new();
-    while let Some((path, root_mount)) = pending.pop() {
+    loop {
+        let (path, root_mount, mut metadata, directory) =
+            if let Some(parent) = directories.last_mut() {
+                let Some(entry) = parent.entries.next() else {
+                    directories.pop();
+                    continue;
+                };
+                let entry = entry?;
+                let path = parent.path.join(entry.file_name());
+                if find_mount(&path, mounts)? != parent.root_mount {
+                    continue;
+                }
+                let metadata = entry.metadata()?;
+                let directory = if metadata.is_dir() {
+                    let name = CString::new(entry.file_name().as_bytes())?;
+                    let fd = unsafe {
+                        libc::openat(
+                            parent.file.as_raw_fd(),
+                            name.as_ptr(),
+                            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                        )
+                    };
+                    if fd < 0 {
+                        return Err(std::io::Error::last_os_error())
+                            .context("opening storage directory without following symlinks");
+                    }
+                    Some(unsafe { fs::File::from_raw_fd(fd) })
+                } else {
+                    None
+                };
+                (path, parent.root_mount.clone(), metadata, directory)
+            } else {
+                let Some((path, root_mount)) = roots.next() else {
+                    break;
+                };
+                let metadata = fs::symlink_metadata(&path)?;
+                let directory = if metadata.is_dir() {
+                    Some(
+                        fs::OpenOptions::new()
+                            .read(true)
+                            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                            .open(&path)?,
+                    )
+                } else {
+                    None
+                };
+                (path, root_mount, metadata, directory)
+            };
+        if let Some(file) = &directory {
+            metadata = file.metadata()?;
+        }
         let mount = find_mount(&path, &mounts)?;
         if mount != root_mount {
             continue;
         }
-        let metadata = fs::symlink_metadata(&path)
-            .with_context(|| format!("reading image storage {}", path.display()))?;
         if !seen.insert((metadata.dev(), metadata.ino())) {
             continue;
         }
@@ -55,12 +130,20 @@ pub(super) fn usage(store: &ImageStore) -> Result<Vec<FilesystemUsage>> {
             .1
             .checked_add(1)
             .context("image inode count overflow")?;
-        if metadata.is_dir() {
-            for entry in fs::read_dir(&path)
-                .with_context(|| format!("listing image storage {}", path.display()))?
-            {
-                pending.push((entry?.path(), root_mount.clone()));
-            }
+        if let Some(directory) = directory {
+            #[cfg(target_os = "linux")]
+            let descriptor_path = format!("/proc/self/fd/{}", directory.as_raw_fd());
+            #[cfg(not(target_os = "linux"))]
+            let descriptor_path = path.clone();
+            // Pin parents and reject symlink replacement while walking writable container data.
+            let entries = fs::read_dir(&descriptor_path)
+                .with_context(|| format!("listing storage {}", path.display()))?;
+            directories.push(UsageDirectory {
+                path,
+                root_mount,
+                file: directory,
+                entries,
+            });
         }
     }
     let timestamp = chrono::Utc::now()
@@ -83,6 +166,13 @@ pub(super) fn usage(store: &ImageStore) -> Result<Vec<FilesystemUsage>> {
             })
         })
         .collect()
+}
+
+struct UsageDirectory {
+    path: PathBuf,
+    root_mount: PathBuf,
+    file: fs::File,
+    entries: fs::ReadDir,
 }
 
 #[cfg(target_os = "linux")]

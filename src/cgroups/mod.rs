@@ -7,6 +7,10 @@ use std::path::PathBuf;
 mod strict;
 pub use strict::StrictResourceUpdate;
 
+fn cpu_shares_to_weight(shares: u64) -> u64 {
+    1 + (shares.clamp(2, 262_144) - 2) * 9_999 / 262_142
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct ResourceLimits {
     pub memory_max_bytes: Option<i64>,
@@ -350,7 +354,7 @@ impl CgroupV2Manager {
         }
 
         if let Some(shares) = limits.cpu_shares {
-            let weight = (1 + ((shares.saturating_sub(2)) * 9999) / 262142).clamp(1, 10000);
+            let weight = cpu_shares_to_weight(shares);
             let _ = fs::write(self.cgroup_path.join("cpu.weight"), weight.to_string());
         }
 

@@ -128,16 +128,17 @@ runtime_service! {
     remove_container: RemoveContainerRequest => RemoveContainerResponse,
     list_containers: ListContainersRequest => ListContainersResponse,
     container_status: ContainerStatusRequest => ContainerStatusResponse,
+    update_container_resources: UpdateContainerResourcesRequest => UpdateContainerResourcesResponse,
+    container_stats: ContainerStatsRequest => ContainerStatsResponse,
+    list_container_stats: ListContainerStatsRequest => ListContainerStatsResponse,
+    runtime_config: RuntimeConfigRequest => RuntimeConfigResponse,
     }
     pending {
-    update_container_resources: UpdateContainerResourcesRequest => UpdateContainerResourcesResponse,
     reopen_container_log: ReopenContainerLogRequest => ReopenContainerLogResponse,
     exec_sync: ExecSyncRequest => ExecSyncResponse,
     exec: ExecRequest => ExecResponse,
     attach: AttachRequest => AttachResponse,
     port_forward: PortForwardRequest => PortForwardResponse,
-    container_stats: ContainerStatsRequest => ContainerStatsResponse,
-    list_container_stats: ListContainerStatsRequest => ListContainerStatsResponse,
     pod_sandbox_stats: PodSandboxStatsRequest => PodSandboxStatsResponse,
     list_pod_sandbox_stats: ListPodSandboxStatsRequest => ListPodSandboxStatsResponse,
     update_runtime_config: UpdateRuntimeConfigRequest => UpdateRuntimeConfigResponse,
@@ -146,7 +147,6 @@ runtime_service! {
     restore_pod: RestorePodRequest => RestorePodResponse,
     list_metric_descriptors: ListMetricDescriptorsRequest => ListMetricDescriptorsResponse,
     list_pod_sandbox_metrics: ListPodSandboxMetricsRequest => ListPodSandboxMetricsResponse,
-    runtime_config: RuntimeConfigRequest => RuntimeConfigResponse,
     update_pod_sandbox_resources: UpdatePodSandboxResourcesRequest => UpdatePodSandboxResourcesResponse,
     }
 }

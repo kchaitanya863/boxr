@@ -11,6 +11,7 @@ pub struct StrictResourceUpdate {
     pub memory_max_bytes: Option<i64>,
     pub cpu_quota_us: Option<i64>,
     pub cpu_period_us: Option<u64>,
+    pub cpu_shares: Option<u64>,
 }
 
 impl CgroupV2Manager {
@@ -41,6 +42,12 @@ impl CgroupV2Manager {
             .is_some_and(|v| !(1_000..=1_000_000).contains(&v))
         {
             bail!("CPU period must be between 1000 and 1000000 microseconds");
+        }
+        if update
+            .cpu_shares
+            .is_some_and(|shares| !(2..=262_144).contains(&shares))
+        {
+            bail!("CPU shares must be between 2 and 262144");
         }
 
         let cpu = if update.cpu_quota_us.is_some() || update.cpu_period_us.is_some() {
@@ -78,6 +85,12 @@ impl CgroupV2Manager {
         if let Some(cpu) = cpu {
             write_existing(&path.join("cpu.max"), &cpu)?;
         }
+        if let Some(shares) = update.cpu_shares {
+            write_existing(
+                &path.join("cpu.weight"),
+                &super::cpu_shares_to_weight(shares).to_string(),
+            )?;
+        }
         Ok(())
     }
 }
@@ -95,6 +108,37 @@ fn write_existing(path: &Path, value: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn maps_cpu_shares_and_validates_them_before_other_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("cpu.weight"), "100").unwrap();
+        fs::write(dir.path().join("memory.max"), "8192").unwrap();
+        let manager = CgroupV2Manager::from_path(dir.path().to_path_buf());
+        manager
+            .apply_v2_limits_strict(&StrictResourceUpdate {
+                cpu_shares: Some(1024),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(
+            fs::read_to_string(dir.path().join("cpu.weight")).unwrap(),
+            "39"
+        );
+        assert!(
+            manager
+                .apply_v2_limits_strict(&StrictResourceUpdate {
+                    memory_max_bytes: Some(4096),
+                    cpu_shares: Some(1),
+                    ..Default::default()
+                })
+                .is_err()
+        );
+        assert_eq!(
+            fs::read_to_string(dir.path().join("memory.max")).unwrap(),
+            "8192"
+        );
+    }
 
     #[test]
     fn updates_values_and_preserves_unspecified_cpu_field() {

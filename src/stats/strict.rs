@@ -7,6 +7,9 @@ pub struct CgroupV2Stats {
     pub cpu_usage_nanos: u64,
     pub memory_usage_bytes: u64,
     pub memory_working_set_bytes: u64,
+    pub memory_rss_bytes: u64,
+    pub minor_page_faults: u64,
+    pub major_page_faults: u64,
     pub memory_limit_bytes: Option<u64>,
     pub pids: u64,
 }
@@ -18,7 +21,12 @@ pub fn read_cgroup_v2_stats(path: &Path) -> Result<CgroupV2Stats> {
         .checked_mul(1_000)
         .ok_or_else(|| anyhow!("CPU usage overflows nanoseconds"))?;
     let memory_usage_bytes = read_number(&path.join("memory.current"))?;
-    let inactive_file = read_stat_field(&path.join("memory.stat"), "inactive_file")?;
+    let memory_stat_path = path.join("memory.stat");
+    let memory_stat = fs::read_to_string(&memory_stat_path).context("reading memory.stat")?;
+    let inactive_file = parse_stat_field(&memory_stat, &memory_stat_path, "inactive_file")?;
+    let memory_rss_bytes = parse_stat_field(&memory_stat, &memory_stat_path, "anon")?;
+    let page_faults = parse_stat_field(&memory_stat, &memory_stat_path, "pgfault")?;
+    let major_page_faults = parse_stat_field(&memory_stat, &memory_stat_path, "pgmajfault")?;
     let memory_max = read_value(&path.join("memory.max"))?;
     let memory_limit_bytes = if memory_max == "max" {
         None
@@ -33,6 +41,11 @@ pub fn read_cgroup_v2_stats(path: &Path) -> Result<CgroupV2Stats> {
         cpu_usage_nanos,
         memory_usage_bytes,
         memory_working_set_bytes: memory_usage_bytes.saturating_sub(inactive_file),
+        memory_rss_bytes,
+        minor_page_faults: page_faults
+            .checked_sub(major_page_faults)
+            .context("major memory faults exceed total faults")?,
+        major_page_faults,
         memory_limit_bytes,
         pids: read_number(&path.join("pids.current"))?,
     })
@@ -54,6 +67,10 @@ fn read_number(path: &Path) -> Result<u64> {
 fn read_stat_field(path: &Path, key: &str) -> Result<u64> {
     let contents =
         fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+    parse_stat_field(&contents, path, key)
+}
+
+fn parse_stat_field(contents: &str, path: &Path, key: &str) -> Result<u64> {
     for line in contents.lines() {
         let mut fields = line.split_whitespace();
         if fields.next() == Some(key) {
@@ -78,7 +95,11 @@ mod tests {
     fn write_sample(path: &Path) {
         fs::write(path.join("cpu.stat"), "usage_usec 150\nuser_usec 100\n").unwrap();
         fs::write(path.join("memory.current"), "4096\n").unwrap();
-        fs::write(path.join("memory.stat"), "anon 3000\ninactive_file 1000\n").unwrap();
+        fs::write(
+            path.join("memory.stat"),
+            "anon 3000\ninactive_file 1000\npgfault 22\npgmajfault 2\n",
+        )
+        .unwrap();
         fs::write(path.join("memory.max"), "max\n").unwrap();
         fs::write(path.join("pids.current"), "2\n").unwrap();
     }
@@ -93,6 +114,9 @@ mod tests {
                 cpu_usage_nanos: 150_000,
                 memory_usage_bytes: 4096,
                 memory_working_set_bytes: 3096,
+                memory_rss_bytes: 3000,
+                minor_page_faults: 20,
+                major_page_faults: 2,
                 memory_limit_bytes: None,
                 pids: 2,
             }

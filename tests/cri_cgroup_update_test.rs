@@ -43,6 +43,7 @@ fn strict_update_writes_real_cgroup_controls() {
             memory_max_bytes: Some(268_435_456),
             cpu_quota_us: Some(50_000),
             cpu_period_us: Some(100_000),
+            cpu_shares: Some(1024),
         })
         .unwrap();
     assert_eq!(
@@ -54,6 +55,10 @@ fn strict_update_writes_real_cgroup_controls() {
         "50000 100000"
     );
     assert!(path.join("pids.max").exists());
+    assert_eq!(
+        fs::read_to_string(path.join("cpu.weight")).unwrap().trim(),
+        "39"
+    );
     fs::write(path.join("cgroup.procs"), std::process::id().to_string()).unwrap();
     let stats = boxr::stats::read_cgroup_v2_stats(&path).unwrap();
     assert_eq!(stats.memory_limit_bytes, Some(268_435_456));
