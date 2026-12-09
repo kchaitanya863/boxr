@@ -134,10 +134,10 @@ runtime_service! {
     runtime_config: RuntimeConfigRequest => RuntimeConfigResponse,
     exec_sync: ExecSyncRequest => ExecSyncResponse,
     exec: ExecRequest => ExecResponse,
+    attach: AttachRequest => AttachResponse,
     }
     pending {
     reopen_container_log: ReopenContainerLogRequest => ReopenContainerLogResponse,
-    attach: AttachRequest => AttachResponse,
     port_forward: PortForwardRequest => PortForwardResponse,
     pod_sandbox_stats: PodSandboxStatsRequest => PodSandboxStatsResponse,
     list_pod_sandbox_stats: ListPodSandboxStatsRequest => ListPodSandboxStatsResponse,

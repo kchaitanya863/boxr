@@ -517,7 +517,11 @@ Timeouts and cancelled requests clean up their private execution cgroups.
 Streaming exec supports the Kubernetes SPDY transport, including real terminal resize,
 binary stdin/stdout/stderr, and v4 exit status. It uses loopback HTTP with random,
 single-use URLs that expire after 60 seconds and bounded I/O queues.
-The WebSocket transport is not yet supported. Attach and port forwarding still return `UNIMPLEMENTED`;
+Attach uses the running init process's actual pipes or terminal, preserves logging,
+honors `stdin_once`, and supports reattachment without replaying log history.
+Its native I/O broker survives CRI server restarts; containers created before this
+support must be recreated to enable Attach. WebSocket streaming is not yet supported.
+Port forwarding still returns `UNIMPLEMENTED`;
 this is not yet a Kubernetes-ready or CRI-conformant runtime.
 The default socket is `/run/boxr/cri.sock`;
 its parent directory must already exist, be owned by the current user, and be

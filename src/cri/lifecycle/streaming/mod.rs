@@ -9,6 +9,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Semaphore;
 use tokio::task::{JoinHandle, JoinSet};
 
+mod attachment;
 mod execution;
 mod spdy;
 
@@ -17,7 +18,21 @@ const REQUEST_TTL: Duration = Duration::from_secs(60);
 #[derive(Default)]
 pub(super) struct Registry {
     address: OnceLock<SocketAddr>,
-    pending: Mutex<BTreeMap<String, (Instant, ExecRequest)>>,
+    pending: Mutex<BTreeMap<String, (Instant, Pending)>>,
+}
+
+enum Pending {
+    Exec(ExecRequest),
+    Attach(AttachRequest),
+}
+
+impl Pending {
+    fn kind(&self) -> &'static str {
+        match self {
+            Self::Exec(_) => "exec",
+            Self::Attach(_) => "attach",
+        }
+    }
 }
 
 pub(in crate::cri) struct Server(JoinHandle<()>);
@@ -34,24 +49,67 @@ impl Lifecycle {
         if !(request.stdin || request.stdout || request.stderr) || (request.tty && request.stderr) {
             return Err(Status::invalid_argument("invalid exec stream selection"));
         }
-        {
-            let state = self.state.lock().await;
-            let container = state
-                .containers
-                .get(&request.container_id)
-                .filter(|container| !container.creating)
-                .ok_or_else(|| Status::not_found("container not found"))?;
-            if !container
-                .process
-                .as_ref()
-                .map(Process::running)
-                .transpose()
-                .map_err(internal)?
-                .unwrap_or(false)
-            {
-                return Err(Status::failed_precondition("container is not running"));
-            }
+        self.streaming_container(&request.container_id).await?;
+        Ok(ExecResponse {
+            url: self.streaming_url(Pending::Exec(request)).await?,
+        })
+    }
+
+    pub async fn attach(&self, request: AttachRequest) -> Result<AttachResponse, Status> {
+        if !(request.stdin || request.stdout || request.stderr) || (request.tty && request.stderr) {
+            return Err(Status::invalid_argument("invalid attach stream selection"));
         }
+        let config = self.streaming_container(&request.container_id).await?;
+        if request.tty != config.tty || (request.stdin && !config.stdin) {
+            return Err(Status::invalid_argument(
+                "attach streams do not match container configuration",
+            ));
+        }
+        use std::os::unix::fs::FileTypeExt;
+        let socket = self
+            .bundle(&request.container_id)
+            .map_err(internal)?
+            .join("cri-io.sock");
+        match fs::symlink_metadata(socket) {
+            Ok(metadata) if metadata.file_type().is_socket() => {}
+            Ok(_) => {
+                return Err(Status::failed_precondition(
+                    "container attach socket is not a socket",
+                ));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Err(Status::failed_precondition(
+                    "container has no persistent I/O broker; recreate it to enable attach",
+                ));
+            }
+            Err(error) => return Err(internal(error.into())),
+        }
+        Ok(AttachResponse {
+            url: self.streaming_url(Pending::Attach(request)).await?,
+        })
+    }
+
+    async fn streaming_container(&self, id: &str) -> Result<ContainerConfig, Status> {
+        let state = self.state.lock().await;
+        let container = state
+            .containers
+            .get(id)
+            .filter(|container| !container.creating)
+            .ok_or_else(|| Status::not_found("container not found"))?;
+        if !container
+            .process
+            .as_ref()
+            .map(Process::running)
+            .transpose()
+            .map_err(internal)?
+            .unwrap_or(false)
+        {
+            return Err(Status::failed_precondition("container is not running"));
+        }
+        container.config().map_err(internal)
+    }
+
+    async fn streaming_url(&self, request: Pending) -> Result<String, Status> {
         let address = self
             .streaming
             .address
@@ -69,10 +127,9 @@ impl Lifecycle {
                 "too many unused streaming requests",
             ));
         }
+        let kind = request.kind();
         pending.insert(token.clone(), (Instant::now(), request));
-        Ok(ExecResponse {
-            url: format!("http://{address}/exec/{token}"),
-        })
+        Ok(format!("http://{address}/{kind}/{token}"))
     }
 }
 
@@ -137,10 +194,15 @@ async fn handle(lifecycle: Weak<Lifecycle>, mut socket: TcpStream) -> Result<()>
         spdystream_rs::server::parse_upgrade_request(&mut socket),
     )
     .await??;
-    let Some(token) = request
+    let Some((kind, token)) = request
         .path
-        .strip_prefix("/exec/")
-        .filter(|token| token.len() == 64 && token.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        .strip_prefix('/')
+        .and_then(|path| path.split_once('/'))
+        .filter(|(kind, token)| {
+            matches!(*kind, "exec" | "attach")
+                && token.len() == 64
+                && token.bytes().all(|byte| byte.is_ascii_hexdigit())
+        })
     else {
         return reject(&mut socket, "404 Not Found").await;
     };
@@ -159,7 +221,9 @@ async fn handle(lifecycle: Weak<Lifecycle>, mut socket: TcpStream) -> Result<()>
     }
     let lifecycle = lifecycle.upgrade().context("CRI runtime stopped")?;
     let pending = lifecycle.streaming.pending.lock().await.remove(token);
-    let Some((_, request)) = pending.filter(|(created, _)| created.elapsed() < REQUEST_TTL) else {
+    let Some((_, request)) = pending
+        .filter(|(created, request)| created.elapsed() < REQUEST_TTL && request.kind() == kind)
+    else {
         return reject(&mut socket, "403 Forbidden").await;
     };
     spdystream_rs::server::send_upgrade_response_with_protocol(
@@ -169,8 +233,14 @@ async fn handle(lifecycle: Weak<Lifecycle>, mut socket: TcpStream) -> Result<()>
     .await?;
     let (session, outgoing) = spdy::Session::new();
     let (incoming, streams) = tokio::sync::mpsc::channel(16);
+    let operation = async {
+        match request {
+            Pending::Exec(request) => execution::run(&lifecycle, request, streams).await,
+            Pending::Attach(request) => attachment::run(&lifecycle, request, streams).await,
+        }
+    };
     tokio::select! {
         result = session.drive(socket, outgoing, incoming) => result,
-        result = execution::run(&lifecycle, request, streams) => result,
+        result = operation => result,
     }
 }

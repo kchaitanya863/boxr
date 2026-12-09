@@ -5,22 +5,24 @@ use std::os::unix::process::ExitStatusExt;
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::sync::mpsc;
 
-pub(super) async fn run(
-    lifecycle: &Lifecycle,
-    request: ExecRequest,
-    mut incoming: mpsc::Receiver<Stream>,
-) -> Result<()> {
+pub(super) async fn negotiate(
+    stdin: bool,
+    stdout: bool,
+    stderr: bool,
+    tty: bool,
+    incoming: &mut mpsc::Receiver<Stream>,
+) -> Result<BTreeMap<String, Stream>> {
     let mut expected = vec!["error"];
-    if request.stdin {
+    if stdin {
         expected.push("stdin");
     }
-    if request.stdout {
+    if stdout {
         expected.push("stdout");
     }
-    if request.stderr {
+    if stderr {
         expected.push("stderr");
     }
-    if request.tty {
+    if tty {
         expected.push("resize");
     }
     let mut streams = BTreeMap::new();
@@ -44,6 +46,22 @@ pub(super) async fn run(
     })
     .await
     .context("exec stream negotiation timed out")??;
+    Ok(streams)
+}
+
+pub(super) async fn run(
+    lifecycle: &Lifecycle,
+    request: ExecRequest,
+    mut incoming: mpsc::Receiver<Stream>,
+) -> Result<()> {
+    let mut streams = negotiate(
+        request.stdin,
+        request.stdout,
+        request.stderr,
+        request.tty,
+        &mut incoming,
+    )
+    .await?;
     let error = streams
         .remove("error")
         .context("missing exec error stream")?;
@@ -205,23 +223,37 @@ async fn input_data(
 }
 
 #[derive(serde::Deserialize)]
-struct Size {
+pub(super) struct Size {
     #[serde(rename = "Width")]
-    width: u16,
+    pub width: u16,
     #[serde(rename = "Height")]
-    height: u16,
+    pub height: u16,
 }
 
 async fn resize(input: Option<Stream>, terminal: Option<Pty>) -> Result<()> {
+    sizes(input, |size| {
+        let result = terminal
+            .as_ref()
+            .context("resize requested without a terminal")
+            .and_then(|terminal| terminal.resize(size.width, size.height).map_err(Into::into));
+        async { result }
+    })
+    .await
+}
+
+pub(super) async fn sizes<F, Fut>(input: Option<Stream>, mut apply: F) -> Result<()>
+where
+    F: FnMut(Size) -> Fut,
+    Fut: std::future::Future<Output = Result<()>>,
+{
     if let Some(mut input) = input {
-        let terminal = terminal.context("resize requested without a terminal")?;
         let mut buffer = Vec::new();
         while let Some(data) = input.read().await? {
             buffer.extend_from_slice(&data);
             let mut messages = serde_json::Deserializer::from_slice(&buffer).into_iter::<Size>();
             for message in messages.by_ref() {
                 match message {
-                    Ok(size) => terminal.resize(size.width, size.height)?,
+                    Ok(size) => apply(size).await?,
                     Err(error) if error.is_eof() => break,
                     Err(error) => return Err(error).context("invalid terminal size"),
                 }
@@ -239,7 +271,7 @@ async fn resize(input: Option<Stream>, terminal: Option<Pty>) -> Result<()> {
     Ok(())
 }
 
-async fn send_status(error: &Stream, result: Result<i32>) -> Result<()> {
+pub(super) async fn send_status(error: &Stream, result: Result<i32>) -> Result<()> {
     let status = match result {
         Ok(0) => serde_json::json!({"status":"Success"}),
         Ok(code) => serde_json::json!({

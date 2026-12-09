@@ -191,6 +191,13 @@ impl Lifecycle {
             let bundle = self.bundle(&id)?;
             let mut spec: Spec = serde_json::from_slice(&fs::read(bundle.join("config.json"))?)?;
             spec.process.args = command;
+            spec.process.terminal = config.tty;
+            spec.annotations
+                .get_or_insert_with(Default::default)
+                .insert("boxr.attach_stdin".into(), config.stdin.to_string());
+            spec.annotations
+                .get_or_insert_with(Default::default)
+                .insert("boxr.cri.stdinOnce".into(), config.stdin_once.to_string());
             spec.save_to_bundle(&bundle)?;
             // Members use the sandbox DNS files, without reconfiguring its network namespace.
             for name in ["resolv.conf", "hosts"] {

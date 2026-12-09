@@ -25,6 +25,7 @@ mod namespace_tests;
 
 #[path = "linux/cri_exec.rs"]
 mod cri_exec;
+pub(crate) mod cri_io;
 
 pub fn run_cri_exec(args: &[String]) -> Result<i32> {
     cri_exec::run(args)
@@ -1262,9 +1263,15 @@ pub fn run_conmon_supervisor(args: &[String]) -> Result<i32> {
         .unwrap_or_else(|| bundle_path.join(format!("{container_id}-ctr.log")));
 
     let conmon_bin = bundle_path.join("conmon");
+    let cri_io_enabled = spec_opt
+        .as_ref()
+        .and_then(|spec| spec.annotations.as_ref())
+        .is_some_and(|annotations| annotations.contains_key("boxr.cri.stdinOnce"));
     let mut cmd = std::process::Command::new(&conmon_bin);
     cmd.arg("__internal-trampoline").arg(bundle_path);
-    if !detach && io_policy.attach_stdin {
+    if detach && cri_io_enabled && io_policy.attach_stdin {
+        cmd.stdin(Stdio::piped());
+    } else if !detach && io_policy.attach_stdin {
         cmd.stdin(Stdio::inherit());
     } else {
         cmd.stdin(Stdio::null());
@@ -1306,17 +1313,17 @@ pub fn run_conmon_supervisor(args: &[String]) -> Result<i32> {
             .and_then(|s| s.to_str())
             .unwrap_or("")
             .to_string();
-        let wants_pty = fs::read_to_string(bundle_path.join("config.json"))
-            .ok()
-            .and_then(|s| serde_json::from_str::<Spec>(&s).ok())
-            .is_some_and(|sp| {
-                sp.process.terminal
-                    || sp
-                        .process
-                        .args
-                        .iter()
-                        .any(|a| a.ends_with("/init") || a == "init" || a.ends_with("/systemd"))
-            });
+        let wants_pty =
+            fs::read_to_string(bundle_path.join("config.json"))
+                .ok()
+                .and_then(|s| serde_json::from_str::<Spec>(&s).ok())
+                .is_some_and(|sp| {
+                    sp.process.terminal
+                        || !cri_io_enabled
+                            && sp.process.args.iter().any(|a| {
+                                a.ends_with("/init") || a == "init" || a.ends_with("/systemd")
+                            })
+                });
         let runs_systemd_init = fs::read_to_string(bundle_path.join("config.json"))
             .ok()
             .and_then(|s| serde_json::from_str::<Spec>(&s).ok())
@@ -1351,24 +1358,68 @@ pub fn run_conmon_supervisor(args: &[String]) -> Result<i32> {
             } else {
                 None
             };
+            if cri_io_enabled && wants_pty && pty_pair.is_none() {
+                anyhow::bail!("allocating CRI container terminal failed");
+            }
             let mut pty_slave_keepalive = None;
             let mut h_pty = None;
+            let native_io = if cri_io_enabled {
+                let stdin_once = spec_opt
+                    .as_ref()
+                    .and_then(|spec| spec.annotations.as_ref())
+                    .and_then(|annotations| annotations.get("boxr.cri.stdinOnce"))
+                    .is_some_and(|value| value == "true");
+                Some(cri_io::Broker::start(bundle_path, wants_pty, stdin_once)?)
+            } else {
+                None
+            };
             if let Some((master_file, slave_file, slave_name)) = pty_pair {
+                if let Some(io) = &native_io {
+                    io.hub.set_input(master_file.try_clone()?)?;
+                }
                 #[cfg(unix)]
                 {
                     use std::os::unix::fs::PermissionsExt;
-                    let _ = fs::set_permissions(&slave_name, fs::Permissions::from_mode(0o666));
+                    if cri_io_enabled {
+                        fs::set_permissions(&slave_name, fs::Permissions::from_mode(0o600))?;
+                    } else {
+                        let _ = fs::set_permissions(&slave_name, fs::Permissions::from_mode(0o666));
+                    }
                 }
-                let _ = fs::write(bundle_path.join("attach-pty"), slave_name.as_bytes());
+                if cri_io_enabled {
+                    fs::write(bundle_path.join("attach-pty"), slave_name.as_bytes())?;
+                    for file in [&master_file, &slave_file] {
+                        use std::os::fd::AsRawFd;
+                        if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) }
+                            < 0
+                        {
+                            return Err(std::io::Error::last_os_error())
+                                .context("protecting CRI terminal descriptors");
+                        }
+                    }
+                } else {
+                    let _ = fs::write(bundle_path.join("attach-pty"), slave_name.as_bytes());
+                }
                 pty_slave_keepalive = Some(slave_file);
                 let path = k8s_log_path.clone();
+                let hub = native_io.as_ref().map(|io| io.hub.clone());
                 h_pty = Some(thread::spawn(move || {
-                    crate::logging::tee_k8s_stream(master_file, path, "stdout", false);
+                    let reader = cri_io::Reader::new(master_file, hub, cri_io::STDOUT);
+                    crate::logging::tee_k8s_stream(reader, path, "stdout", false);
                 }));
             }
             let mut child = cmd
                 .spawn()
                 .context("spawn trampoline from conmon supervisor")?;
+            if let Some(io) = &native_io {
+                if let Some(input) = child.stdin.take() {
+                    if !wants_pty {
+                        use std::os::fd::{FromRawFd, IntoRawFd};
+                        io.hub
+                            .set_input(unsafe { fs::File::from_raw_fd(input.into_raw_fd()) })?;
+                    }
+                }
+            }
             let child_pid = child.id() as i32;
             fs::write(bundle_path.join("vm.pid"), child_pid.to_string())?;
             fs::write(bundle_path.join("pid"), child_pid.to_string())?;
@@ -1397,9 +1448,15 @@ pub fn run_conmon_supervisor(args: &[String]) -> Result<i32> {
                 let stderr = child.stderr.take();
                 let path = k8s_log_path.clone();
                 let is_j = journald;
+                let hub = native_io
+                    .as_ref()
+                    .filter(|_| !wants_pty)
+                    .map(|io| io.hub.clone());
+                let error_hub = hub.clone();
                 let h_out = stdout.map(|pipe| {
                     let path = path.clone();
                     thread::spawn(move || {
+                        let pipe = cri_io::Reader::new(pipe, hub, cri_io::STDOUT);
                         if is_j {
                             tee_reader_to_journal(pipe, Some(path), "stdout");
                         } else {
@@ -1410,6 +1467,7 @@ pub fn run_conmon_supervisor(args: &[String]) -> Result<i32> {
                 let h_err = stderr.map(|pipe| {
                     let path = k8s_log_path.clone();
                     thread::spawn(move || {
+                        let pipe = cri_io::Reader::new(pipe, error_hub, cri_io::STDERR);
                         if is_j {
                             tee_reader_to_journal(pipe, Some(path), "stderr");
                         } else {
@@ -1457,6 +1515,7 @@ pub fn run_conmon_supervisor(args: &[String]) -> Result<i32> {
                 }
                 status
             };
+            drop(native_io);
             let mut exit_code = status.code().unwrap_or(1);
             let still_current_conmon = fs::read_to_string(bundle_path.join("conmon.pid"))
                 .ok()
@@ -2408,6 +2467,7 @@ pub fn run_trampoline(args: &[String]) -> Result<i32> {
                 drop(child_sock);
                 drop(donor_userns);
                 drop(target_ns_fds);
+                cri_io::release_supervisor_stdin(&spec)?;
                 // 1. Wait for child to unshare/join user namespace
                 let mut sync_buf = [0u8; 5];
                 parent_sock
@@ -3113,6 +3173,7 @@ pub fn run_trampoline(args: &[String]) -> Result<i32> {
                     Ok(ForkResult::Parent { child: grandchild }) => {
                         drop(gc_child_sock);
                         drop(exec_sync_child);
+                        cri_io::release_supervisor_stdin(&spec)?;
                         let mut pid_file = fs::File::create(bundle_path.join("container.pid")).ok();
                         let _ = child_sock.write_all(&grandchild.as_raw().to_le_bytes());
                         let mut cgok = [0u8; 4];
@@ -3432,6 +3493,7 @@ pub fn run_trampoline(args: &[String]) -> Result<i32> {
         // Fork: child will become PID 1 inside the new PID namespace
         match unsafe { fork() }? {
             ForkResult::Parent { child } => {
+                cri_io::release_supervisor_stdin(&spec)?;
                 let _ = fs::write(
                     bundle_path.join("container.pid"),
                     child.as_raw().to_string(),
@@ -5479,10 +5541,36 @@ fn open_detach_pty_pair() -> Option<(std::fs::File, std::fs::File, String)> {
     Some((master_file, slave_file, slave_name))
 }
 
-fn attach_stdio_to_bundle_pty(bundle_path: &Path) {
+fn attach_stdio_to_bundle_pty(bundle_path: &Path, strict: bool) -> Result<()> {
     let slave_path = bundle_path.join("attach-pty");
+    if strict {
+        use std::os::fd::AsRawFd;
+        let name = fs::read_to_string(&slave_path).context("reading CRI terminal path")?;
+        let slave = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(name.trim())
+            .context("opening CRI container terminal")?;
+        if unsafe { libc::getsid(0) != libc::getpid() && libc::setsid() < 0 } {
+            return Err(std::io::Error::last_os_error()).context("creating CRI terminal session");
+        }
+        if unsafe { libc::ioctl(slave.as_raw_fd(), libc::TIOCSCTTY, 0) } < 0 {
+            return Err(std::io::Error::last_os_error())
+                .context("setting CRI controlling terminal");
+        }
+        for descriptor in [0, 1, 2] {
+            if unsafe { libc::dup2(slave.as_raw_fd(), descriptor) } < 0 {
+                return Err(std::io::Error::last_os_error()).context("connecting CRI terminal");
+            }
+        }
+        return Ok(());
+    }
     if let Ok(name) = fs::read_to_string(&slave_path) {
-        if let Ok(slave) = fs::File::open(name.trim()) {
+        if let Ok(slave) = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(name.trim())
+        {
             use std::os::unix::io::AsRawFd;
             let fd = slave.as_raw_fd();
             unsafe {
@@ -5492,6 +5580,7 @@ fn attach_stdio_to_bundle_pty(bundle_path: &Path) {
             }
         }
     }
+    Ok(())
 }
 
 fn userns_mapping_mode_from_spec(spec: &Spec) -> crate::security::UsernsMappingMode {
@@ -6231,7 +6320,11 @@ fn run_container_child(
     }
 
     if spec.process.terminal {
-        attach_stdio_to_bundle_pty(bundle_path);
+        let strict = spec
+            .annotations
+            .as_ref()
+            .is_some_and(|annotations| annotations.contains_key("boxr.cri.stdinOnce"));
+        attach_stdio_to_bundle_pty(bundle_path, strict)?;
     }
 
     let dev_path = rootfs.join("dev");
