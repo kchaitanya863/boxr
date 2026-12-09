@@ -65,6 +65,24 @@ impl Lifecycle {
                 "invalid sandbox network namespace mode",
             ));
         }
+        let host_tap_prefix = if host_network {
+            None
+        } else {
+            match std::env::var("BOXR_CRI_HOST_TAP_PREFIX") {
+                Ok(prefix) if unsafe { libc::geteuid() } != 0 => Some(prefix),
+                Ok(_) => {
+                    return Err(Status::failed_precondition(
+                        "CRI bridge requires rootless Boxr",
+                    ));
+                }
+                Err(std::env::VarError::NotPresent) => None,
+                Err(std::env::VarError::NotUnicode(_)) => {
+                    return Err(Status::failed_precondition(
+                        "CRI bridge TAP prefix is not UTF-8",
+                    ));
+                }
+            }
+        };
         let mut args = RunArgs {
             image: image.id,
             pull: Some("never".into()),
@@ -133,6 +151,15 @@ impl Lifecycle {
                 super::containers::apply_resources(&leaf, linux.overhead.as_ref())?;
             }
             self.configure_bundle(&id, &leaf)?;
+            if let Some(prefix) = host_tap_prefix {
+                let bundle = self.bundle(&id)?;
+                let mut spec: Spec =
+                    serde_json::from_slice(&fs::read(bundle.join("config.json"))?)?;
+                spec.annotations
+                    .get_or_insert_with(Default::default)
+                    .insert("boxr.cri.hostTapPrefix".into(), prefix);
+                spec.save_to_bundle(&bundle)?;
+            }
             let process = self
                 .start(&id)
                 .await

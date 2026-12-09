@@ -2476,6 +2476,12 @@ pub fn run_trampoline(args: &[String]) -> Result<i32> {
         use std::io::{Read, Write};
         use std::os::unix::net::UnixStream;
 
+        let bridge_port = spec
+            .annotations
+            .as_ref()
+            .and_then(|annotations| annotations.get("boxr.cri.hostTapPrefix"))
+            .map(|prefix| crate::network::usernet::bridge::Port::open(bundle_path, prefix))
+            .transpose()?;
         let use_pasta = network_mode.should_use_pasta();
         let requires_netns = network_mode.requires_new_netns();
         let donor_userns = find_donor_userns_fd(&spec);
@@ -2898,7 +2904,11 @@ pub fn run_trampoline(args: &[String]) -> Result<i32> {
                             .map(|(ifn, _, _)| ifn.as_str())
                             .or_else(|| net_ifaces.first().map(|(ifn, _, _)| ifn.as_str()))
                             .unwrap_or("eth0");
-                        if let Ok(tap_file) = platform::create_tap_device(primary_ifname) {
+                        let tap = platform::create_tap_device(primary_ifname);
+                        if tap.is_err() && bridge_port.is_some() {
+                            return Err(tap.unwrap_err()).context("creating CRI bridge pod TAP");
+                        }
+                        if let Ok(tap_file) = tap {
                             if let Ok(mac_str) =
                                 fs::read_to_string(bundle_path.join("mac_address.txt"))
                             {
@@ -3077,6 +3087,9 @@ pub fn run_trampoline(args: &[String]) -> Result<i32> {
                                     _extra_tap_files.push(tf);
                                 }
                             }
+                            if let Some(port) = &bridge_port {
+                                port.configure(primary_ifname)?;
+                            }
                             // Fork background TAP engine worker before unsharing PID namespace
                             match unsafe { fork() } {
                                 Ok(ForkResult::Child) => {
@@ -3093,12 +3106,25 @@ pub fn run_trampoline(args: &[String]) -> Result<i32> {
                                             }
                                         }
                                     }
-                                    platform::run_tap_network_loop(
-                                        bundle_path,
-                                        tap_file,
-                                        &ports,
-                                        host_netns_for_tap,
-                                    );
+                                    if let Some(port) = bridge_port {
+                                        crate::network::usernet::relay::spawn_in_netns_peer_listener(bundle_path);
+                                        let engine = crate::network::usernet::UserNetEngine::new(
+                                            Some(bundle_path),
+                                            &ports,
+                                            host_netns_for_tap,
+                                        );
+                                        if let Err(error) = port.run(tap_file, engine) {
+                                            eprintln!("CRI bridge TAP worker failed: {error:#}");
+                                            std::process::exit(1);
+                                        }
+                                    } else {
+                                        platform::run_tap_network_loop(
+                                            bundle_path,
+                                            tap_file,
+                                            &ports,
+                                            host_netns_for_tap,
+                                        );
+                                    }
                                     std::process::exit(0);
                                 }
                                 Ok(ForkResult::Parent { child: tap_child }) => {
@@ -3107,6 +3133,9 @@ pub fn run_trampoline(args: &[String]) -> Result<i32> {
                                         tap_child.as_raw().to_string(),
                                     );
                                     tap_worker_pid = Some(tap_child);
+                                }
+                                Err(error) if bridge_port.is_some() => {
+                                    return Err(error).context("starting CRI bridge TAP worker");
                                 }
                                 Err(_) => {}
                             }

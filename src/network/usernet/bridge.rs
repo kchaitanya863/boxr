@@ -1,0 +1,214 @@
+use super::*;
+use anyhow::{Context, Result, bail};
+use std::fs::{self, File};
+use std::io::{self, Read, Write};
+use std::net::Ipv4Addr;
+use std::os::fd::AsRawFd;
+use std::path::Path;
+
+const GATEWAY: Ipv4Addr = Ipv4Addr::new(10, 88, 0, 1);
+
+pub(crate) struct Port {
+    host: File,
+    ip: Ipv4Addr,
+    mac: [u8; 6],
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Destination {
+    Bridge,
+    Usernet,
+}
+
+impl Port {
+    pub(crate) fn open(bundle: &Path, prefix: &str) -> Result<Self> {
+        if prefix.is_empty()
+            || prefix.len() > 11
+            || !prefix.bytes().all(|byte| byte.is_ascii_alphanumeric())
+        {
+            bail!("invalid CRI bridge TAP prefix");
+        }
+        let ip: Ipv4Addr = fs::read_to_string(bundle.join("primary_ip.txt"))?
+            .trim()
+            .parse()
+            .context("reading CRI bridge pod IPv4 address")?;
+        let [a, b, c, d] = ip.octets();
+        if !on_bridge(ip) || ip == GATEWAY {
+            bail!("CRI bridge requires a pod address in 10.88.0.0/16");
+        }
+        let name = format!("{prefix}{c:02x}{d:02x}");
+        let c_name = std::ffi::CString::new(name.as_str())?;
+        if unsafe { libc::if_nametoindex(c_name.as_ptr()) } == 0 {
+            bail!("preconfigured CRI bridge TAP {name} is missing");
+        }
+        let host = engine::platform::create_tap_device(&name)
+            .with_context(|| format!("opening preconfigured CRI bridge TAP {name}"))?;
+        Ok(Self {
+            host,
+            ip,
+            mac: [2, 0, a, b, c, d],
+        })
+    }
+
+    pub(crate) fn configure(&self, interface: &str) -> Result<()> {
+        let mac = self.mac.map(|byte| format!("{byte:02x}")).join(":");
+        let cidr = format!("{}/16", self.ip);
+        for args in [
+            &["link", "set", "lo", "up"][..],
+            &["link", "set", interface, "address", &mac],
+            &["addr", "replace", &cidr, "dev", interface],
+            &["link", "set", interface, "up"],
+            &["route", "replace", "default", "via", "10.88.0.1"],
+        ] {
+            let status = std::process::Command::new("ip").args(args).status()?;
+            if !status.success() {
+                bail!(
+                    "configuring CRI bridge interface: ip {}: {status}",
+                    args.join(" ")
+                );
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn run(mut self, mut pod: File, engine: UserNetEngine) -> Result<()> {
+        let mut packet = [0; 65536];
+        let mut poll = [pod.as_raw_fd(), self.host.as_raw_fd()].map(|fd| libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        });
+        loop {
+            if unsafe { libc::poll(poll.as_mut_ptr(), 2, -1) } < 0 {
+                let error = io::Error::last_os_error();
+                if error.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(error).context("polling CRI bridge TAPs");
+            }
+            if poll
+                .iter()
+                .any(|fd| fd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0)
+            {
+                bail!("CRI bridge TAP disconnected");
+            }
+            if poll[0].revents & libc::POLLIN != 0
+                && let Some(frame) = read_packet(&mut pod, &mut packet)?
+            {
+                match self.destination(frame) {
+                    Some(Destination::Bridge) => write_packet(&mut self.host, frame)?,
+                    Some(Destination::Usernet) => {
+                        if let Some(reply) = engine.handle_incoming_frame(frame) {
+                            write_packet(&mut pod, &reply)?;
+                        }
+                    }
+                    None => {}
+                }
+            }
+            if poll[1].revents & libc::POLLIN != 0
+                && let Some(frame) = read_packet(&mut self.host, &mut packet)?
+            {
+                write_packet(&mut pod, frame)?;
+            }
+        }
+    }
+
+    fn destination(&self, frame: &[u8]) -> Option<Destination> {
+        let (ethernet, payload) = EthernetHeader::parse(frame)?;
+        if ethernet.src_mac != self.mac {
+            return None;
+        }
+        match ethernet.ethertype {
+            ETHERTYPE_ARP => {
+                let arp = ArpPacket::parse(payload)?;
+                (arp.sender_mac == self.mac && arp.sender_ip == self.ip)
+                    .then(|| route(arp.target_ip))
+            }
+            ETHERTYPE_IPV4 => {
+                let (ip, _) = Ipv4Header::parse(payload)?;
+                (ip.src_ip == self.ip).then(|| route(ip.dst_ip))
+            }
+            _ => None,
+        }
+    }
+}
+
+fn route(ip: Ipv4Addr) -> Destination {
+    if on_bridge(ip) {
+        Destination::Bridge
+    } else {
+        Destination::Usernet
+    }
+}
+
+fn on_bridge(ip: Ipv4Addr) -> bool {
+    ip.octets()[..2] == [10, 88]
+}
+
+fn read_packet<'a>(file: &mut File, buf: &'a mut [u8]) -> Result<Option<&'a [u8]>> {
+    match file.read(buf) {
+        Ok(0) => bail!("CRI bridge TAP reached EOF"),
+        Ok(size) => Ok(Some(&buf[..size])),
+        Err(error) if error.kind() == io::ErrorKind::WouldBlock => Ok(None),
+        Err(error) => Err(error).context("reading CRI bridge TAP"),
+    }
+}
+
+fn write_packet(file: &mut File, frame: &[u8]) -> Result<()> {
+    match file.write(frame) {
+        Ok(size) if size == frame.len() => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::WouldBlock => Ok(()),
+        Ok(_) => bail!("partial write to CRI bridge TAP"),
+        Err(error) => Err(error).context("writing CRI bridge TAP"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_leased_identity_can_send_to_bridge_or_usernet() {
+        let port = Port {
+            host: File::open("/dev/null").unwrap(),
+            ip: Ipv4Addr::new(10, 88, 0, 2),
+            mac: [2, 0, 10, 88, 0, 2],
+        };
+        let frame = |mac, src, dst| {
+            let mut frame = Vec::new();
+            EthernetHeader {
+                dst_mac: VIRTUAL_GATEWAY_MAC,
+                src_mac: mac,
+                ethertype: ETHERTYPE_IPV4,
+            }
+            .write_to(&mut frame);
+            Ipv4Header {
+                ihl: 5,
+                tos: 0,
+                total_length: 20,
+                id: 0,
+                flags_and_frag: 0,
+                ttl: 64,
+                protocol: IP_PROTO_TCP,
+                checksum: 0,
+                src_ip: src,
+                dst_ip: dst,
+            }
+            .write_to(&mut frame);
+            frame
+        };
+        assert_eq!(
+            port.destination(&frame(port.mac, port.ip, GATEWAY)),
+            Some(Destination::Bridge)
+        );
+        assert_eq!(
+            port.destination(&frame(port.mac, port.ip, DEFAULT_DNS_IP)),
+            Some(Destination::Usernet)
+        );
+        assert_eq!(port.destination(&frame(port.mac, GATEWAY, port.ip)), None);
+        assert_eq!(
+            port.destination(&frame(VIRTUAL_GATEWAY_MAC, port.ip, GATEWAY)),
+            None
+        );
+    }
+}

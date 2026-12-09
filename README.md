@@ -533,7 +533,13 @@ Experimental SPDY port forwarding connects to TCP ports in the sandbox network
 namespace. A failed connection is reported on its error stream; clients may close
 the entire forwarding session when they receive that error.
 The embedded rootless pod network does not automatically make pod IPs routable
-from the host or other nodes.
+from the host or other nodes. On a dedicated Linux test host, an administrator
+can use `sh scripts/cri_test_bridge.sh up USER` to provision a host-only IPv4 bridge
+and TAPs for `10.88.0.2` through `10.88.0.127`. Start the unprivileged CRI server
+with `BOXR_CRI_HOST_TAP_PREFIX=boxrcrt` and a fresh Boxr home. Pod and host traffic
+within `10.88.0.0/16` uses the bridge; off-subnet traffic still uses user-mode
+networking. This test fixture does not provide multi-node networking. Stop its
+containers and server before running `sh scripts/cri_test_bridge.sh down`.
 This is not yet a Kubernetes-ready or CRI-conformant runtime.
 The default socket is `/run/boxr/cri.sock`;
 its parent directory must already exist, be owned by the current user, and be

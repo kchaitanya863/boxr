@@ -1,3 +1,5 @@
+#[cfg(target_os = "linux")]
+pub(crate) mod bridge;
 pub mod engine;
 pub mod packets;
 pub mod relay;
