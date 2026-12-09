@@ -528,6 +528,8 @@ support must be recreated to enable Attach. WebSocket streaming is not yet suppo
 Experimental SPDY port forwarding connects to TCP ports in the sandbox network
 namespace. A failed connection is reported on its error stream; clients may close
 the entire forwarding session when they receive that error.
+The embedded rootless pod network does not automatically make pod IPs routable
+from the host or other nodes.
 This is not yet a Kubernetes-ready or CRI-conformant runtime.
 The default socket is `/run/boxr/cri.sock`;
 its parent directory must already exist, be owned by the current user, and be
