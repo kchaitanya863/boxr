@@ -1,5 +1,5 @@
 use anyhow::{Context, Result, bail};
-use flate2::read::GzDecoder;
+use flate2::read::MultiGzDecoder;
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Component, Path};
@@ -11,7 +11,7 @@ pub(super) fn apply(layer_path: &Path, root: &Path) -> Result<()> {
     let count = probe.read(&mut header)?;
     let file = File::open(layer_path)?;
     let reader: Box<dyn Read> = if count == 2 && header == [0x1f, 0x8b] {
-        Box::new(GzDecoder::new(file))
+        Box::new(MultiGzDecoder::new(file))
     } else {
         Box::new(file)
     };
@@ -74,6 +74,7 @@ fn remove_if_present(path: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write;
 
     #[test]
     fn strict_whiteouts_apply_before_entries_regardless_of_archive_order() {
@@ -103,6 +104,34 @@ mod tests {
         assert_eq!(fs::read(root.join("dir/new")).unwrap(), b"new");
         assert_eq!(fs::read(root.join("replacement")).unwrap(), b"new");
         assert!(!root.join("dir/old").exists());
+        assert!(!root.join("gone").exists());
+    }
+
+    #[test]
+    fn strict_whiteouts_work_across_gzip_members() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join("gone"), b"old").unwrap();
+        let mut archive = tar::Builder::new(Vec::new());
+        let mut header = tar::Header::new_gnu();
+        header.set_size(0);
+        header.set_mode(0o644);
+        header.set_cksum();
+        archive
+            .append_data(&mut header, ".wh.gone", &b""[..])
+            .unwrap();
+        let tar = archive.into_inner().unwrap();
+        let mut gzip = Vec::new();
+        for part in [&tar[..256], &tar[256..]] {
+            let mut encoder =
+                flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+            encoder.write_all(part).unwrap();
+            gzip.extend(encoder.finish().unwrap());
+        }
+        let path = dir.path().join("layer.tar.gz");
+        fs::write(&path, gzip).unwrap();
+        super::super::unpack_layer_strict(&path, &root).unwrap();
         assert!(!root.join("gone").exists());
     }
 

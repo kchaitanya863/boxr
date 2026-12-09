@@ -125,7 +125,7 @@ fn uncompressed_digest(path: &Path) -> Result<String> {
     drop(file);
     let file = File::open(path)?;
     let mut reader: Box<dyn Read> = if count >= 2 && header[..2] == [0x1f, 0x8b] {
-        Box::new(flate2::read::GzDecoder::new(file))
+        Box::new(flate2::read::MultiGzDecoder::new(file))
     } else if count == 4 && header == [0x28, 0xb5, 0x2f, 0xfd] {
         bail!("zstd-compressed layers are not yet supported by CRI pulls");
     } else {
@@ -143,6 +143,7 @@ mod tests {
     use axum::extract::{Path as AxumPath, State};
     use axum::http::{HeaderMap, StatusCode, header};
     use axum::routing::get;
+    use std::io::Write;
     use std::sync::Arc;
 
     #[derive(Clone)]
@@ -234,6 +235,25 @@ mod tests {
             layer,
             layer_digest,
         }
+    }
+
+    fn multi_member_fixture() -> Registry {
+        let mut registry = fixture(false);
+        let mut compressed = Vec::new();
+        for part in [&registry.layer[..256], &registry.layer[256..]] {
+            let mut encoder =
+                flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+            encoder.write_all(part).unwrap();
+            compressed.extend(encoder.finish().unwrap());
+        }
+        registry.layer = compressed;
+        registry.layer_digest = digest(&registry.layer);
+        let mut manifest: serde_json::Value = serde_json::from_slice(&registry.manifest).unwrap();
+        manifest["layers"][0]["mediaType"] = "application/vnd.oci.image.layer.v1.tar+gzip".into();
+        manifest["layers"][0]["digest"] = registry.layer_digest.clone().into();
+        manifest["layers"][0]["size"] = registry.layer.len().into();
+        registry.manifest = serde_json::to_vec(&manifest).unwrap();
+        registry
     }
 
     async fn manifest(
@@ -350,5 +370,45 @@ mod tests {
         assert!(store.list_primary_checked().unwrap().is_empty());
         assert_eq!(fs::read_dir(dir.path().join("images")).unwrap().count(), 0);
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn pulls_a_layer_split_across_gzip_members() {
+        let registry = multi_member_fixture();
+        let app = Router::new()
+            .route("/v2/", get(|| async { "ok" }))
+            .route("/v2/test/manifests/latest", get(manifest))
+            .route("/v2/test/blobs/{digest}", get(blob))
+            .with_state(registry);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let dir = tempfile::tempdir().unwrap();
+        let store = ImageStore::with_home(dir.path().to_path_buf());
+        let reference = ImageReference {
+            registry: address.clone(),
+            repository: "test".into(),
+            tag: "latest".into(),
+            digest: None,
+        };
+        let mut client =
+            RegistryClient::for_request(&address, Some(("user".into(), "pass".into())));
+        client.use_test_http();
+        let image = pull_with_client(&store, &reference, client).await.unwrap();
+        assert_eq!(
+            fs::read(Path::new(&image.rootfs_path).join("hello")).unwrap(),
+            b"world"
+        );
+        server.abort();
+    }
+
+    #[test]
+    fn rejects_a_truncated_later_gzip_member() {
+        let mut registry = multi_member_fixture();
+        registry.layer.truncate(registry.layer.len() - 3);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("layer");
+        fs::write(&path, registry.layer).unwrap();
+        assert!(uncompressed_digest(&path).is_err());
     }
 }

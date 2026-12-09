@@ -387,7 +387,11 @@ fn unpack_layer_impl(layer_archive_path: &Path, target_dir: &Path, strict: bool)
             f.read(&mut header).unwrap_or(0)
         };
         if n >= 2 && header[0] == 0x1f && header[1] == 0x8b {
-            Box::new(GzDecoder::new(file))
+            if strict {
+                Box::new(flate2::read::MultiGzDecoder::new(file))
+            } else {
+                Box::new(GzDecoder::new(file))
+            }
         } else if n >= 4 && header[0..4] == [0x28, 0xb5, 0x2f, 0xfd] {
             if n == 9 && header == [0x28, 0xb5, 0x2f, 0xfd, 0x00, 0x48, 0x01, 0x00, 0x00] {
                 let mut f2 = File::open(layer_archive_path)?;
