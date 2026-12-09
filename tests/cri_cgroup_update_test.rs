@@ -29,3 +29,34 @@ fn strict_update_uses_existing_cgroup_and_reports_missing_controls() {
     );
     assert!(!cgroup.join("memory.max").exists());
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires an explicitly delegated writable cgroup v2"]
+fn strict_update_writes_real_cgroup_controls() {
+    let cgroup = std::env::var_os("BOXR_CRI_TEST_CGROUP")
+        .expect("BOXR_CRI_TEST_CGROUP must name an empty delegated cgroup");
+    let path = std::path::PathBuf::from(cgroup);
+    let manager = CgroupV2Manager::from_path(path.clone());
+    manager
+        .apply_v2_limits_strict(&StrictResourceUpdate {
+            memory_max_bytes: Some(268_435_456),
+            cpu_quota_us: Some(50_000),
+            cpu_period_us: Some(100_000),
+        })
+        .unwrap();
+    assert_eq!(
+        fs::read_to_string(path.join("memory.max")).unwrap().trim(),
+        "268435456"
+    );
+    assert_eq!(
+        fs::read_to_string(path.join("cpu.max")).unwrap().trim(),
+        "50000 100000"
+    );
+    assert!(path.join("pids.max").exists());
+    fs::write(path.join("cgroup.procs"), std::process::id().to_string()).unwrap();
+    let stats = boxr::stats::read_cgroup_v2_stats(&path).unwrap();
+    assert_eq!(stats.memory_limit_bytes, Some(268_435_456));
+    assert!(stats.memory_usage_bytes > 0);
+    assert!(stats.pids >= 1);
+}
