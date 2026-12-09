@@ -200,7 +200,7 @@ async fn input_data(
     mut stdin: Option<tokio::process::ChildStdin>,
     terminal: Option<Pty>,
 ) -> Result<()> {
-    if let Some(mut input) = input {
+    if let Some(input) = input {
         while let Some(data) = input.read().await? {
             if let Some(terminal) = &terminal {
                 terminal.write_all(&data).await?;
@@ -246,7 +246,7 @@ where
     F: FnMut(Size) -> Fut,
     Fut: std::future::Future<Output = Result<()>>,
 {
-    if let Some(mut input) = input {
+    if let Some(input) = input {
         let mut buffer = Vec::new();
         while let Some(data) = input.read().await? {
             buffer.extend_from_slice(&data);

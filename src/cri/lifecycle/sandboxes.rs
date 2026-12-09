@@ -223,6 +223,7 @@ impl Lifecycle {
         }
         self.stop(id, sandbox.process.as_ref(), 10).await?;
         cgroups::kill(&sandbox.cgroup)?;
+        exec::cleanup_parent(&sandbox.cgroup.join(id))?;
         crate::network::NetworkStore::primary_with_home_checked(&self.home)?
             .disconnect_primary_checked(id)?;
         let mut next = state.clone();

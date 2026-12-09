@@ -25,10 +25,15 @@ mod namespace_tests;
 
 #[path = "linux/cri_exec.rs"]
 mod cri_exec;
+mod cri_forward;
 pub(crate) mod cri_io;
 
 pub fn run_cri_exec(args: &[String]) -> Result<i32> {
     cri_exec::run(args)
+}
+
+pub fn run_cri_forward(args: &[String]) -> Result<i32> {
+    cri_forward::run(args)
 }
 
 struct TargetNamespaceFds {

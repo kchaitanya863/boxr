@@ -3,17 +3,50 @@ use axum::body::Bytes;
 use axum::http::HeaderMap;
 use spdystream_rs::frame::*;
 use spdystream_rs::framer::Framer;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{Notify, mpsc, oneshot, watch};
 
 const MAX_STREAMS: usize = 16;
 const CHUNK: usize = 16384;
+const MAX_INPUT_BYTES: usize = 4 * 1024 * 1024;
 
 struct Streams {
     last: u32,
-    input: BTreeMap<u32, Option<mpsc::Sender<Bytes>>>,
+    input: BTreeMap<u32, Entry>,
+}
+
+struct Entry {
+    input: Option<Arc<Input>>,
+    reset: watch::Sender<Option<Reset>>,
+}
+
+#[derive(Clone)]
+enum Reset {
+    Peer,
+    Overflow,
+}
+
+impl Reset {
+    fn message(&self) -> &'static str {
+        match self {
+            Self::Peer => "SPDY stream reset by peer",
+            Self::Overflow => "SPDY stream input limit exceeded",
+        }
+    }
+}
+
+struct Input {
+    state: Mutex<InputState>,
+    ready: Notify,
+    reader: tokio::sync::Mutex<()>,
+}
+
+struct InputState {
+    bytes: VecDeque<u8>,
+    finished: bool,
 }
 
 pub(super) struct Outgoing {
@@ -24,6 +57,7 @@ pub(super) struct Outgoing {
 struct Shared {
     streams: Mutex<Streams>,
     output: mpsc::Sender<Outgoing>,
+    independent_resets: bool,
 }
 
 #[derive(Clone)]
@@ -33,11 +67,13 @@ pub(super) struct Stream {
     pub headers: HeaderMap,
     id: u32,
     session: Session,
-    input: mpsc::Receiver<Bytes>,
+    input: Arc<Input>,
+    reset: watch::Receiver<Option<Reset>>,
+    finished: AtomicBool,
 }
 
 impl Session {
-    pub fn new() -> (Self, mpsc::Receiver<Outgoing>) {
+    pub fn new(independent_resets: bool) -> (Self, mpsc::Receiver<Outgoing>) {
         let (output, receiver) = mpsc::channel(16);
         (
             Self(Arc::new(Shared {
@@ -46,6 +82,7 @@ impl Session {
                     input: BTreeMap::new(),
                 }),
                 output,
+                independent_resets,
             })),
             receiver,
         )
@@ -117,7 +154,15 @@ impl Session {
     async fn receive(&self, frame: Frame, incoming: &mpsc::Sender<Stream>) -> Result<()> {
         match frame {
             Frame::SynStream(frame) => {
-                let (input, receiver) = mpsc::channel(8);
+                let input = Arc::new(Input {
+                    state: Mutex::new(InputState {
+                        bytes: VecDeque::new(),
+                        finished: frame.flags & FLAG_FIN != 0,
+                    }),
+                    ready: Notify::new(),
+                    reader: tokio::sync::Mutex::new(()),
+                });
+                let (reset, cancellation) = watch::channel(None);
                 {
                     let mut state = self.streams()?;
                     if frame.stream_id == 0
@@ -131,7 +176,10 @@ impl Session {
                     state.last = frame.stream_id;
                     state.input.insert(
                         frame.stream_id,
-                        (frame.flags & FLAG_FIN == 0).then_some(input),
+                        Entry {
+                            input: (frame.flags & FLAG_FIN == 0).then(|| Arc::clone(&input)),
+                            reset,
+                        },
                     );
                 }
                 self.emit(Frame::SynReply(SynReplyFrame {
@@ -145,7 +193,9 @@ impl Session {
                         id: frame.stream_id,
                         headers: frame.headers,
                         session: self.clone(),
-                        input: receiver,
+                        input,
+                        reset: cancellation,
+                        finished: AtomicBool::new(false),
                     })
                     .await
                     .context("stream receiver closed")?;
@@ -153,29 +203,66 @@ impl Session {
             Frame::Data(frame) => {
                 let input = {
                     let mut state = self.streams()?;
-                    let entry = state
-                        .input
-                        .get_mut(&frame.stream_id)
-                        .context("unknown SPDY data stream")?;
-                    let input = entry.as_ref().context("SPDY data after FIN")?.clone();
+                    let Some(entry) = state.input.get_mut(&frame.stream_id) else {
+                        if self.0.independent_resets && frame.stream_id <= state.last {
+                            return Ok(());
+                        }
+                        bail!("unknown SPDY data stream");
+                    };
+                    let input = entry.input.as_ref().context("SPDY data after FIN")?.clone();
                     if frame.flags & DATA_FLAG_FIN != 0 {
-                        entry.take();
+                        entry.input.take();
                     }
                     input
                 };
-                for chunk in frame.data.chunks(CHUNK) {
-                    input
-                        .send(Bytes::copy_from_slice(chunk))
-                        .await
-                        .context("SPDY stream reader closed")?;
+                let overflow = {
+                    let mut state = input
+                        .state
+                        .lock()
+                        .map_err(|_| anyhow::anyhow!("SPDY input state is poisoned"))?;
+                    if frame.data.len() > MAX_INPUT_BYTES - state.bytes.len() {
+                        true
+                    } else {
+                        state.bytes.extend(frame.data.iter().copied());
+                        state.finished = frame.flags & DATA_FLAG_FIN != 0;
+                        false
+                    }
+                };
+                if overflow {
+                    if !self.0.independent_resets {
+                        bail!("{}", Reset::Overflow.message());
+                    }
+                    if let Some(entry) = self.streams()?.input.remove(&frame.stream_id) {
+                        let _ = entry.reset.send(Some(Reset::Overflow));
+                    }
+                    let (written, _) = oneshot::channel();
+                    self.0
+                        .output
+                        .try_send(Outgoing {
+                            frame: Frame::RstStream(RstStreamFrame {
+                                stream_id: frame.stream_id,
+                                status: RstStatus::FlowControlError,
+                            }),
+                            written,
+                        })
+                        .context("cannot send SPDY stream reset")?;
+                } else {
+                    input.ready.notify_one();
                 }
             }
-            Frame::RstStream(_) => bail!("SPDY stream reset by peer"),
+            Frame::RstStream(frame) => {
+                if !self.0.independent_resets {
+                    bail!("SPDY stream reset by peer");
+                }
+                if let Some(entry) = self.streams()?.input.remove(&frame.stream_id) {
+                    let _ = entry.reset.send(Some(Reset::Peer));
+                }
+            }
             Frame::Ping(frame) if frame.id % 2 == 1 => self.emit(Frame::Ping(frame)).await?,
             Frame::Ping(_) => {}
             Frame::GoAway(_) => bail!("SPDY connection closed by peer"),
             // Kubernetes' moby/spdystream transport does not implement wire-level flow control.
-            // Bounded per-stream queues and acknowledged socket writes provide backpressure.
+            // Input overflow resets the stream rather than blocking control frames.
             Frame::Settings(_) | Frame::WindowUpdate(_) => {}
             _ => bail!("unexpected SPDY control frame"),
         }
@@ -184,30 +271,94 @@ impl Session {
 }
 
 impl Stream {
-    pub async fn read(&mut self) -> Result<Option<Bytes>> {
-        Ok(self.input.recv().await)
+    pub async fn read(&self) -> Result<Option<Bytes>> {
+        let _reader = self.input.reader.lock().await;
+        loop {
+            let ready = self.input.ready.notified();
+            {
+                if let Some(error) = self.reset.borrow().as_ref() {
+                    bail!("{}", error.message());
+                }
+                let mut state = self
+                    .input
+                    .state
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("SPDY input state is poisoned"))?;
+                if !state.bytes.is_empty() {
+                    let count = state.bytes.len().min(CHUNK);
+                    return Ok(Some(Bytes::from(
+                        state.bytes.drain(..count).collect::<Vec<_>>(),
+                    )));
+                }
+                if state.finished {
+                    return Ok(None);
+                }
+            }
+            tokio::select! {
+                _ = ready => {}
+                error = self.cancelled() => return Err(error),
+            }
+        }
+    }
+
+    pub async fn cancelled(&self) -> anyhow::Error {
+        let mut reset = self.reset.clone();
+        loop {
+            if let Some(error) = reset.borrow().clone() {
+                return anyhow::anyhow!(error.message());
+            }
+            if reset.changed().await.is_err() {
+                return anyhow::anyhow!("SPDY stream closed");
+            }
+        }
+    }
+
+    pub fn reset_by_peer(&self) -> bool {
+        matches!(*self.reset.borrow(), Some(Reset::Peer))
+    }
+
+    async fn emit(&self, frame: Frame) -> Result<()> {
+        tokio::select! {
+            result = self.session.emit(frame) => result,
+            error = self.cancelled() => Err(error),
+        }
     }
 
     pub async fn write(&self, data: &[u8]) -> Result<()> {
+        if self.finished.load(Ordering::SeqCst) {
+            bail!("writing a closed SPDY stream");
+        }
         for chunk in data.chunks(CHUNK) {
-            self.session
-                .emit(Frame::Data(DataFrame {
-                    stream_id: self.id,
-                    flags: 0,
-                    data: Bytes::copy_from_slice(chunk),
-                }))
-                .await?;
+            self.emit(Frame::Data(DataFrame {
+                stream_id: self.id,
+                flags: 0,
+                data: Bytes::copy_from_slice(chunk),
+            }))
+            .await?;
         }
         Ok(())
     }
 
     pub async fn finish(&self) -> Result<()> {
-        self.session
-            .emit(Frame::Data(DataFrame {
-                stream_id: self.id,
-                flags: DATA_FLAG_FIN,
-                data: Bytes::new(),
-            }))
-            .await
+        if self.finished.swap(true, Ordering::SeqCst) {
+            return Ok(());
+        }
+        self.emit(Frame::Data(DataFrame {
+            stream_id: self.id,
+            flags: DATA_FLAG_FIN,
+            data: Bytes::new(),
+        }))
+        .await
+    }
+}
+
+impl Drop for Stream {
+    fn drop(&mut self) {
+        match self.session.streams() {
+            Ok(mut state) => {
+                state.input.remove(&self.id);
+            }
+            Err(error) => eprintln!("Removing SPDY stream: {error:#}"),
+        }
     }
 }

@@ -76,7 +76,7 @@ pub(super) async fn run(
             }
         };
         let input_data = async {
-            if let Some(mut input) = input {
+            if let Some(input) = input {
                 while let Some(data) = input.read().await? {
                     frame(&writer, STDIN, &data).await?;
                 }

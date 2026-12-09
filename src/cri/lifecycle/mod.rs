@@ -12,6 +12,7 @@ use tonic::Status;
 mod cgroups;
 mod containers;
 mod exec;
+mod forward;
 mod options;
 mod pty;
 mod resources;

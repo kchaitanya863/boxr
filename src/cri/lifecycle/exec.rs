@@ -212,7 +212,7 @@ pub(super) struct ExecGroup {
 }
 
 impl ExecGroup {
-    fn create(parent: &Path) -> Result<Self> {
+    pub(super) fn create(parent: &Path) -> Result<Self> {
         cgroups::validate_path(parent)?;
         let path = parent.join(format!("exec_{}", crate::new_container_id()));
         fs::create_dir(&path).context("creating isolated exec cgroup")?;
@@ -241,20 +241,35 @@ impl Drop for ExecGroup {
 }
 
 pub(super) fn cleanup_pending(state: &State) -> Result<()> {
-    for container in state.containers.values() {
-        let entries = match fs::read_dir(&container.cgroup) {
-            Ok(entries) => entries,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-            Err(error) => return Err(error).context("reading pending exec cgroups"),
-        };
-        for entry in entries {
-            let entry = entry?;
-            let name = entry.file_name();
-            if let Some(id) = name.to_str().and_then(|name| name.strip_prefix("exec_")) {
-                state::validate_id(id)?;
-                cgroups::kill(&entry.path()).context("cleaning up interrupted exec")?;
-                cgroups::remove(&entry.path())?;
-            }
+    for path in state
+        .containers
+        .values()
+        .map(|container| container.cgroup.clone())
+        .chain(
+            state
+                .sandboxes
+                .values()
+                .map(|sandbox| sandbox.cgroup.join(&sandbox.id)),
+        )
+    {
+        cleanup_parent(&path)?;
+    }
+    Ok(())
+}
+
+pub(super) fn cleanup_parent(path: &Path) -> Result<()> {
+    let entries = match fs::read_dir(path) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error).context("reading pending exec cgroups"),
+    };
+    for entry in entries {
+        let entry = entry?;
+        let name = entry.file_name();
+        if let Some(id) = name.to_str().and_then(|name| name.strip_prefix("exec_")) {
+            state::validate_id(id)?;
+            cgroups::kill(&entry.path()).context("cleaning up interrupted exec")?;
+            cgroups::remove(&entry.path())?;
         }
     }
     Ok(())

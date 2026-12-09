@@ -11,6 +11,7 @@ use tokio::task::{JoinHandle, JoinSet};
 
 mod attachment;
 mod execution;
+mod forwarding;
 mod spdy;
 
 const REQUEST_TTL: Duration = Duration::from_secs(60);
@@ -24,6 +25,7 @@ pub(super) struct Registry {
 enum Pending {
     Exec(ExecRequest),
     Attach(AttachRequest),
+    PortForward(PortForwardRequest),
 }
 
 impl Pending {
@@ -31,6 +33,7 @@ impl Pending {
         match self {
             Self::Exec(_) => "exec",
             Self::Attach(_) => "attach",
+            Self::PortForward(_) => "portforward",
         }
     }
 }
@@ -44,6 +47,30 @@ impl Drop for Server {
 }
 
 impl Lifecycle {
+    pub async fn port_forward(
+        &self,
+        request: PortForwardRequest,
+    ) -> Result<PortForwardResponse, Status> {
+        if request.port.iter().any(|port| !(1..=65535).contains(port)) {
+            return Err(Status::invalid_argument(
+                "forwarded ports must be between 1 and 65535",
+            ));
+        }
+        {
+            let state = self.state.lock().await;
+            let sandbox = state
+                .sandboxes
+                .get(&request.pod_sandbox_id)
+                .ok_or_else(|| Status::not_found("sandbox not found"))?;
+            if !sandboxes::sandbox_ready(sandbox).map_err(internal)? {
+                return Err(Status::failed_precondition("sandbox is not ready"));
+            }
+        }
+        Ok(PortForwardResponse {
+            url: self.streaming_url(Pending::PortForward(request)).await?,
+        })
+    }
+
     pub async fn exec(&self, request: ExecRequest) -> Result<ExecResponse, Status> {
         exec::validate_command(&request.cmd)?;
         if !(request.stdin || request.stdout || request.stderr) || (request.tty && request.stderr) {
@@ -199,7 +226,7 @@ async fn handle(lifecycle: Weak<Lifecycle>, mut socket: TcpStream) -> Result<()>
         .strip_prefix('/')
         .and_then(|path| path.split_once('/'))
         .filter(|(kind, token)| {
-            matches!(*kind, "exec" | "attach")
+            matches!(*kind, "exec" | "attach" | "portforward")
                 && token.len() == 64
                 && token.bytes().all(|byte| byte.is_ascii_hexdigit())
         })
@@ -209,13 +236,18 @@ async fn handle(lifecycle: Weak<Lifecycle>, mut socket: TcpStream) -> Result<()>
     if !matches!(request.method.as_str(), "GET" | "POST") {
         return reject(&mut socket, "405 Method Not Allowed").await;
     }
+    let protocol = if kind == "portforward" {
+        "portforward.k8s.io"
+    } else {
+        "v4.channel.k8s.io"
+    };
     let compatible = request
         .headers
         .get_all("x-stream-protocol-version")
         .iter()
         .filter_map(|value| value.to_str().ok())
         .flat_map(|value| value.split(','))
-        .any(|value| value.trim() == "v4.channel.k8s.io");
+        .any(|value| value.trim() == protocol);
     if !compatible {
         return reject(&mut socket, "400 Bad Request").await;
     }
@@ -226,17 +258,16 @@ async fn handle(lifecycle: Weak<Lifecycle>, mut socket: TcpStream) -> Result<()>
     else {
         return reject(&mut socket, "403 Forbidden").await;
     };
-    spdystream_rs::server::send_upgrade_response_with_protocol(
-        &mut socket,
-        Some("v4.channel.k8s.io"),
-    )
-    .await?;
-    let (session, outgoing) = spdy::Session::new();
+    spdystream_rs::server::send_upgrade_response_with_protocol(&mut socket, Some(protocol)).await?;
+    let (session, outgoing) = spdy::Session::new(kind == "portforward");
     let (incoming, streams) = tokio::sync::mpsc::channel(16);
     let operation = async {
         match request {
             Pending::Exec(request) => execution::run(&lifecycle, request, streams).await,
             Pending::Attach(request) => attachment::run(&lifecycle, request, streams).await,
+            Pending::PortForward(request) => {
+                forwarding::run(Arc::clone(&lifecycle), request, streams).await
+            }
         }
     };
     tokio::select! {

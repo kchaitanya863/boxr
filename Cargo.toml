@@ -35,6 +35,7 @@ tokio-stream = { version = "0.1", features = ["net"] }
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
+spdystream-rs = "=0.1.2"
 
 [build-dependencies]
 pkg-config = "0.3.32"

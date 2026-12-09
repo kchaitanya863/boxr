@@ -43,9 +43,9 @@ pub(super) fn sandbox_args(config: &PodSandboxConfig, args: &mut RunArgs) -> Res
         }
     }
     for port in &config.port_mappings {
-        if !(1..=65535).contains(&port.container_port) || !(1..=65535).contains(&port.host_port) {
+        if !(1..=65535).contains(&port.container_port) || !(0..=65535).contains(&port.host_port) {
             return Err(Status::invalid_argument(
-                "port mappings require valid nonzero ports",
+                "port mappings require a valid container port and optional host port",
             ));
         }
         let protocol = match Protocol::try_from(port.protocol) {
@@ -64,6 +64,9 @@ pub(super) fn sandbox_args(config: &PodSandboxConfig, args: &mut RunArgs) -> Res
         };
         host.parse::<std::net::Ipv4Addr>()
             .map_err(|_| Status::invalid_argument("port mappings require an IPv4 host address"))?;
+        if port.host_port == 0 {
+            continue;
+        }
         args.ports.push(format!(
             "{host}:{}:{}/{protocol}",
             port.host_port, port.container_port
@@ -322,6 +325,39 @@ fn profiles(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn zero_host_port_does_not_publish_a_host_listener() {
+        let mut config = PodSandboxConfig {
+            port_mappings: vec![PortMapping {
+                container_port: 8080,
+                host_port: 0,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let mut args = RunArgs::default();
+        sandbox_args(&config, &mut args).unwrap();
+        assert!(args.ports.is_empty());
+        config.port_mappings[0].host_port = 18080;
+        sandbox_args(&config, &mut args).unwrap();
+        assert_eq!(args.ports, ["0.0.0.0:18080:8080/tcp"]);
+        config.port_mappings[0].host_port = -1;
+        assert_eq!(
+            sandbox_args(&config, &mut RunArgs::default())
+                .unwrap_err()
+                .code(),
+            tonic::Code::InvalidArgument
+        );
+        config.port_mappings[0].host_port = 0;
+        config.port_mappings[0].container_port = 0;
+        assert_eq!(
+            sandbox_args(&config, &mut RunArgs::default())
+                .unwrap_err()
+                .code(),
+            tonic::Code::InvalidArgument
+        );
+    }
 
     #[test]
     fn rejects_privileged_or_out_of_range_oom_adjustments() {

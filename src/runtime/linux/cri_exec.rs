@@ -47,22 +47,8 @@ fn execute(args: &[String], status: &mut Option<File>) -> Result<i32> {
         bail!("invalid CRI exec PID");
     }
     let spec: Spec = serde_json::from_slice(&fs::read(bundle.join("config.json"))?)?;
-    let container_group = spec
-        .annotations
-        .as_ref()
-        .and_then(|annotations| annotations.get("boxr.cri.cgroup"))
-        .context("exec target is not a CRI container")?;
     let group = Path::new(&args[4]);
-    if group.parent() != Some(Path::new(container_group))
-        || !group.starts_with("/sys/fs/cgroup")
-        || !group
-            .file_name()
-            .and_then(|name| name.to_str())
-            .and_then(|name| name.strip_prefix("exec_"))
-            .is_some_and(|id| id.len() == 64 && id.bytes().all(|byte| byte.is_ascii_hexdigit()))
-    {
-        bail!("exec cgroup is not owned by the target container");
-    }
+    let container_group = validate_group(&spec, group)?;
     let terminal = args[5] == "tty";
     let command = args[6..]
         .iter()
@@ -274,7 +260,26 @@ fn status_field<'a>(status: &'a str, key: &str) -> Result<&'a str> {
         .with_context(|| format!("missing process status field {key}"))
 }
 
-fn verify_process(proc_path: &str, start: u64, boot: &str, group: &str) -> Result<()> {
+pub(super) fn validate_group<'a>(spec: &'a Spec, group: &Path) -> Result<&'a str> {
+    let container_group = spec
+        .annotations
+        .as_ref()
+        .and_then(|annotations| annotations.get("boxr.cri.cgroup"))
+        .context("target is not a CRI workload")?;
+    if group.parent() != Some(Path::new(container_group))
+        || !group.starts_with("/sys/fs/cgroup")
+        || !group
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(|name| name.strip_prefix("exec_"))
+            .is_some_and(|id| id.len() == 64 && id.bytes().all(|byte| byte.is_ascii_hexdigit()))
+    {
+        bail!("execution cgroup is not owned by the target workload");
+    }
+    Ok(container_group)
+}
+
+pub(super) fn verify_process(proc_path: &str, start: u64, boot: &str, group: &str) -> Result<()> {
     if fs::read_to_string("/proc/sys/kernel/random/boot_id")?.trim() != boot.trim() {
         bail!("exec target belongs to another boot");
     }
