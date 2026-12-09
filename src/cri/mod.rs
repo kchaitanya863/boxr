@@ -47,6 +47,7 @@ macro_rules! runtime_service {
                         conditions: vec![condition("RuntimeReady"), condition("NetworkReady")],
                     }),
                     info: Default::default(),
+                    ..Default::default()
                 }))
             }
 
@@ -59,6 +60,26 @@ macro_rules! runtime_service {
             type GetContainerEventsStream = tokio_stream::Empty<Result<ContainerEventResponse, Status>>;
             async fn get_container_events(&self, _: Request<GetEventsRequest>) -> Result<Response<Self::GetContainerEventsStream>, Status> {
                 Err(Status::unimplemented("container events are not implemented"))
+            }
+            type StreamPodSandboxesStream = tokio_stream::Empty<Result<StreamPodSandboxesResponse, Status>>;
+            async fn stream_pod_sandboxes(&self, _: Request<StreamPodSandboxesRequest>) -> Result<Response<Self::StreamPodSandboxesStream>, Status> {
+                Err(Status::unimplemented("sandbox streaming is not implemented"))
+            }
+            type StreamContainersStream = tokio_stream::Empty<Result<StreamContainersResponse, Status>>;
+            async fn stream_containers(&self, _: Request<StreamContainersRequest>) -> Result<Response<Self::StreamContainersStream>, Status> {
+                Err(Status::unimplemented("container streaming is not implemented"))
+            }
+            type StreamContainerStatsStream = tokio_stream::Empty<Result<StreamContainerStatsResponse, Status>>;
+            async fn stream_container_stats(&self, _: Request<StreamContainerStatsRequest>) -> Result<Response<Self::StreamContainerStatsStream>, Status> {
+                Err(Status::unimplemented("container stats streaming is not implemented"))
+            }
+            type StreamPodSandboxStatsStream = tokio_stream::Empty<Result<StreamPodSandboxStatsResponse, Status>>;
+            async fn stream_pod_sandbox_stats(&self, _: Request<StreamPodSandboxStatsRequest>) -> Result<Response<Self::StreamPodSandboxStatsStream>, Status> {
+                Err(Status::unimplemented("sandbox stats streaming is not implemented"))
+            }
+            type StreamPodSandboxMetricsStream = tokio_stream::Empty<Result<StreamPodSandboxMetricsResponse, Status>>;
+            async fn stream_pod_sandbox_metrics(&self, _: Request<StreamPodSandboxMetricsRequest>) -> Result<Response<Self::StreamPodSandboxMetricsStream>, Status> {
+                Err(Status::unimplemented("sandbox metrics streaming is not implemented"))
             }
         }
     };
@@ -88,34 +109,54 @@ runtime_service! {
     list_pod_sandbox_stats: ListPodSandboxStatsRequest => ListPodSandboxStatsResponse,
     update_runtime_config: UpdateRuntimeConfigRequest => UpdateRuntimeConfigResponse,
     checkpoint_container: CheckpointContainerRequest => CheckpointContainerResponse,
+    checkpoint_pod: CheckpointPodRequest => CheckpointPodResponse,
+    restore_pod: RestorePodRequest => RestorePodResponse,
+    list_metric_descriptors: ListMetricDescriptorsRequest => ListMetricDescriptorsResponse,
+    list_pod_sandbox_metrics: ListPodSandboxMetricsRequest => ListPodSandboxMetricsResponse,
+    runtime_config: RuntimeConfigRequest => RuntimeConfigResponse,
+    update_pod_sandbox_resources: UpdatePodSandboxResourcesRequest => UpdatePodSandboxResourcesResponse,
 }
 
 macro_rules! image_service {
     ($( $method:ident : $request:ty => $response:ty ),* $(,)?) => {
         #[tonic::async_trait]
         impl ImageService for Cri {
+            type StreamImagesStream = tokio_stream::Iter<std::vec::IntoIter<Result<StreamImagesResponse, Status>>>;
+            async fn stream_images(&self, request: Request<StreamImagesRequest>) -> Result<Response<Self::StreamImagesStream>, Status> {
+                let images = self.list_images(request.into_inner().filter)?;
+                let batches = images.into_iter().map(|image| Ok(StreamImagesResponse { images: vec![image] })).collect::<Vec<_>>();
+                Ok(Response::new(tokio_stream::iter(batches)))
+            }
             async fn list_images(&self, request: Request<ListImagesRequest>) -> Result<Response<ListImagesResponse>, Status> {
-                let query = request.into_inner().filter.and_then(|filter| filter.image).map(|spec| spec.image);
-                let records = self.images.list_primary_checked()
-                    .map_err(|error| Status::internal(format!("reading image store: {error:#}")))?;
-                let images = records.into_iter()
-                    .filter(|record| query.as_deref().is_none_or(|value| query_matches_image(record, value)))
-                    .map(cri_image)
-                    .collect::<Result<Vec<_>, _>>()?;
+                let images = self.list_images(request.into_inner().filter)?;
                 Ok(Response::new(ListImagesResponse { images }))
             }
 
             async fn image_status(&self, request: Request<ImageStatusRequest>) -> Result<Response<ImageStatusResponse>, Status> {
-                let spec = request.into_inner().image.ok_or_else(|| Status::invalid_argument("image is required"))?;
+                let request = request.into_inner();
+                let spec = request.image.ok_or_else(|| Status::invalid_argument("image is required"))?;
                 if spec.image.is_empty() {
                     return Err(Status::invalid_argument("image must not be empty"));
                 }
                 let records = self.images.list_primary_checked()
                     .map_err(|error| Status::internal(format!("reading image store: {error:#}")))?;
-                let image = records.into_iter().rev()
-                    .find(|record| query_matches_image(record, &spec.image))
-                    .map(cri_image).transpose()?;
-                Ok(Response::new(ImageStatusResponse { image, info: Default::default() }))
+                let record = records.iter().rev().find(|record| query_matches_image(record, &spec.image));
+                let mut info = std::collections::HashMap::new();
+                if request.verbose {
+                    if let Some(record) = &record {
+                        let metadata = serde_json::json!({
+                            "architecture": record.config.architecture,
+                            "os": record.config.os,
+                            "manifest_digest": record.manifest_digest,
+                            "diff_ids": record.config.rootfs.as_ref().map(|rootfs| &rootfs.diff_ids),
+                        });
+                        info.insert("image".to_owned(), metadata.to_string());
+                    }
+                }
+                let id = record.map(image_identifier).map(str::to_owned);
+                let image = grouped_images(records, Some(&spec.image))?
+                    .into_iter().find(|image| Some(&image.id) == id.as_ref());
+                Ok(Response::new(ImageStatusResponse { image, info }))
             }
 
             $(
@@ -127,18 +168,67 @@ macro_rules! image_service {
     };
 }
 
+impl Cri {
+    fn list_images(&self, filter: Option<ImageFilter>) -> Result<Vec<Image>, Status> {
+        let query = filter
+            .and_then(|filter| filter.image)
+            .map(|spec| spec.image);
+        let records = self
+            .images
+            .list_primary_checked()
+            .map_err(|error| Status::internal(format!("reading image store: {error:#}")))?;
+        grouped_images(records, query.as_deref())
+    }
+}
+
+fn grouped_images(records: Vec<ImageRecord>, query: Option<&str>) -> Result<Vec<Image>, Status> {
+    let mut groups = std::collections::BTreeMap::<String, (Image, bool)>::new();
+    for record in records {
+        let matches = query.is_none_or(|value| query_matches_image(&record, value));
+        let image = cri_image(record)?;
+        match groups.entry(image.id.clone()) {
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                entry.insert((image, matches));
+            }
+            std::collections::btree_map::Entry::Occupied(mut entry) => {
+                let (existing, selected) = entry.get_mut();
+                *selected |= matches;
+                existing.size = existing.size.max(image.size);
+                for tag in image.repo_tags {
+                    if !existing.repo_tags.contains(&tag) {
+                        existing.repo_tags.push(tag);
+                    }
+                }
+                for digest in image.repo_digests {
+                    if !existing.repo_digests.contains(&digest) {
+                        existing.repo_digests.push(digest);
+                    }
+                }
+            }
+        }
+    }
+    Ok(groups
+        .into_values()
+        .filter_map(|(image, selected)| selected.then_some(image))
+        .collect())
+}
+
 image_service! {
     pull_image: PullImageRequest => PullImageResponse,
     remove_image: RemoveImageRequest => RemoveImageResponse,
     image_fs_info: ImageFsInfoRequest => ImageFsInfoResponse,
 }
 
-fn cri_image(record: ImageRecord) -> Result<Image, Status> {
-    let id = if !record.config_digest.is_empty() {
+fn image_identifier(record: &ImageRecord) -> &str {
+    if !record.config_digest.is_empty() {
         &record.config_digest
     } else {
         &record.id
-    };
+    }
+}
+
+fn cri_image(record: ImageRecord) -> Result<Image, Status> {
+    let id = image_identifier(&record);
     if id.is_empty() || record.size_bytes <= 0 {
         return Err(Status::internal("image record has no ID or valid size"));
     }

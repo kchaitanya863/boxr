@@ -2,10 +2,10 @@
 
 use boxr::cri::v1::{
     ImageFilter, ImageSpec, ImageStatusRequest, ListImagesRequest, RunPodSandboxRequest,
-    StatusRequest, VersionRequest, image_service_client::ImageServiceClient,
+    StatusRequest, StreamImagesRequest, VersionRequest, image_service_client::ImageServiceClient,
     runtime_service_client::RuntimeServiceClient,
 };
-use boxr::oci::image::{ExecutionConfig, ImageConfig};
+use boxr::oci::image::{ExecutionConfig, ImageConfig, RootFsConfig};
 use boxr::storage::{ImageRecord, ImageStore};
 use hyper_util::rt::TokioIo;
 use std::time::Duration;
@@ -22,27 +22,44 @@ async fn grpc_unix_socket_reports_not_ready_and_rejects_unimplemented_operations
     let server_path = socket.clone();
     let images_dir = dir.path().join("images");
     let store = ImageStore::with_home(images_dir.clone());
+    let first = ImageRecord {
+        id: "abcdef".into(),
+        reference: "library/alpine".into(),
+        tag: "latest".into(),
+        registry: "registry-1.docker.io".into(),
+        manifest_digest: "sha256:manifest".into(),
+        config_digest: "sha256:config".into(),
+        size_bytes: 4096,
+        created_at: chrono::Utc::now(),
+        rootfs_path: "/unused".into(),
+        config: ImageConfig {
+            architecture: "amd64".into(),
+            os: "linux".into(),
+            config: Some(ExecutionConfig {
+                user: Some("1000:1000".into()),
+                ..Default::default()
+            }),
+            rootfs: Some(RootFsConfig {
+                fs_type: "layers".into(),
+                diff_ids: vec!["sha256:layer".into()],
+            }),
+            history: Vec::new(),
+        },
+    };
+    store.add(first.clone()).unwrap();
     store
         .add(ImageRecord {
-            id: "abcdef".into(),
-            reference: "library/alpine".into(),
-            tag: "latest".into(),
-            registry: "registry-1.docker.io".into(),
-            manifest_digest: "sha256:manifest".into(),
-            config_digest: "sha256:config".into(),
-            size_bytes: 4096,
-            created_at: chrono::Utc::now(),
-            rootfs_path: "/unused".into(),
-            config: ImageConfig {
-                architecture: "amd64".into(),
-                os: "linux".into(),
-                config: Some(ExecutionConfig {
-                    user: Some("1000:1000".into()),
-                    ..Default::default()
-                }),
-                rootfs: None,
-                history: Vec::new(),
-            },
+            tag: "3.19".into(),
+            ..first.clone()
+        })
+        .unwrap();
+    store
+        .add(ImageRecord {
+            id: "another".into(),
+            reference: "library/busybox".into(),
+            manifest_digest: "sha256:another-manifest".into(),
+            config_digest: "sha256:another-config".into(),
+            ..first
         })
         .unwrap();
     let mut server =
@@ -119,7 +136,36 @@ async fn grpc_unix_socket_reports_not_ready_and_rejects_unimplemented_operations
     assert_eq!(listed.len(), 1);
     assert_eq!(listed[0].id, "sha256:config");
     assert_eq!(listed[0].uid.as_ref().unwrap().value, 1000);
+    assert_eq!(listed[0].repo_tags.len(), 2);
+    let mut stream = images
+        .stream_images(StreamImagesRequest { filter: None })
+        .await
+        .unwrap()
+        .into_inner();
+    let first_id = stream.message().await.unwrap().unwrap().images[0]
+        .id
+        .clone();
+    let second_id = stream.message().await.unwrap().unwrap().images[0]
+        .id
+        .clone();
     assert_eq!(
+        [first_id.as_str(), second_id.as_str()],
+        ["sha256:another-config", "sha256:config"]
+    );
+    assert!(stream.message().await.unwrap().is_none());
+    let status = images
+        .image_status(ImageStatusRequest {
+            image: Some(spec.clone()),
+            verbose: true,
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(status.image.unwrap().size, 4096);
+    let info: serde_json::Value = serde_json::from_str(&status.info["image"]).unwrap();
+    assert_eq!(info["architecture"], "amd64");
+    assert_eq!(info["diff_ids"][0], "sha256:layer");
+    assert!(
         images
             .image_status(ImageStatusRequest {
                 image: Some(spec),
@@ -128,10 +174,8 @@ async fn grpc_unix_socket_reports_not_ready_and_rejects_unimplemented_operations
             .await
             .unwrap()
             .into_inner()
-            .image
-            .unwrap()
-            .size,
-        4096
+            .info
+            .is_empty()
     );
     std::fs::write(images_dir.join("images.json"), "not-json").unwrap();
     assert_eq!(

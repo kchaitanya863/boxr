@@ -492,9 +492,9 @@ boxr service uninstall
 ### Experimental CRI endpoint (Linux)
 
 `boxr cri --socket PATH` exposes the CRI v1 gRPC services on a Unix socket.
-Version, not-ready status, and image list/status from the primary local image
+Version, not-ready status, and image list/stream/status from the primary local image
 index are implemented; alternate image stores are not included. Sandbox,
-container, image pull/removal, streaming, and stats operations return
+container, image pull/removal, interactive streams, and stats operations return
 `UNIMPLEMENTED`. It cannot run Kubernetes workloads or pass CRI conformance yet.
 The default socket is `/run/boxr/cri.sock`;
 its parent directory must already exist, be owned by the current user, and be
