@@ -14,7 +14,7 @@ use tonic::{Code, transport::Endpoint};
 use tower::service_fn;
 
 #[tokio::test]
-async fn grpc_unix_socket_reports_not_ready_and_rejects_unimplemented_operations() {
+async fn grpc_unix_socket_reports_not_ready_and_rejects_invalid_sandbox_requests() {
     use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().unwrap();
     std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -109,14 +109,29 @@ async fn grpc_unix_socket_reports_not_ready_and_rejects_unimplemented_operations
         .status
         .unwrap();
     assert_eq!(status.conditions.len(), 2);
-    assert!(status.conditions.iter().all(|condition| !condition.status));
+    assert!(
+        status
+            .conditions
+            .iter()
+            .any(|condition| condition.r#type == "RuntimeReady" && !condition.status)
+    );
+    assert!(
+        status
+            .conditions
+            .iter()
+            .any(|condition| condition.r#type == "NetworkReady")
+    );
     assert_eq!(
         runtime
             .run_pod_sandbox(RunPodSandboxRequest::default())
             .await
             .unwrap_err()
             .code(),
-        Code::Unimplemented
+        if cfg!(target_os = "linux") {
+            Code::InvalidArgument
+        } else {
+            Code::Unimplemented
+        }
     );
     let mut images = ImageServiceClient::new(channel);
     assert_eq!(

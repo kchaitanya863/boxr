@@ -6726,29 +6726,31 @@ pub async fn run_container_with_output(
 
     let mut restart_count = 0;
 
-    while !args.detach {
-        let _ = runtime::oci_hooks::run_hooks_from_bundle(&bundle_dir, "poststop");
-        let should_restart = match &restart_policy {
-            health::RestartPolicy::OnFailure { max_retries } => {
-                exit_code != 0 && *max_retries > 0 && restart_count < *max_retries
-            }
-            _ => false,
-        };
+    if !args.detach {
+        loop {
+            let _ = runtime::oci_hooks::run_hooks_from_bundle(&bundle_dir, "poststop");
+            let should_restart = match &restart_policy {
+                health::RestartPolicy::OnFailure { max_retries } => {
+                    exit_code != 0 && *max_retries > 0 && restart_count < *max_retries
+                }
+                _ => false,
+            };
 
-        if should_restart {
-            restart_count += 1;
-            let _ = container_store.increment_restart_count(&container_id);
-            let _ = runtime::oci_hooks::run_hooks_from_bundle(&bundle_dir, "prestart");
-            exit_code = execute_bundle(
-                &bundle_dir,
-                &spec,
-                &parsed_mounts,
-                &parsed_ports,
-                false,
-                false,
-            )?;
-        } else {
-            break;
+            if should_restart {
+                restart_count += 1;
+                let _ = container_store.increment_restart_count(&container_id);
+                let _ = runtime::oci_hooks::run_hooks_from_bundle(&bundle_dir, "prestart");
+                exit_code = execute_bundle(
+                    &bundle_dir,
+                    &spec,
+                    &parsed_mounts,
+                    &parsed_ports,
+                    false,
+                    false,
+                )?;
+            } else {
+                break;
+            }
         }
     }
 
@@ -18733,6 +18735,20 @@ pub async fn create_only_container_with_home(
     args: RunArgs,
     home_opt: Option<&Path>,
 ) -> Result<String> {
+    create_only_container_with_home_and_id(args, home_opt, None).await
+}
+
+pub(crate) async fn create_only_container_with_home_and_id(
+    args: RunArgs,
+    home_opt: Option<&Path>,
+    requested_id: Option<String>,
+) -> Result<String> {
+    if requested_id
+        .as_ref()
+        .is_some_and(|id| id.len() != 64 || !id.bytes().all(|byte| byte.is_ascii_hexdigit()))
+    {
+        return Err(anyhow!("invalid requested container ID"));
+    }
     validate_run_create_option_conflicts(&args)?;
     let mut args = args;
     synthesize_platform_from_cli_arch_os(&mut args);
@@ -18748,13 +18764,14 @@ pub async fn create_only_container_with_home(
         }
     }
     let ephemeral_new_pod = prepare_run_pod(&mut args).await?;
-    create_only_container_after_pod_prep(args, home_opt, ephemeral_new_pod).await
+    create_only_container_after_pod_prep(args, home_opt, ephemeral_new_pod, requested_id).await
 }
 
 async fn create_only_container_after_pod_prep(
     mut args: RunArgs,
     home_opt: Option<&Path>,
     ephemeral_new_pod: Option<String>,
+    requested_id: Option<String>,
 ) -> Result<String> {
     validate_run_create_option_conflicts(&args)?;
     if args.replace {
@@ -18848,7 +18865,7 @@ async fn create_only_container_after_pod_prep(
     };
     let mut parsed_mounts = resolve_all_container_mounts(&args.volumes, &args.mount, &vol_store)?;
 
-    let container_id = new_container_id();
+    let container_id = requested_id.unwrap_or_else(new_container_id);
     if let Some(n) = &args.name {
         validate_container_name_cli(n)?;
     }
@@ -26733,7 +26750,7 @@ async fn ensure_pod_infra_container(pod: &pod::PodRecord) -> Result<String> {
         ..Default::default()
     };
 
-    let cont_id = create_only_container_after_pod_prep(infra_args, None, None).await?;
+    let cont_id = create_only_container_after_pod_prep(infra_args, None, None, None).await?;
     if custom_infra_image.is_none() {
         let _ = ContainerStore::new().set_image(&cont_id, "localhost/podman-pause:latest");
     }

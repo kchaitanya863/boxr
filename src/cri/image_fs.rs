@@ -92,7 +92,7 @@ fn mounts(_: &Path) -> Result<Vec<PathBuf>> {
 }
 
 #[cfg(target_os = "linux")]
-fn parse_mounts(data: &[u8]) -> Result<Vec<PathBuf>> {
+pub(super) fn parse_mounts(data: &[u8]) -> Result<Vec<PathBuf>> {
     use std::os::unix::ffi::OsStringExt;
     let mut result = Vec::new();
     for line in data.split(|byte| *byte == b'\n') {

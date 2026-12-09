@@ -8,6 +8,8 @@ use std::fs;
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 
+mod strict;
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct NetworkLeaseRange {
     pub start_ip: String,

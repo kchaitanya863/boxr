@@ -492,15 +492,22 @@ boxr service uninstall
 ### Experimental CRI endpoint (Linux)
 
 `boxr cri --socket PATH` exposes the CRI v1 gRPC services on a Unix socket.
-Version, not-ready status, image filesystem usage, and image list/stream/status
+Version, capability-based readiness, image filesystem usage, and image list/stream/status
 and pull/removal from the primary local image index are implemented; alternate image stores
 are not included. Pulls use per-request credentials and verify manifests, image
 configs, layer digests and uncompressed layer IDs. Schema 1 and zstd-compressed
 layers are not yet supported. Removal drops all aliases but retains image data on
 disk to avoid disrupting existing containers; garbage collection is not yet implemented.
-Sandbox, container, interactive streams,
-and container stats operations return
-`UNIMPLEMENTED`. It cannot run Kubernetes workloads or pass CRI conformance yet.
+Linux sandbox and container create/start/stop/remove/status/list operations use
+the native runtime, persist state across server restarts, and recover pending
+starts only after verifying process identity and cgroup ownership. They require
+a dedicated writable cgroup v2 scope with delegated CPU, memory, and pids controllers,
+unprivileged user namespaces, and `/dev/net/tun` for pod networking.
+Sandbox cgroup-parent names are scoped beneath that delegated runtime root;
+explicit `/sys/fs/cgroup/...` parents must already lie within it.
+Unsupported security and resource options are rejected rather than ignored.
+Exec, attach, port forwarding, container stats, and dynamic resource updates still
+return `UNIMPLEMENTED`; this is not yet a Kubernetes-ready or CRI-conformant runtime.
 The default socket is `/run/boxr/cri.sock`;
 its parent directory must already exist, be owned by the current user, and be
 inaccessible to group and others. Existing socket paths are never replaced: remove

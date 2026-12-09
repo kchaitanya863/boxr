@@ -85,6 +85,23 @@ pub struct ContainerStore {
 }
 
 impl ContainerStore {
+    pub fn remove_primary_checked(&self, id: &str) -> Result<Option<ContainerRecord>> {
+        crate::storage::index_lock::with_index_lock(&self.index_file, || {
+            let content = match fs::read(&self.index_file) {
+                Ok(content) => content,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(error) => return Err(error.into()),
+            };
+            let mut data: ContainerStoreData = serde_json::from_slice(&content)?;
+            let Some(position) = data.containers.iter().position(|record| record.id == id) else {
+                return Ok(None);
+            };
+            let record = data.containers.remove(position);
+            self.save_unlocked(&data)?;
+            Ok(Some(record))
+        })
+    }
+
     pub fn new() -> Self {
         Self::with_home(container_state_home())
     }
@@ -558,27 +575,56 @@ mod tests {
     use super::*;
     use tempfile::tempdir;
 
-    #[test]
-    fn test_container_store_lifecycle() {
-        let temp = tempdir().unwrap();
-        let store = ContainerStore {
-            index_file: temp.path().join("containers.json"),
-        };
-
-        let rec = ContainerRecord {
+    fn record(home: &std::path::Path) -> ContainerRecord {
+        ContainerRecord {
             id: "aabbccddeeff".to_string(),
             name: "test-box".to_string(),
             image: "alpine:latest".to_string(),
             command: vec!["/bin/sh".to_string()],
             created_at: Utc::now(),
             status: ContainerStatus::Running,
-            bundle_path: temp.path().join("bundle").to_string_lossy().to_string(),
+            bundle_path: home.join("bundle").to_string_lossy().to_string(),
             restart_policy: crate::health::RestartPolicy::No,
             health_status: crate::health::HealthStatus::None,
             restart_count: 0,
             ports: Vec::new(),
             exposed_ports: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn checked_removal_is_exact_idempotent_and_preserves_corrupt_indexes() {
+        let home = tempdir().unwrap();
+        let store = ContainerStore::with_home(home.path().to_path_buf());
+        let first = record(home.path());
+        let mut second = first.clone();
+        second.id.push_str("0011");
+        second.name = "other".into();
+        store.add(first.clone()).unwrap();
+        store.add(second.clone()).unwrap();
+        assert!(store.remove_primary_checked(&first.name).unwrap().is_none());
+        assert!(store.remove_primary_checked("aabbcc").unwrap().is_none());
+        assert_eq!(
+            store.remove_primary_checked(&first.id).unwrap().unwrap().id,
+            first.id
+        );
+        assert!(store.remove_primary_checked(&first.id).unwrap().is_none());
+        let persisted: ContainerStoreData =
+            serde_json::from_slice(&fs::read(&store.index_file).unwrap()).unwrap();
+        assert_eq!(persisted.containers.len(), 1);
+        assert_eq!(persisted.containers[0].id, second.id);
+        fs::write(&store.index_file, b"broken").unwrap();
+        assert!(store.remove_primary_checked(&second.id).is_err());
+        assert_eq!(fs::read(&store.index_file).unwrap(), b"broken");
+    }
+
+    #[test]
+    fn test_container_store_lifecycle() {
+        let temp = tempdir().unwrap();
+        let store = ContainerStore {
+            index_file: temp.path().join("containers.json"),
         };
+        let rec = record(temp.path());
 
         store.add(rec).unwrap();
         assert_eq!(store.list().len(), 1);

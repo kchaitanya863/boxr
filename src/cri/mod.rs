@@ -1,4 +1,4 @@
-//! Experimental CRI v1 endpoint. The runtime reports not-ready until lifecycle support exists.
+//! Experimental CRI v1 endpoint with Linux lifecycle and checked host capabilities.
 
 use crate::storage::image_store::query_matches_image;
 use crate::storage::{ImageRecord, ImageStore};
@@ -11,6 +11,8 @@ use tokio_stream::wrappers::UnixListenerStream;
 use tonic::{Request, Response, Status, transport::Server};
 
 mod image_fs;
+#[cfg(target_os = "linux")]
+mod lifecycle;
 mod pull;
 
 pub mod v1 {
@@ -23,10 +25,13 @@ use v1::*;
 
 struct Cri {
     images: Arc<ImageStore>,
+    #[cfg(target_os = "linux")]
+    lifecycle: Arc<lifecycle::Lifecycle>,
 }
 
 macro_rules! runtime_service {
-    ($( $method:ident : $request:ty => $response:ty ),* $(,)?) => {
+    (implemented { $( $implemented:ident : $input:ty => $output:ty ),* $(,)? }
+     pending { $( $method:ident : $request:ty => $response:ty ),* $(,)? }) => {
         #[tonic::async_trait]
         impl RuntimeService for Cri {
             async fn version(&self, _: Request<VersionRequest>) -> Result<Response<VersionResponse>, Status> {
@@ -38,7 +43,28 @@ macro_rules! runtime_service {
                 }))
             }
 
-            async fn status(&self, _: Request<StatusRequest>) -> Result<Response<StatusResponse>, Status> {
+            $(
+                async fn $implemented(&self, request: Request<$input>) -> Result<Response<$output>, Status> {
+                    #[cfg(target_os = "linux")]
+                    {
+                        self.lifecycle.$implemented(request.into_inner()).await.map(Response::new)
+                    }
+                    #[cfg(not(target_os = "linux"))]
+                    {
+                        let _ = request;
+                        Err(Status::unimplemented("CRI lifecycle requires Linux"))
+                    }
+                }
+            )*
+
+            async fn status(&self, request: Request<StatusRequest>) -> Result<Response<StatusResponse>, Status> {
+                #[cfg(target_os = "linux")]
+                {
+                    self.lifecycle.status(request.into_inner()).await.map(Response::new)
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                let _ = request;
                 let condition = |kind: &str| RuntimeCondition {
                     r#type: kind.into(),
                     status: false,
@@ -52,6 +78,7 @@ macro_rules! runtime_service {
                     info: Default::default(),
                     ..Default::default()
                 }))
+                }
             }
 
             $(
@@ -89,6 +116,7 @@ macro_rules! runtime_service {
 }
 
 runtime_service! {
+    implemented {
     run_pod_sandbox: RunPodSandboxRequest => RunPodSandboxResponse,
     stop_pod_sandbox: StopPodSandboxRequest => StopPodSandboxResponse,
     remove_pod_sandbox: RemovePodSandboxRequest => RemovePodSandboxResponse,
@@ -100,6 +128,8 @@ runtime_service! {
     remove_container: RemoveContainerRequest => RemoveContainerResponse,
     list_containers: ListContainersRequest => ListContainersResponse,
     container_status: ContainerStatusRequest => ContainerStatusResponse,
+    }
+    pending {
     update_container_resources: UpdateContainerResourcesRequest => UpdateContainerResourcesResponse,
     reopen_container_log: ReopenContainerLogRequest => ReopenContainerLogResponse,
     exec_sync: ExecSyncRequest => ExecSyncResponse,
@@ -118,6 +148,7 @@ runtime_service! {
     list_pod_sandbox_metrics: ListPodSandboxMetricsRequest => ListPodSandboxMetricsResponse,
     runtime_config: RuntimeConfigRequest => RuntimeConfigResponse,
     update_pod_sandbox_resources: UpdatePodSandboxResourcesRequest => UpdatePodSandboxResourcesResponse,
+    }
 }
 
 #[tonic::async_trait]
@@ -435,16 +466,24 @@ pub async fn serve_with_image_store(path: &Path, image_store: ImageStore) -> Res
             parent.display()
         );
     }
+    let images = Arc::new(image_store);
+    #[cfg(target_os = "linux")]
+    let lifecycle = Arc::new(lifecycle::Lifecycle::open(Arc::clone(&images))?);
     let listener = UnixListener::bind(path)
         .with_context(|| format!("binding CRI socket {}", path.display()))?;
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
         .with_context(|| format!("setting CRI socket permissions {}", path.display()))?;
-    let images = Arc::new(image_store);
     Server::builder()
         .add_service(RuntimeServiceServer::new(Cri {
             images: Arc::clone(&images),
+            #[cfg(target_os = "linux")]
+            lifecycle: Arc::clone(&lifecycle),
         }))
-        .add_service(ImageServiceServer::new(Cri { images }))
+        .add_service(ImageServiceServer::new(Cri {
+            images,
+            #[cfg(target_os = "linux")]
+            lifecycle,
+        }))
         .serve_with_incoming(UnixListenerStream::new(listener))
         .await
         .context("serving CRI")

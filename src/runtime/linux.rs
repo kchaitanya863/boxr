@@ -2192,6 +2192,20 @@ pub fn run_detached_wait(args: &[String]) -> Result<i32> {
 
 /// Single-threaded trampoline entry point invoked before Tokio runtime initialization.
 /// Solves Linux kernel EINVAL when calling unshare(CLONE_NEWUSER) in multi-threaded processes.
+fn apply_process_oom_score(spec: &Spec) -> Result<()> {
+    if let Some(adj) = spec.process.oom_score_adj {
+        let result = fs::write("/proc/self/oom_score_adj", adj.to_string());
+        if spec
+            .annotations
+            .as_ref()
+            .is_some_and(|annotations| annotations.contains_key("boxr.cri.cgroup"))
+        {
+            result.context("applying requested CRI OOM score adjustment")?;
+        }
+    }
+    Ok(())
+}
+
 pub fn run_trampoline(args: &[String]) -> Result<i32> {
     #[cfg(unix)]
     unsafe {
@@ -2257,9 +2271,7 @@ pub fn run_trampoline(args: &[String]) -> Result<i32> {
             let _ = cgroup_mgr.add_process_with_limits(std::process::id() as i32, Some(&limits));
         }
     }
-    if let Some(adj) = spec.process.oom_score_adj {
-        let _ = fs::write("/proc/self/oom_score_adj", adj.to_string());
-    }
+    apply_process_oom_score(&spec)?;
     let _ = fs::write(
         bundle_path.join("host_netns.pid"),
         std::process::id().to_string(),
@@ -7759,9 +7771,13 @@ fn run_container_child(
     unsafe {
         libc::umask(umask as libc::mode_t);
     }
+    apply_process_oom_score(spec)?;
     if let Some(adj) = spec.process.oom_score_adj {
-        let _ = fs::write("/proc/self/oom_score_adj", adj.to_string());
-        if adj == 1000
+        if !spec
+            .annotations
+            .as_ref()
+            .is_some_and(|annotations| annotations.contains_key("boxr.cri.cgroup"))
+            && adj == 1000
             && (spec
                 .linux
                 .as_ref()
