@@ -827,10 +827,7 @@ impl ArtifactStore {
 
         let Some(art) = self.find(&src) else {
             let (canon, _, _) = normalize_artifact_name(&src);
-            crate::cli::usage_errors::exit_usage_error(format!(
-                "{}: artifact does not exist",
-                canon
-            ));
+            crate::cli::usage_errors::bail_usage!(format!("{}: artifact does not exist", canon));
         };
 
         if validate_only {

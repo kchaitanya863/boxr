@@ -208,6 +208,12 @@ fn main() -> Result<()> {
                     Err(e) => {
                         let msg = e.to_string();
                         eprintln!("Error: {}", msg);
+                        if let Some(validation) =
+                            e.downcast_ref::<boxr::cli::usage_errors::ValidationError>()
+                        {
+                            validation.emit_cli_diagnostics();
+                            std::process::exit(validation.exit_code());
+                        }
                         if msg.contains(
                             "restart policy retries can only be specified with on-failure restart policy",
                         ) || msg.contains("Invalid restart policy")

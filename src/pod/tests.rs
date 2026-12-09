@@ -234,7 +234,7 @@ fn test_apply_pod_to_run_args() {
         command: vec![],
         ..Default::default()
     };
-    apply_pod_to_run_args(&pod, "mypod-infra", &mut args);
+    apply_pod_to_run_args(&pod, "mypod-infra", &mut args).unwrap();
     assert_eq!(args.network, "container:mypod-infra");
     assert_eq!(args.ipc, Some("container:mypod-infra".to_string()));
     assert_eq!(args.hostname, Some("podhost".to_string()));

@@ -240,7 +240,7 @@ impl VolumeStore {
                     .ok_or_else(|| anyhow!("bind volume requires device option"))?;
                 let device_path = PathBuf::from(device);
                 if !device_path.exists() {
-                    crate::cli::usage_errors::exit_usage_error(format!(
+                    crate::cli::usage_errors::bail_usage!(format!(
                         "invalid volume option device for driver 'local': faccessat {}: no such file or directory",
                         device
                     ));
@@ -743,7 +743,7 @@ impl VolumeStore {
         };
 
         if dest_str.trim().is_empty() {
-            crate::cli::usage_errors::exit_usage_error("container directory cannot be empty");
+            crate::cli::usage_errors::bail_usage!("container directory cannot be empty");
         }
 
         if !dest_str.starts_with('/') || dest_str.contains("..") {
@@ -755,7 +755,7 @@ impl VolumeStore {
 
         if source_str.is_empty() {
             if trimmed.starts_with(':') {
-                crate::cli::usage_errors::exit_usage_error("host directory cannot be empty");
+                crate::cli::usage_errors::bail_usage!("host directory cannot be empty");
             }
             // Create anonymous volume
             let vol = self.create(None, None)?;
@@ -836,7 +836,7 @@ impl VolumeStore {
                 Some(v) => v,
                 None => {
                     if extra.nocreate {
-                        crate::cli::usage_errors::exit_usage_error(format!(
+                        crate::cli::usage_errors::bail_usage!(format!(
                             "volume {} does not exist",
                             source_str
                         ));

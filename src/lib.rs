@@ -433,7 +433,7 @@ fn validate_log_driver(driver: &str) -> Result<()> {
             Ok(())
         }
         _ => {
-            cli::usage_errors::exit_usage_error(
+            cli::usage_errors::bail_usage!(
                 "running container create option: invalid log driver: invalid argument",
             );
         }
@@ -454,7 +454,7 @@ fn add_container_record(
 ) -> Result<()> {
     if storage::external::external_name_taken(&record.name) {
         cleanup_ephemeral_pod(ephemeral_pod);
-        cli::usage_errors::exit_usage_error(format!(
+        cli::usage_errors::bail_usage!(format!(
             "creating container storage: the container name \"{}\" is already in use by external You have to remove that container to be able to reuse that name: that name is already in use by an external entity, or use --replace to instruct Podman to do so.",
             record.name
         ));
@@ -462,7 +462,7 @@ fn add_container_record(
     match store.add(record) {
         Err(e) if e.to_string().contains("already in use") => {
             cleanup_ephemeral_pod(ephemeral_pod);
-            cli::usage_errors::exit_usage_error(e.to_string());
+            cli::usage_errors::bail_usage!(e.to_string());
         }
         other => other,
     }
@@ -550,14 +550,15 @@ fn record_mount_destination_if_unique(
     seen: &mut HashMap<String, String>,
     dest: &str,
     src_key: &str,
-) {
+) -> Result<()> {
     if let Some(prev_src) = seen.get(dest) {
         if prev_src != src_key {
-            cli::usage_errors::exit_usage_error(format!("{}: duplicate mount destination", dest));
+            cli::usage_errors::bail_usage!(format!("{}: duplicate mount destination", dest));
         }
     } else {
         seen.insert(dest.to_string(), src_key.to_string());
     }
+    Ok(())
 }
 
 fn validate_unique_volume_destinations(volumes: &[String], tmpfs: &[String]) -> Result<()> {
@@ -565,33 +566,35 @@ fn validate_unique_volume_destinations(volumes: &[String], tmpfs: &[String]) -> 
     for spec in volumes {
         let dest = volume_mount_destination(spec);
         let src = volume_mount_source_label(spec);
-        record_mount_destination_if_unique(&mut seen, &dest, &src);
+        record_mount_destination_if_unique(&mut seen, &dest, &src)?;
     }
     for spec in tmpfs {
         let dest = tmpfs_mount_destination(spec);
-        record_mount_destination_if_unique(&mut seen, &dest, spec);
+        record_mount_destination_if_unique(&mut seen, &dest, spec)?;
     }
     Ok(())
 }
 
-fn validate_device_cgroup_rules_rootless(args: &RunArgs) {
+fn validate_device_cgroup_rules_rootless(args: &RunArgs) -> Result<()> {
     if args.device_cgroup_rule.is_empty() {
-        return;
+        return Ok(());
     }
     #[cfg(target_os = "linux")]
     {
         if unsafe { libc::getuid() } != 0 {
-            cli::usage_errors::exit_usage_error(
+            cli::usage_errors::bail_usage!(
                 "device cgroup rules are not supported in rootless mode or in a user namespace",
             );
         }
     }
     #[cfg(not(target_os = "linux"))]
     {
-        cli::usage_errors::exit_usage_error(
+        cli::usage_errors::bail_usage!(
             "device cgroup rules are not supported in rootless mode or in a user namespace",
         );
     }
+    #[cfg(target_os = "linux")]
+    Ok(())
 }
 
 fn warn_kernel_memory_noop(args: &RunArgs) {
@@ -600,9 +603,9 @@ fn warn_kernel_memory_noop(args: &RunArgs) {
     }
 }
 
-fn validate_container_name_cli(name: &str) {
+fn validate_container_name_cli(name: &str) -> Result<()> {
     if name.is_empty() {
-        return;
+        return Ok(());
     }
     let normalized = ContainerStore::normalize_container_name(name);
     if normalized.is_empty()
@@ -610,11 +613,12 @@ fn validate_container_name_cli(name: &str) {
             .chars()
             .all(|c| c.is_alphanumeric() || c == '_' || c == '-' || c == '.')
     {
-        cli::usage_errors::exit_usage_error(format!(
+        cli::usage_errors::bail_usage!(format!(
             "Invalid container name '{}': must be alphanumeric, '_', '-', or '.'",
             name
         ));
     }
+    Ok(())
 }
 
 fn podman_container_image_name(stored: &str) -> String {
@@ -738,7 +742,7 @@ fn validate_health_on_failure_arg(args: &RunArgs) -> Result<()> {
                     .as_deref()
                     .is_some_and(|c| !c.is_empty()));
         if parsed_act != health::HealthOnFailureAction::None && !has_hc {
-            cli::usage_errors::exit_usage_error(format!(
+            cli::usage_errors::bail_usage!(format!(
                 "cannot set on-failure action to {} without a health check",
                 action
             ));
@@ -2422,7 +2426,7 @@ pub async fn run_cli(cli: Cli) -> Result<i32> {
     }
 }
 
-fn validate_bundle_host_gateway(bundle_path: &Path) {
+fn validate_bundle_host_gateway(bundle_path: &Path) -> Result<()> {
     let hosts_file = bundle_path.join("hosts.json");
     if let Ok(raw) = fs::read_to_string(&hosts_file) {
         if let Ok(entries) = serde_json::from_str::<Vec<String>>(&raw) {
@@ -2433,7 +2437,7 @@ fn validate_bundle_host_gateway(bundle_path: &Path) {
                 if let Some(cfg_ip) = containers_conf_toml_value("host_containers_internal_ip") {
                     let clean = cfg_ip.trim().trim_matches('"').trim_matches('\'');
                     if clean.is_empty() || clean.eq_ignore_ascii_case("none") {
-                        cli::usage_errors::exit_usage_error(
+                        cli::usage_errors::bail_usage!(
                             "host containers internal IP address is empty",
                         );
                     }
@@ -2441,6 +2445,7 @@ fn validate_bundle_host_gateway(bundle_path: &Path) {
             }
         }
     }
+    Ok(())
 }
 
 pub fn init_containers(args: &cli::InitArgs) -> Result<()> {
@@ -2456,7 +2461,7 @@ pub fn init_containers(args: &cli::InitArgs) -> Result<()> {
     if args.all {
         for c in store.list() {
             let bundle_path = PathBuf::from(&c.bundle_path);
-            validate_bundle_host_gateway(&bundle_path);
+            validate_bundle_host_gateway(&bundle_path)?;
             if matches!(
                 c.status,
                 ContainerStatus::Created | ContainerStatus::Exited(_)
@@ -2480,7 +2485,7 @@ pub fn init_containers(args: &cli::InitArgs) -> Result<()> {
             ));
         }
         let bundle_path = PathBuf::from(&c.bundle_path);
-        validate_bundle_host_gateway(&bundle_path);
+        validate_bundle_host_gateway(&bundle_path)?;
         let _ = fs::write(bundle_path.join("initialized"), "1");
         let _ = fs::write(bundle_path.join("initialized.flag"), "1");
         let _ = store.update_status(&c.id, ContainerStatus::Initialized);
@@ -2504,7 +2509,7 @@ pub fn init_containers(args: &cli::InitArgs) -> Result<()> {
             ));
         }
         let bundle_path = PathBuf::from(&c.bundle_path);
-        validate_bundle_host_gateway(&bundle_path);
+        validate_bundle_host_gateway(&bundle_path)?;
         let _ = fs::write(bundle_path.join("initialized"), "1");
         let _ = fs::write(bundle_path.join("initialized.flag"), "1");
         let _ = store.update_status(&c.id, ContainerStatus::Initialized);
@@ -2620,13 +2625,16 @@ fn pull_user_message(msg: impl AsRef<str>) {
 }
 
 /// Podman accepts `--group-add 1,2,3` (comma-separated) and repeated flags.
-fn parse_group_add_gids(group_add: &[String], rootfs: Option<&Path>) -> Vec<u32> {
+fn parse_group_add_gids(group_add: &[String], rootfs: Option<&Path>) -> Result<Vec<u32>> {
     parse_group_add_gids_with_rootfs(group_add, rootfs)
 }
 
-fn parse_group_add_gids_with_rootfs(group_add: &[String], rootfs: Option<&Path>) -> Vec<u32> {
+fn parse_group_add_gids_with_rootfs(
+    group_add: &[String],
+    rootfs: Option<&Path>,
+) -> Result<Vec<u32>> {
     if group_add.iter().any(|g| g == "keep-groups") && group_add.len() > 1 {
-        cli::usage_errors::exit_usage_error(
+        cli::usage_errors::bail_usage!(
             "the '--group-add keep-groups' option is not allowed with any other --group-add options",
         );
     }
@@ -2648,7 +2656,7 @@ fn parse_group_add_gids_with_rootfs(group_add: &[String], rootfs: Option<&Path>)
             }
         }
     }
-    gids
+    Ok(gids)
 }
 
 fn archive_transport_path(image_str: &str) -> Option<PathBuf> {
@@ -2757,12 +2765,12 @@ fn load_dir_transport(dir_path: &Path, home: &Path, emit_stderr: bool) -> Result
 }
 
 /// Podman parity: reject malformed OCI/Docker `Env` entries (030-run host env leak).
-fn validate_image_record_env(record: &ImageRecord) {
+fn validate_image_record_env(record: &ImageRecord) -> Result<()> {
     if let Some(cfg) = record.config.config.as_ref() {
         if let Some(envs) = &cfg.env {
             for e in envs {
                 if !e.contains('=') {
-                    cli::usage_errors::exit_usage_error(format!(
+                    cli::usage_errors::bail_usage!(format!(
                         r#"invalid image env variable "{}""#,
                         e
                     ));
@@ -2770,13 +2778,14 @@ fn validate_image_record_env(record: &ImageRecord) {
             }
         }
     }
+    Ok(())
 }
 
 pub fn validate_image_config_env(image: &str) -> Result<()> {
     let store = ImageStore::new();
     let rec = find_image_with_shortname(&store, image, None)
         .ok_or_else(|| anyhow!("image not known: {}", image))?;
-    validate_image_record_env(&rec);
+    validate_image_record_env(&rec)?;
     Ok(())
 }
 
@@ -2896,7 +2905,7 @@ async fn resolve_container_image_ext(
     if let Some((scheme, _rest)) = image_str.split_once("://") {
         match scheme {
             "docker" | "oci" | "docker-archive" | "oci-archive" | "containers-storage" | "dir" => {}
-            _ => exit_run_image_error(format!("invalid source name {image_str}")),
+            _ => return Err(run_image_error(format!("invalid source name {image_str}"))),
         }
     }
     let home_path = home
@@ -2956,7 +2965,7 @@ async fn resolve_container_image_ext(
                         }
                         Ok(r)
                     }
-                    Err(e) => exit_run_image_error(e),
+                    Err(e) => Err(run_image_error(e)),
                 }
             } else {
                 Ok(record)
@@ -2964,7 +2973,7 @@ async fn resolve_container_image_ext(
         }
         _ => match pull {
             Some("never") => {
-                cli::usage_errors::exit_usage_error(format!("{}: image not known", image_str));
+                cli::usage_errors::bail_usage!(format!("{}: image not known", image_str));
             }
             _ => {
                 if !quiet {
@@ -2979,17 +2988,17 @@ async fn resolve_container_image_ext(
                         }
                         Ok(r)
                     }
-                    Err(e) => exit_run_image_error(e),
+                    Err(e) => Err(run_image_error(e)),
                 }
             }
         },
     }
 }
 
-fn exit_run_image_error(err: impl std::fmt::Display) -> ! {
-    eprintln!("Error: {}", err);
-    cli::log_level::emit_shutdown_engines();
-    std::process::exit(125);
+fn run_image_error(err: impl std::fmt::Display) -> anyhow::Error {
+    cli::usage_errors::ValidationError::usage(err.to_string())
+        .with_shutdown_engines()
+        .into()
 }
 
 fn digest_tag_alias(reference: &ImageReference) -> Option<String> {
@@ -4037,7 +4046,7 @@ fn validate_and_apply_security_options(
         None | Some("") | Some("default") => "default",
         Some("image") => "image",
         Some(other) => {
-            cli::usage_errors::exit_usage_error(format!(
+            cli::usage_errors::bail_usage!(format!(
                 "invalid seccomp policy {:?}: valid policies are [\"default\" \"image\"]",
                 other
             ));
@@ -4063,7 +4072,7 @@ fn validate_and_apply_security_options(
 
     let apparmor_profile = if let Some(prof) = apparmor_opt {
         if prof != "unconfined" && !prof.is_empty() {
-            cli::usage_errors::exit_usage_error(format!(
+            cli::usage_errors::bail_usage!(format!(
                 "apparmor profile {:?} specified, but Apparmor is not enabled on this system",
                 prof
             ));
@@ -4087,13 +4096,13 @@ fn validate_and_apply_security_options(
                 .insert("boxr.seccomp_unconfined".to_string(), "true".to_string());
         } else {
             let raw = fs::read_to_string(sc_val).map_err(|e| {
-                cli::usage_errors::exit_usage_error(format!(
+                cli::usage_errors::usage_error(format!(
                     "loading seccomp profile ({}) failed: {}",
                     sc_val, e
                 ))
             })?;
             let val: serde_json::Value = serde_json::from_str(raw.trim()).map_err(|e| {
-                cli::usage_errors::exit_usage_error(format!(
+                cli::usage_errors::usage_error(format!(
                     "loading seccomp profile failed: decoding seccomp profile failed: {}",
                     e
                 ))
@@ -4143,7 +4152,7 @@ fn validate_and_apply_security_options(
                             e
                         )
                     };
-                    cli::usage_errors::exit_usage_error(msg);
+                    cli::usage_errors::bail_usage!(msg);
                 }
             }
         }
@@ -4279,13 +4288,13 @@ fn validate_and_apply_security_options(
     Ok(())
 }
 
-fn validate_and_apply_devices(args: &RunArgs, spec: &mut oci::runtime::Spec) {
+fn validate_and_apply_devices(args: &RunArgs, spec: &mut oci::runtime::Spec) -> Result<()> {
     let l = spec.linux.get_or_insert_with(Default::default);
     for dev_str in &args.devices {
         let parts: Vec<&str> = dev_str.split(':').collect();
         let host_path = parts[0].trim();
         if !Path::new(host_path).exists() {
-            cli::usage_errors::exit_usage_error(format!(
+            cli::usage_errors::bail_usage!(format!(
                 "stat {}: no such file or directory",
                 host_path
             ));
@@ -4313,6 +4322,7 @@ fn validate_and_apply_devices(args: &RunArgs, spec: &mut oci::runtime::Spec) {
             gid: Some(0),
         });
     }
+    Ok(())
 }
 
 fn sync_transient_store_marker_files(rm: bool) {
@@ -4346,10 +4356,10 @@ fn sync_transient_store_marker_files(rm: bool) {
 async fn prepare_run_pod(args: &mut RunArgs) -> Result<Option<String>> {
     if let Some(ref ic) = args.init_ctr {
         if args.pod.is_none() {
-            cli::usage_errors::exit_usage_error("must specify pod value with init-ctr");
+            cli::usage_errors::bail_usage!("must specify pod value with init-ctr");
         }
         if ic != "always" && ic != "once" {
-            cli::usage_errors::exit_usage_error("init-ctr value must be 'always' or 'once'");
+            cli::usage_errors::bail_usage!("init-ctr value must be 'always' or 'once'");
         }
     }
     let pod_spec = match &args.pod {
@@ -4362,7 +4372,7 @@ async fn prepare_run_pod(args: &mut RunArgs) -> Result<Option<String>> {
             return Err(anyhow!("invalid pod ID"));
         }
         if !args.uidmap.is_empty() || !args.gidmap.is_empty() || !args.userns.is_empty() {
-            cli::usage_errors::exit_usage_error(
+            cli::usage_errors::bail_usage!(
                 "cannot set user namespace mode when joining pod with infra container: invalid argument",
             );
         }
@@ -4398,7 +4408,7 @@ async fn prepare_run_pod(args: &mut RunArgs) -> Result<Option<String>> {
         })?;
         if let Err(e) = ensure_pod_infra_container(&pod).await {
             let _ = store.remove_with_force(&pod.id, true);
-            cli::usage_errors::exit_usage_error(e.to_string());
+            cli::usage_errors::bail_usage!(e.to_string());
         }
         let mut pod_attrs = pod.labels.clone();
         pod_attrs.insert("name".to_string(), pod.name.clone());
@@ -4406,7 +4416,7 @@ async fn prepare_run_pod(args: &mut RunArgs) -> Result<Option<String>> {
             "pod", "create", &pod.id, &pod.name, pod_attrs,
         ));
         let user_hostname = args.hostname.take();
-        pod::apply_pod_to_run_args(&pod, &store.infra_name(&pod), args);
+        pod::apply_pod_to_run_args(&pod, &store.infra_name(&pod), args)?;
         if let Some(h) = user_hostname {
             args.hostname = Some(h);
         }
@@ -4432,58 +4442,60 @@ async fn prepare_run_pod(args: &mut RunArgs) -> Result<Option<String>> {
             })
         });
         if any_workload_running {
-            cli::usage_errors::exit_usage_error("cannot add init-ctr to a running pod");
+            cli::usage_errors::bail_usage!("cannot add init-ctr to a running pod");
         }
     }
     if !pod_rec.infra_container_id.is_empty()
         && (!args.uidmap.is_empty() || !args.gidmap.is_empty() || !args.userns.is_empty())
     {
-        cli::usage_errors::exit_usage_error(
+        cli::usage_errors::bail_usage!(
             "cannot set user namespace mode when joining pod with infra container: invalid argument",
         );
     }
     let infra_target = ensure_pod_infra_container(&pod_rec).await?;
-    pod::apply_pod_to_run_args(&pod_rec, &infra_target, args);
+    pod::apply_pod_to_run_args(&pod_rec, &infra_target, args)?;
     Ok(None)
 }
 
-fn validate_run_create_option_conflicts(args: &RunArgs) {
-    check_duplicate_mount_destinations(&args.volumes, &args.mount, &args.tmpfs);
+fn validate_run_create_option_conflicts(args: &RunArgs) -> Result<()> {
+    check_duplicate_mount_destinations(&args.volumes, &args.mount, &args.tmpfs)?;
     for m in &args.mount {
         if m.contains("type=artifact") {
             let store = artifact::ArtifactStore::new();
-            let _ = store.mount_artifact_to_rootfs(m, Path::new("/"), true);
+            store.mount_artifact_to_rootfs(m, Path::new("/"), true)?;
         }
     }
     if let Some(cfg) = cli::DOCKER_CONFIG_DIR.get() {
         if Path::new(cfg).is_file() {
-            eprintln!("Error: Supplied --config file ({}) is not a directory", cfg);
-            std::process::exit(1);
+            return Err(anyhow!(
+                "Supplied --config file ({}) is not a directory",
+                cfg
+            ));
         }
     }
     if args.cpu_period.is_some() && args.cpus.is_some() {
-        cli::usage_errors::exit_usage_error("--cpu-period and --cpus cannot be set together");
+        cli::usage_errors::bail_usage!("--cpu-period and --cpus cannot be set together");
     }
     if args.cpu_quota.is_some() && args.cpus.is_some() {
-        cli::usage_errors::exit_usage_error("--cpu-quota and --cpus cannot be set together");
+        cli::usage_errors::bail_usage!("--cpu-quota and --cpus cannot be set together");
     }
     let effective_no_hosts = match cli::RUN_NO_HOSTS.get() {
         Some(b) => *b,
         None => containers_conf_bool("no_hosts").unwrap_or(false),
     };
     if effective_no_hosts && !args.add_host.is_empty() {
-        cli::usage_errors::exit_usage_error("--no-hosts and --add-host cannot be set together");
+        cli::usage_errors::bail_usage!("--no-hosts and --add-host cannot be set together");
     }
     if cli::RUN_NO_HOSTS.get() == Some(&true) && args.hosts_file.is_some() {
-        cli::usage_errors::exit_usage_error("--no-hosts and --hosts-file cannot be set together");
+        cli::usage_errors::bail_usage!("--no-hosts and --hosts-file cannot be set together");
     }
     if args.platform.is_some() && cli::CLI_ARCH_OR_OS_SET.get() == Some(&true) {
-        cli::usage_errors::exit_usage_error(
+        cli::usage_errors::bail_usage!(
             "--platform option can not be specified with --arch or --os",
         );
     }
     if args.pod.is_some() && args.pod_id_file.is_some() {
-        cli::usage_errors::exit_usage_error("cannot specify both --pod and --pod-id-file");
+        cli::usage_errors::bail_usage!("cannot specify both --pod and --pod-id-file");
     }
     if !args.userns.is_empty()
         && (!args.uidmap.is_empty()
@@ -4491,7 +4503,7 @@ fn validate_run_create_option_conflicts(args: &RunArgs) {
             || args.subuidname.is_some()
             || args.subgidname.is_some())
     {
-        cli::usage_errors::exit_usage_error(
+        cli::usage_errors::bail_usage!(
             "--userns and --uidmap/--gidmap/--subuidname/--subgidname are mutually exclusive",
         );
     }
@@ -4505,25 +4517,22 @@ fn validate_run_create_option_conflicts(args: &RunArgs) {
         .any(|u| u.starts_with("keep-id:") && u.contains("size="))
         && is_root
     {
-        cli::usage_errors::exit_usage_error(
+        cli::usage_errors::bail_usage!(
             "cannot set max size for user namespace when not running rootless",
         );
     }
     if args.replace && args.name.as_deref().unwrap_or("").is_empty() {
-        cli::usage_errors::exit_usage_error("cannot replace container without --name being set");
+        cli::usage_errors::bail_usage!("cannot replace container without --name being set");
     }
     if let Some(pol_path) = &args.signature_policy {
         if !Path::new(pol_path).exists() {
-            cli::usage_errors::exit_usage_error(format!(
-                "open {}: no such file or directory",
-                pol_path
-            ));
+            cli::usage_errors::bail_usage!(format!("open {}: no such file or directory", pol_path));
         }
     }
     for a in &args.attach {
         let lower = a.trim().to_ascii_lowercase();
         if lower != "stdin" && lower != "stdout" && lower != "stderr" {
-            cli::usage_errors::exit_usage_error(format!(
+            cli::usage_errors::bail_usage!(format!(
                 "invalid stream {:?} for --attach - must be one of stdin, stdout, or stderr: invalid argument",
                 a
             ));
@@ -4534,7 +4543,7 @@ fn validate_run_create_option_conflicts(args: &RunArgs) {
             cg.as_str(),
             "enabled" | "disabled" | "no-conmon" | "split" | ""
         ) {
-            cli::usage_errors::exit_usage_error(format!(
+            cli::usage_errors::bail_usage!(format!(
                 "running container create option: invalid cgroup mode {:?}: invalid argument",
                 cg
             ));
@@ -4542,7 +4551,7 @@ fn validate_run_create_option_conflicts(args: &RunArgs) {
     }
     if let Some(ip_str) = &args.ip {
         if ip_str.trim().parse::<std::net::IpAddr>().is_err() {
-            cli::usage_errors::exit_usage_error(format!("{:?} is not an ip address", ip_str));
+            cli::usage_errors::bail_usage!(format!("{:?} is not an ip address", ip_str));
         }
     }
     if (args.ip.is_some() || args.mac_address.is_some()) && args.pod.is_none() {
@@ -4557,7 +4566,7 @@ fn validate_run_create_option_conflicts(args: &RunArgs) {
             || net.starts_with("pasta:")
             || net == "slirp4netns";
         if is_rootless && is_default_rootless_net {
-            cli::usage_errors::exit_usage_error(
+            cli::usage_errors::bail_usage!(
                 "invalid config provided: networks and static ip/mac address can only be used with Bridge mode networking",
             );
         }
@@ -4572,7 +4581,7 @@ fn validate_run_create_option_conflicts(args: &RunArgs) {
                 .map(|v| v <= 0o777)
                 .unwrap_or(false);
         if !valid {
-            cli::usage_errors::exit_usage_error(format!(
+            cli::usage_errors::bail_usage!(format!(
                 "invalid umask string {}: invalid argument",
                 clean
             ));
@@ -4583,13 +4592,13 @@ fn validate_run_create_option_conflicts(args: &RunArgs) {
         if !tz_trim.is_empty() && tz_trim != "local" {
             let host_zone = Path::new("/usr/share/zoneinfo").join(tz_trim);
             if tz_trim.contains("..") || !host_zone.exists() {
-                cli::usage_errors::exit_usage_error(format!(
+                cli::usage_errors::bail_usage!(format!(
                     "running container create option: finding timezone: unknown time zone {}",
                     tz_trim
                 ));
             }
             if host_zone.is_dir() {
-                cli::usage_errors::exit_usage_error(
+                cli::usage_errors::bail_usage!(
                     "running container create option: finding timezone: is a directory",
                 );
             }
@@ -4600,11 +4609,9 @@ fn validate_run_create_option_conflicts(args: &RunArgs) {
     let net = args.network.trim();
     if has_dns_flags {
         if net == "none" {
-            cli::usage_errors::exit_usage_error(
-                "conflicting options: dns and the network mode: none",
-            );
+            cli::usage_errors::bail_usage!("conflicting options: dns and the network mode: none",);
         } else if net.starts_with("container:") || net.starts_with("container://") {
-            cli::usage_errors::exit_usage_error(
+            cli::usage_errors::bail_usage!(
                 "conflicting options: dns and the network mode: container",
             );
         }
@@ -4612,7 +4619,7 @@ fn validate_run_create_option_conflicts(args: &RunArgs) {
     if !args.add_host.is_empty()
         && (net.starts_with("container:") || net.starts_with("container://"))
     {
-        cli::usage_errors::exit_usage_error(
+        cli::usage_errors::bail_usage!(
             "cannot set extra host entries when the container is joined to another containers network namespace: invalid configuration",
         );
     }
@@ -4622,40 +4629,37 @@ fn validate_run_create_option_conflicts(args: &RunArgs) {
             .map(|set| set.contains(&fd))
             .unwrap_or(true);
         if !ok {
-            cli::usage_errors::exit_usage_error(format!(
+            cli::usage_errors::bail_usage!(format!(
                 "file descriptor {} is not available - the preserve-fds option requires that file descriptors must be passed",
                 fd
             ));
         }
     }
     if args.health_retries == Some(0) {
-        cli::usage_errors::exit_usage_error("healthcheck-retries must be greater than 0");
+        cli::usage_errors::bail_usage!("healthcheck-retries must be greater than 0");
     }
     if let Some(timeout) = &args.health_timeout {
         if let Ok(secs) = parse_duration_flag(timeout, "--health-timeout") {
             if secs < 1 {
-                cli::usage_errors::exit_usage_error(
-                    "healthcheck-timeout must be at least 1 second",
-                );
+                cli::usage_errors::bail_usage!("healthcheck-timeout must be at least 1 second",);
             }
         }
     }
     if let Some(period) = &args.health_start_period {
         if period.trim().starts_with('-') {
-            cli::usage_errors::exit_usage_error(
-                "healthcheck-start-period must be 0 seconds or greater",
-            );
+            cli::usage_errors::bail_usage!("healthcheck-start-period must be 0 seconds or greater",);
         }
     }
     if let Some(ref sys) = args.systemd {
         let lower = sys.to_ascii_lowercase();
         if lower != "true" && lower != "false" && lower != "always" {
-            cli::usage_errors::exit_usage_error(format!(
+            cli::usage_errors::bail_usage!(format!(
                 "--systemd values need to be 'true', 'false' or 'always': {:?} is not allowed",
                 sys
             ));
         }
     }
+    Ok(())
 }
 
 fn expand_single_env_spec(env_spec: &str, out: &mut Vec<String>) {
@@ -4781,7 +4785,7 @@ fn check_duplicate_mount_destinations(
     volumes: &[String],
     mount_flags: &[String],
     tmpfs: &[String],
-) {
+) -> Result<()> {
     let mut seen: std::collections::HashMap<String, String> = std::collections::HashMap::new();
     for v in volumes {
         let parts: Vec<&str> = v.split(':').collect();
@@ -4796,10 +4800,7 @@ fn check_duplicate_mount_destinations(
         let dst = if dst.is_empty() { "/".to_string() } else { dst };
         if let Some(prev_src) = seen.get(&dst) {
             if prev_src != &src_key {
-                cli::usage_errors::exit_usage_error(format!(
-                    "{}: duplicate mount destination",
-                    dst
-                ));
+                cli::usage_errors::bail_usage!(format!("{}: duplicate mount destination", dst));
             }
         } else {
             seen.insert(dst, src_key);
@@ -4821,7 +4822,7 @@ fn check_duplicate_mount_destinations(
         if !target.is_empty() {
             if let Some(prev_src) = seen.get(&target) {
                 if prev_src != &src_key {
-                    cli::usage_errors::exit_usage_error(format!(
+                    cli::usage_errors::bail_usage!(format!(
                         "{}: duplicate mount destination",
                         target
                     ));
@@ -4838,15 +4839,13 @@ fn check_duplicate_mount_destinations(
         let src_key = format!("tmpfs:{}", t.trim());
         if let Some(prev_src) = seen.get(&dst) {
             if prev_src != &src_key {
-                cli::usage_errors::exit_usage_error(format!(
-                    "{}: duplicate mount destination",
-                    dst
-                ));
+                cli::usage_errors::bail_usage!(format!("{}: duplicate mount destination", dst));
             }
         } else {
             seen.insert(dst, src_key);
         }
     }
+    Ok(())
 }
 
 fn resolve_all_container_mounts(
@@ -4866,7 +4865,7 @@ fn resolve_all_container_mounts(
             if prev_src == &m.source {
                 continue;
             }
-            cli::usage_errors::exit_usage_error(format!(
+            cli::usage_errors::bail_usage!(format!(
                 "{}: duplicate mount destination",
                 m.destination
             ));
@@ -4881,7 +4880,7 @@ fn resolve_all_container_mounts(
                 if prev_src == &spec_m.source {
                     continue;
                 }
-                cli::usage_errors::exit_usage_error(format!(
+                cli::usage_errors::bail_usage!(format!(
                     "{}: duplicate mount destination",
                     spec_m.destination
                 ));
@@ -4902,7 +4901,7 @@ fn resolve_all_container_mounts(
 }
 
 /// Podman treats `--rmi` as implying `--rm` unless the user set `--rm=false`.
-fn validate_autoupdate_label_on_create(args: &RunArgs) {
+fn validate_autoupdate_label_on_create(args: &RunArgs) -> Result<()> {
     for l in &args.labels {
         if let Some((k, v)) = l.split_once('=') {
             if k.trim() == "io.containers.autoupdate"
@@ -4914,7 +4913,7 @@ fn validate_autoupdate_label_on_create(args: &RunArgs) {
                         transport,
                         "docker-archive" | "oci-archive" | "dir" | "containers-storage"
                     ) {
-                        cli::usage_errors::exit_usage_error(format!(
+                        cli::usage_errors::bail_usage!(format!(
                             "auto updates require the docker image transport but image is of transport \"{}\"",
                             transport
                         ));
@@ -4926,7 +4925,7 @@ fn validate_autoupdate_label_on_create(args: &RunArgs) {
                         || first_seg.contains(':')
                         || first_seg == "localhost");
                 if !has_domain {
-                    cli::usage_errors::exit_usage_error(format!(
+                    cli::usage_errors::bail_usage!(format!(
                         "short name: auto updates require fully-qualified image reference: \"{}\"",
                         img
                     ));
@@ -4934,6 +4933,7 @@ fn validate_autoupdate_label_on_create(args: &RunArgs) {
             }
         }
     }
+    Ok(())
 }
 
 fn run_auto_remove_enabled(args: &RunArgs) -> bool {
@@ -4947,7 +4947,7 @@ pub async fn run_container_with_output(
     mut args: RunArgs,
     output_policy: CliOutputPolicy,
 ) -> Result<i32> {
-    validate_run_create_option_conflicts(&args);
+    validate_run_create_option_conflicts(&args)?;
     synthesize_platform_from_cli_arch_os(&mut args);
     if cli::RUN_RM_EXPLICIT_FALSE.get() == Some(&true) {
         args.rm = false;
@@ -4971,8 +4971,8 @@ pub async fn run_container_with_output(
         eprintln!("time=\"2026-01-01T00:00:00Z\" level=info msg=\"Running podman\"");
     }
 
-    apply_containers_conf_defaults(&mut args);
-    validate_run_create_option_conflicts(&args);
+    apply_containers_conf_defaults(&mut args)?;
+    validate_run_create_option_conflicts(&args)?;
     if let Some(adj) = args.oom_score_adj {
         args.oom_score_adj = Some(clamp_rootless_oom_score_adj(adj));
     }
@@ -5005,7 +5005,7 @@ pub async fn run_container_with_output(
     if !rootfs_only && args.image.is_empty() {
         cli::usage_errors::exit_usage_error("must specify image or --rootfs");
     }
-    validate_autoupdate_label_on_create(&args);
+    validate_autoupdate_label_on_create(&args)?;
     if args.pod.is_none() {
         if let Some(pid_file) = &args.pod_id_file {
             if let Ok(pid) = fs::read_to_string(pid_file) {
@@ -5044,7 +5044,7 @@ pub async fn run_container_with_output(
                 args.image
             ));
         }
-        validate_image_record_env(rec);
+        validate_image_record_env(rec)?;
         if rec
             .config
             .config
@@ -5114,14 +5114,14 @@ pub async fn run_container_with_output(
     }
     guardrails::validate_network_port_compatibility(&args.network, &parsed_ports)?;
     guardrails::warn_discard_incompatible_ports(&args.network, &mut parsed_ports);
-    validate_device_cgroup_rules_rootless(&args);
+    validate_device_cgroup_rules_rootless(&args)?;
     warn_kernel_memory_noop(&args);
     validate_unique_volume_destinations(&args.volumes, &args.tmpfs)?;
 
     // Generate container ID and name
     let container_id = new_container_id();
     if let Some(n) = &args.name {
-        validate_container_name_cli(n);
+        validate_container_name_cli(n)?;
     }
     let container_name = args
         .name
@@ -5134,7 +5134,7 @@ pub async fn run_container_with_output(
     let restart_policy = health::parse_restart_policy(&args.restart)?;
 
     // Resolve volume mounts (after prepare_run_pod so pod-level volumes are included)
-    check_duplicate_mount_destinations(&args.volumes, &args.mount, &args.tmpfs);
+    check_duplicate_mount_destinations(&args.volumes, &args.mount, &args.tmpfs)?;
     let vol_store = VolumeStore::new();
     let mut parsed_mounts = resolve_all_container_mounts(&args.volumes, &args.mount, &vol_store)?;
 
@@ -5286,7 +5286,7 @@ pub async fn run_container_with_output(
         spec.process.env.push(format!("HOME={}", default_home));
     }
     if !args.env_merge.is_empty() {
-        apply_env_merge(&mut spec, &args.env_merge);
+        apply_env_merge(&mut spec, &args.env_merge)?;
     }
 
     apply_read_only_rootfs_config(&args, &mut spec);
@@ -5493,7 +5493,7 @@ pub async fn run_container_with_output(
         );
     }
     if !args.group_add.is_empty() {
-        let gids = parse_group_add_gids(&args.group_add, Some(&cow_bundle.merged_dir));
+        let gids = parse_group_add_gids(&args.group_add, Some(&cow_bundle.merged_dir))?;
         if !gids.is_empty() {
             spec.process.user.additional_gids = Some(gids);
         }
@@ -5689,7 +5689,7 @@ pub async fn run_container_with_output(
         &mut annotations,
     )?;
     if !args.group_add.is_empty() {
-        let gids = parse_group_add_gids_with_rootfs(&args.group_add, Some(&cow_bundle.merged_dir));
+        let gids = parse_group_add_gids_with_rootfs(&args.group_add, Some(&cow_bundle.merged_dir))?;
         if !gids.is_empty() {
             let existing = spec
                 .process
@@ -6115,7 +6115,7 @@ pub async fn run_container_with_output(
             });
         }
     }
-    validate_and_apply_devices(&args, &mut spec);
+    validate_and_apply_devices(&args, &mut spec)?;
     validate_and_apply_security_options(&args, image_ref, &mut spec)?;
     let image_labels = image_cfg.and_then(|c| c.labels.as_ref());
     apply_capabilities_and_security(
@@ -7472,7 +7472,7 @@ pub fn stop_container_with_home_and_timeout(
             if quiet {
                 return Ok(());
             }
-            cli::usage_errors::exit_usage_error(format!(
+            cli::usage_errors::bail_usage!(format!(
                 "no container with name or ID \"{}\" found: no such container",
                 container
             ));
@@ -7481,7 +7481,7 @@ pub fn stop_container_with_home_and_timeout(
 
     if matches!(c.status, ContainerStatus::Paused) {
         if !quiet {
-            cli::usage_errors::exit_usage_error(format!(
+            cli::usage_errors::bail_usage!(format!(
                 "container {} is running or paused, refusing to clean up: container state improper",
                 c.id
             ));
@@ -7517,7 +7517,7 @@ pub fn stop_container_with_home_and_timeout(
                 stop_wait_clear_pid_files(&bundle_path, &c.id);
                 let _ = finalize_container_exited_status(&store, &c.id, &bundle_path, true);
                 if was_stopping {
-                    cli::usage_errors::exit_usage_error(format!(
+                    cli::usage_errors::bail_usage!(format!(
                         "container {} conmon exited prematurely, exit code could not be retrieved: conmon process killed",
                         output_label.unwrap_or(container)
                     ));
@@ -7831,7 +7831,7 @@ pub async fn start_containers(args: &cli::StartArgs) -> Result<i32> {
                 ));
             };
             let bundle_path = PathBuf::from(&rec.bundle_path);
-            validate_bundle_host_gateway(&bundle_path);
+            validate_bundle_host_gateway(&bundle_path)?;
             let mut spec: Spec =
                 serde_json::from_str(&fs::read_to_string(bundle_path.join("config.json"))?)?;
             let rootfs = bundle_path.join("rootfs");
@@ -8175,7 +8175,7 @@ fn apply_pod_namespaces_to_spec(spec: &mut Spec, pod: &pod::PodRecord) -> Result
     let infra = pod_store.infra_name(pod);
     let mut annotations = spec.annotations.clone().unwrap_or_default();
     let mut run_args = cli::RunArgs::default();
-    pod::apply_pod_to_run_args(pod, &infra, &mut run_args);
+    pod::apply_pod_to_run_args(pod, &infra, &mut run_args)?;
     if let Some(linux) = spec.linux.as_mut() {
         apply_namespace_to_linux(linux, &mut annotations, "ipc", &run_args.ipc)?;
         apply_namespace_to_linux(linux, &mut annotations, "uts", &run_args.uts)?;
@@ -8253,6 +8253,7 @@ fn executable_exists_in_rootfs(rootfs: &Path, binary: &str, env: &[String]) -> b
     false
 }
 
+/// Starts a stored container, returning validation failures to the caller.
 pub async fn start_container_with_home(
     container: &str,
     home_opt: Option<&Path>,
@@ -8271,7 +8272,7 @@ pub async fn start_container_with_home(
     }
 
     let bundle_path = PathBuf::from(&rec.bundle_path);
-    validate_bundle_host_gateway(&bundle_path);
+    validate_bundle_host_gateway(&bundle_path)?;
     let config_file = bundle_path.join("config.json");
     let content = fs::read_to_string(&config_file)?;
     let mut spec: Spec = serde_json::from_str(&content)?;
@@ -8345,7 +8346,7 @@ pub async fn start_container_with_home(
             if bundle_auto_remove(&bundle_path) {
                 let _ = remove_container_quiet(&rec.id, true, false);
             }
-            cli::usage_errors::exit_usage_error(err_msg);
+            cli::usage_errors::bail_usage!(err_msg);
         }
     }
 
@@ -12735,7 +12736,7 @@ fn apply_log_config_annotations(
         } else if let Some(mf) = trimmed.strip_prefix("max-file=") {
             match mf.trim().parse::<u32>() {
                 Ok(n) if n > 0 => max_file_opt = Some(n.to_string()),
-                _ => cli::usage_errors::exit_usage_error(format!(
+                _ => cli::usage_errors::bail_usage!(format!(
                     "invalid value for log option max-file: {}",
                     mf.trim()
                 )),
@@ -12753,7 +12754,7 @@ fn apply_log_config_annotations(
         }
     }
     if max_file_opt.is_some() && log_rotate_opt == Some(false) {
-        cli::usage_errors::exit_usage_error(
+        cli::usage_errors::bail_usage!(
             "conflicting log options: max-file cannot be set when log-rotate is false",
         );
     }
@@ -12763,7 +12764,7 @@ fn apply_log_config_annotations(
         .unwrap_or("k8s-file");
     if let Some(tag) = &tag_opt {
         if eff_driver != "journald" {
-            cli::usage_errors::exit_usage_error(
+            cli::usage_errors::bail_usage!(
                 "log tags can only be used with the journald log driver",
             );
         }
@@ -12777,8 +12778,10 @@ fn apply_log_config_annotations(
                 eprintln!(
                     "conmon: option parsing failed: Invalid byte sequence in conversion input"
                 );
-                eprintln!("Error: conmon failed: exit status 1");
-                std::process::exit(126);
+                return Err(cli::usage_errors::ValidationError::config(
+                    "conmon failed: exit status 1".to_string(),
+                )
+                .into());
             }
         }
         let resolved_tag = tag.replace("{{.ImageName}}", &args.image);
@@ -12916,7 +12919,7 @@ fn apply_run_user_spec(
     spec: &mut oci::runtime::Spec,
     add_passwd: bool,
     user_set_home: bool,
-) {
+) -> Result<()> {
     match resolve_user_spec_in_rootfs(rootfs, user) {
         Ok((uid, gid)) => {
             spec.process.user.uid = uid;
@@ -12962,11 +12965,12 @@ fn apply_run_user_spec(
             }
         }
         Err(e) => {
-            eprintln!("Error: {}", e);
-            cli::log_level::emit_shutdown_engines();
-            std::process::exit(126);
+            return Err(cli::usage_errors::ValidationError::config(e.to_string())
+                .with_shutdown_engines()
+                .into());
         }
     }
+    Ok(())
 }
 
 fn lookup_passwd_uid(passwd: &str, name_or_id: &str) -> Result<u32> {
@@ -13067,7 +13071,7 @@ fn apply_passwd_and_group_management(
             .env
             .iter()
             .any(|e| e.starts_with("HOME=") || e == "HOME");
-        apply_run_user_spec(merged_rootfs, u_str, spec, false, user_set_home);
+        apply_run_user_spec(merged_rootfs, u_str, spec, false, user_set_home)?;
     }
 
     let uid = spec.process.user.uid;
@@ -13237,10 +13241,13 @@ fn apply_hostuser_passwd(rootfs: &Path, hostusers: &[String]) -> Result<()> {
     for spec in hostusers {
         let line = match find_host_passwd_line(&host_passwd, spec) {
             Some(line) => line,
-            None => cli::usage_errors::exit_config_error(format!(
-                "user {} not found in /etc/passwd",
-                spec
-            )),
+            None => {
+                return Err(cli::usage_errors::ValidationError::config(format!(
+                    "user {} not found in /etc/passwd",
+                    spec
+                ))
+                .into());
+            }
         };
         let name = line.split(':').next().unwrap_or("");
         if lines.iter().any(|l| l.split(':').next() == Some(name)) {
@@ -13666,10 +13673,10 @@ fn expand_env_merge_value(raw: &str, env_list: &[String]) -> String {
     out
 }
 
-fn apply_env_merge(spec: &mut oci::runtime::Spec, env_merges: &[String]) {
+fn apply_env_merge(spec: &mut oci::runtime::Spec, env_merges: &[String]) -> Result<()> {
     for item in env_merges {
         let Some((key, raw_val)) = item.split_once('=') else {
-            cli::usage_errors::exit_usage_error(format!(
+            cli::usage_errors::bail_usage!(format!(
                 "invalid env-merge {:?}: must be KEY=VALUE",
                 item
             ));
@@ -13680,6 +13687,7 @@ fn apply_env_merge(spec: &mut oci::runtime::Spec, env_merges: &[String]) {
             .retain(|e| e.split('=').next() != Some(key));
         spec.process.env.push(format!("{}={}", key, expanded));
     }
+    Ok(())
 }
 
 fn parse_module_annotations(content: &str) -> Vec<String> {
@@ -13780,7 +13788,7 @@ fn resolve_cdi_device_mounts(
         }
     }
     if mounts.is_empty() {
-        cli::usage_errors::exit_usage_error(format!(
+        cli::usage_errors::bail_usage!(format!(
             "resolving CDI devices: unresolvable CDI devices {}",
             cdi_ref
         ));
@@ -13822,7 +13830,7 @@ fn apply_devices_to_spec(spec: &mut Spec, devices: &[String], cdi_dirs: &[String
             [h] => (*h, *h, "rwm"),
             [h, second] => {
                 if second.is_empty() {
-                    cli::usage_errors::exit_usage_error(format!(
+                    cli::usage_errors::bail_usage!(format!(
                         "empty device mode in device specification: {}",
                         dev_str
                     ));
@@ -13832,7 +13840,7 @@ fn apply_devices_to_spec(spec: &mut Spec, devices: &[String], cdi_dirs: &[String
                 } else if is_valid_device_mode(second) {
                     (*h, *h, *second)
                 } else {
-                    cli::usage_errors::exit_usage_error(format!(
+                    cli::usage_errors::bail_usage!(format!(
                         "invalid device mode {:?} in device {:?}",
                         second, dev_str
                     ));
@@ -13840,13 +13848,13 @@ fn apply_devices_to_spec(spec: &mut Spec, devices: &[String], cdi_dirs: &[String
             }
             [h, c, m] => {
                 if m.is_empty() {
-                    cli::usage_errors::exit_usage_error(format!(
+                    cli::usage_errors::bail_usage!(format!(
                         "empty device mode in device specification: {}",
                         dev_str
                     ));
                 }
                 if !is_valid_device_mode(m) {
-                    cli::usage_errors::exit_usage_error(format!(
+                    cli::usage_errors::bail_usage!(format!(
                         "invalid device mode {:?} in device {:?}",
                         m, dev_str
                     ));
@@ -13855,14 +13863,14 @@ fn apply_devices_to_spec(spec: &mut Spec, devices: &[String], cdi_dirs: &[String
                 (*h, eff_c, *m)
             }
             _ => {
-                cli::usage_errors::exit_usage_error(format!(
+                cli::usage_errors::bail_usage!(format!(
                     "invalid device specification: {}",
                     dev_str
                 ));
             }
         };
         if !Path::new(host_path).exists() {
-            cli::usage_errors::exit_usage_error(format!(
+            cli::usage_errors::bail_usage!(format!(
                 "stat {}: no such file or directory",
                 host_path
             ));
@@ -13892,7 +13900,7 @@ fn apply_devices_to_spec(spec: &mut Spec, devices: &[String], cdi_dirs: &[String
     Ok(())
 }
 
-fn apply_containers_conf_defaults(args: &mut RunArgs) {
+fn apply_containers_conf_defaults(args: &mut RunArgs) -> Result<()> {
     let conf_env = containers_conf_default_env();
     if !conf_env.is_empty() {
         let mut merged = conf_env;
@@ -13902,7 +13910,7 @@ fn apply_containers_conf_defaults(args: &mut RunArgs) {
     if let Some(cmd) = containers_conf_toml_value("default_rootless_network_cmd") {
         let trimmed = cmd.trim();
         if !trimmed.is_empty() && trimmed != "pasta" && trimmed != "slirp4netns" {
-            cli::usage_errors::exit_usage_error(format!(
+            cli::usage_errors::bail_usage!(format!(
                 "invalid default_rootless_network_cmd option {:?}",
                 trimmed
             ));
@@ -14052,6 +14060,7 @@ fn apply_containers_conf_defaults(args: &mut RunArgs) {
             }
         }
     }
+    Ok(())
 }
 
 fn effective_image_volume_mode(args: &RunArgs) -> Option<String> {
@@ -18113,7 +18122,7 @@ fn remove_container_opts_inner(
                 .filter(|pname| !pname.is_empty() && p_store.find(pname).is_some())
                 .collect();
             if !active_pods.is_empty() {
-                cli::usage_errors::exit_usage_error(format!(
+                cli::usage_errors::bail_usage!(format!(
                     "container {} is the service container of pod(s) {} and cannot be removed without removing the pod(s)",
                     c.id,
                     active_pods.join(",")
@@ -18716,14 +18725,17 @@ pub async fn create_only_container(args: RunArgs) -> Result<String> {
     create_only_container_with_home(args, None).await
 }
 
+/// Creates a container without starting it, returning validation failures to the caller.
+///
+/// CLI-compatible validation failures carry [`cli::usage_errors::ValidationError`].
 pub async fn create_only_container_with_home(
     args: RunArgs,
     home_opt: Option<&Path>,
 ) -> Result<String> {
-    validate_run_create_option_conflicts(&args);
+    validate_run_create_option_conflicts(&args)?;
     let mut args = args;
     synthesize_platform_from_cli_arch_os(&mut args);
-    validate_autoupdate_label_on_create(&args);
+    validate_autoupdate_label_on_create(&args)?;
     if args.pod.is_none() {
         if let Some(pid_file) = &args.pod_id_file {
             if let Ok(pid) = fs::read_to_string(pid_file) {
@@ -18743,7 +18755,7 @@ async fn create_only_container_after_pod_prep(
     home_opt: Option<&Path>,
     ephemeral_new_pod: Option<String>,
 ) -> Result<String> {
-    validate_run_create_option_conflicts(&args);
+    validate_run_create_option_conflicts(&args)?;
     if args.replace {
         if let Some(name) = &args.name {
             let store = match home_opt {
@@ -18758,7 +18770,15 @@ async fn create_only_container_after_pod_prep(
                     containers: vec![existing.id.clone()],
                     ..Default::default()
                 };
-                let _ = rm_containers(&rm_args, true);
+                rm_container_resolving_depend_no_exit(&existing.id, &rm_args, true).map_err(
+                    |(code, error)| {
+                        if code == 125 {
+                            cli::usage_errors::usage_error(error.to_string())
+                        } else {
+                            error
+                        }
+                    },
+                )?;
             }
         }
     }
@@ -18784,12 +18804,12 @@ async fn create_only_container_after_pod_prep(
     )
     .await?;
 
-    validate_image_record_env(&image_record);
+    validate_image_record_env(&image_record)?;
 
-    apply_containers_conf_defaults(&mut args);
-    validate_run_create_option_conflicts(&args);
+    apply_containers_conf_defaults(&mut args)?;
+    validate_run_create_option_conflicts(&args)?;
     if let Err(e) = ulimit::validate_ulimit_cli_options(&args.ulimits) {
-        cli::usage_errors::exit_usage_error(e.to_string());
+        cli::usage_errors::bail_usage!(e.to_string());
     }
 
     if let Some(pull) = &args.pull {
@@ -18804,12 +18824,12 @@ async fn create_only_container_after_pod_prep(
     validate_health_on_failure_arg(&args)?;
 
     if args.network.trim().starts_with("container:") && !args.add_host.is_empty() {
-        cli::usage_errors::exit_usage_error(
+        cli::usage_errors::bail_usage!(
             "cannot set extra host entries when the container is joined to another containers network namespace: invalid configuration",
         );
     }
     validate_network_name(&args.network, home_opt)?;
-    validate_device_cgroup_rules_rootless(&args);
+    validate_device_cgroup_rules_rootless(&args)?;
     warn_kernel_memory_noop(&args);
     validate_unique_volume_destinations(&args.volumes, &args.tmpfs)?;
 
@@ -18820,7 +18840,7 @@ async fn create_only_container_after_pod_prep(
     guardrails::validate_network_port_compatibility(&args.network, &parsed_ports)?;
     guardrails::warn_discard_incompatible_ports(&args.network, &mut parsed_ports);
 
-    check_duplicate_mount_destinations(&args.volumes, &args.mount, &args.tmpfs);
+    check_duplicate_mount_destinations(&args.volumes, &args.mount, &args.tmpfs)?;
     let vol_store = match home_opt {
         Some(h) => VolumeStore::with_home(h.to_path_buf()),
         None => VolumeStore::new(),
@@ -18829,7 +18849,7 @@ async fn create_only_container_after_pod_prep(
 
     let container_id = new_container_id();
     if let Some(n) = &args.name {
-        validate_container_name_cli(n);
+        validate_container_name_cli(n)?;
     }
     let container_name = args
         .name
@@ -18839,7 +18859,7 @@ async fn create_only_container_after_pod_prep(
         .unwrap_or_else(|| format!("boxr-{}", &container_id[..6]));
 
     if args.rmi && cli::RUN_RM_EXPLICIT_FALSE.get() == Some(&true) {
-        cli::usage_errors::exit_usage_error("the --rmi option does not work without --rm");
+        cli::usage_errors::bail_usage!("the --rmi option does not work without --rm");
     }
 
     let home = home_opt
@@ -18919,7 +18939,7 @@ async fn create_only_container_after_pod_prep(
         .or_else(|| containers_conf_toml_value("tz"));
     if let Some(tz) = &effective_tz {
         if let Err(e) = apply_container_tz(tz, &mut spec, &cow_bundle.merged_dir) {
-            cli::usage_errors::exit_usage_error(e.to_string());
+            cli::usage_errors::bail_usage!(e.to_string());
         }
     }
     if !args.unsetenv_all
@@ -18931,7 +18951,7 @@ async fn create_only_container_after_pod_prep(
         spec.process.env.push(format!("HOME={}", default_home));
     }
     if !args.env_merge.is_empty() {
-        apply_env_merge(&mut spec, &args.env_merge);
+        apply_env_merge(&mut spec, &args.env_merge)?;
     }
 
     apply_read_only_rootfs_config(&args, &mut spec);
@@ -19189,7 +19209,7 @@ async fn create_only_container_after_pod_prep(
         );
     }
     if !args.group_add.is_empty() {
-        let gids = parse_group_add_gids(&args.group_add, Some(&cow_bundle.merged_dir));
+        let gids = parse_group_add_gids(&args.group_add, Some(&cow_bundle.merged_dir))?;
         if !gids.is_empty() {
             spec.process.user.additional_gids = Some(gids);
         }
@@ -19262,7 +19282,7 @@ async fn create_only_container_after_pod_prep(
     }
     if let Some(sig) = &args.stop_signal {
         if let Err(e) = runtime::kill::validate_podman_signal(sig) {
-            cli::usage_errors::exit_usage_error(e);
+            cli::usage_errors::bail_usage!(e);
         }
         annotations.insert("boxr.stop_signal".to_string(), sig.clone());
     }
@@ -19341,7 +19361,7 @@ async fn create_only_container_after_pod_prep(
         annotations.insert("boxr.systemd".to_string(), s.clone());
     }
     if let Err(e) = apply_container_devices(&args, &mut spec, &mut annotations) {
-        cli::usage_errors::exit_usage_error(e.to_string());
+        cli::usage_errors::bail_usage!(e.to_string());
     }
     apply_log_config_annotations(
         &args,
@@ -19628,7 +19648,7 @@ async fn create_only_container_after_pod_prep(
         &mut annotations,
     )?;
     if !args.group_add.is_empty() {
-        let gids = parse_group_add_gids_with_rootfs(&args.group_add, Some(&cow_bundle.merged_dir));
+        let gids = parse_group_add_gids_with_rootfs(&args.group_add, Some(&cow_bundle.merged_dir))?;
         if !gids.is_empty() {
             let existing = spec
                 .process
@@ -19660,7 +19680,7 @@ async fn create_only_container_after_pod_prep(
         )?;
     }
     spec.annotations = Some(annotations.clone());
-    validate_and_apply_devices(&args, &mut spec);
+    validate_and_apply_devices(&args, &mut spec)?;
     validate_and_apply_security_options(&args, Some(&image_record), &mut spec)?;
     let image_labels = image_record
         .config
@@ -19874,7 +19894,7 @@ async fn create_only_container_after_pod_prep(
         health::HealthStatus::Starting
     };
     if args.sdnotify.as_deref() == Some("healthy") && initial_health == health::HealthStatus::None {
-        cli::usage_errors::exit_usage_error(
+        cli::usage_errors::bail_usage!(
             "invalid argument: sdnotify policy \"healthy\" requires a healthcheck to be set",
         );
     }
@@ -22044,7 +22064,7 @@ fn apply_namespace_to_linux(
             let store = ContainerStore::new();
             let donor = match store.find(target) {
                 Some(d) => d,
-                None => cli::usage_errors::exit_usage_error(format!(
+                None => cli::usage_errors::bail_usage!(format!(
                     "no container with name or ID {:?} found: no such container",
                     target
                 )),
@@ -22057,7 +22077,7 @@ fn apply_namespace_to_linux(
                 .and_then(|a| a.get("boxr.ipc").cloned())
                 .unwrap_or_else(|| "shareable".to_string());
             if donor_ipc == "private" || donor_ipc == "none" {
-                cli::usage_errors::exit_usage_error(format!(
+                cli::usage_errors::bail_usage!(format!(
                     "container {} IPC mode {:?} is not allowed: non-shareable IPC (hint: use IpcMode:shareable for the donor container)",
                     donor.id, donor_ipc
                 ));
@@ -22117,7 +22137,7 @@ fn apply_namespace_to_linux(
                 if msg.contains("is not running; cannot join") {
                     None
                 } else {
-                    cli::usage_errors::exit_usage_error(msg);
+                    cli::usage_errors::bail_usage!(msg);
                 }
             }
         };
@@ -23040,7 +23060,7 @@ fn validate_network_name(network: &str, home_opt: Option<&Path>) -> Result<()> {
     }
     if let Some(ns_path) = trimmed.strip_prefix("ns:") {
         if !Path::new(ns_path).exists() {
-            cli::usage_errors::exit_usage_error(format!(
+            cli::usage_errors::bail_usage!(format!(
                 "network namespace cannot be found: stat {}: faccessat {}: no such file or directory",
                 ns_path, ns_path
             ));
@@ -23133,7 +23153,7 @@ fn apply_run_secrets(
             for part in entry.split(',') {
                 let p = part.trim();
                 let Some((k, v)) = p.split_once('=') else {
-                    cli::usage_errors::exit_usage_error(format!(
+                    cli::usage_errors::bail_usage!(format!(
                         "option {} must be in form option=value: parsing secret",
                         p
                     ));
@@ -23143,7 +23163,7 @@ fn apply_run_secrets(
                     "type" => {
                         let tv = v.trim();
                         if tv != "mount" && tv != "env" {
-                            cli::usage_errors::exit_usage_error(format!(
+                            cli::usage_errors::bail_usage!(format!(
                                 "type {} is invalid: parsing secret",
                                 tv
                             ));
@@ -23152,35 +23172,35 @@ fn apply_run_secrets(
                     }
                     "target" | "dst" | "destination" => target = Some(v.trim().to_string()),
                     "uid" => {
-                        uid_opt = Some(v.trim().parse::<u32>().unwrap_or_else(|_| {
-                            cli::usage_errors::exit_usage_error(format!(
+                        uid_opt = Some(v.trim().parse::<u32>().map_err(|_| {
+                            cli::usage_errors::usage_error(format!(
                                 "option {}={} invalid: parsing secret",
                                 k.trim(),
                                 v.trim()
                             ))
-                        }));
+                        })?);
                     }
                     "gid" => {
-                        gid_opt = Some(v.trim().parse::<u32>().unwrap_or_else(|_| {
-                            cli::usage_errors::exit_usage_error(format!(
+                        gid_opt = Some(v.trim().parse::<u32>().map_err(|_| {
+                            cli::usage_errors::usage_error(format!(
                                 "option {}={} invalid: parsing secret",
                                 k.trim(),
                                 v.trim()
                             ))
-                        }));
+                        })?);
                     }
                     "mode" => {
                         let m_clean = v.trim().trim_start_matches("0o");
-                        mode_opt = Some(u32::from_str_radix(m_clean, 8).unwrap_or_else(|_| {
-                            cli::usage_errors::exit_usage_error(format!(
+                        mode_opt = Some(u32::from_str_radix(m_clean, 8).map_err(|_| {
+                            cli::usage_errors::usage_error(format!(
                                 "option {}={} invalid: parsing secret",
                                 k.trim(),
                                 v.trim()
                             ))
-                        }));
+                        })?);
                     }
                     _ => {
-                        cli::usage_errors::exit_usage_error(format!(
+                        cli::usage_errors::bail_usage!(format!(
                             "option {}={} invalid: parsing secret",
                             k.trim(),
                             v.trim()
@@ -23191,18 +23211,18 @@ fn apply_run_secrets(
         }
 
         let Some(name) = source.filter(|s| !s.is_empty()) else {
-            cli::usage_errors::exit_usage_error(format!(
+            cli::usage_errors::bail_usage!(format!(
                 "no secret with name or id {:?}: no such secret",
                 entry.trim()
             ));
         };
         if sec_type == "env" && (uid_opt.is_some() || gid_opt.is_some() || mode_opt.is_some()) {
-            cli::usage_errors::exit_usage_error(
+            cli::usage_errors::bail_usage!(
                 "UID, GID, Mode options cannot be set with secret type env: parsing secret",
             );
         }
         let Ok(data) = store.read_data(&name) else {
-            cli::usage_errors::exit_usage_error(format!(
+            cli::usage_errors::bail_usage!(format!(
                 "no secret with name or id {:?}: no such secret",
                 name
             ));
@@ -32981,7 +33001,7 @@ mod tests {
             log_opt: vec![],
             ..Default::default()
         };
-        apply_containers_conf_defaults(&mut args);
+        apply_containers_conf_defaults(&mut args).unwrap();
         assert_eq!(args.log_driver.last().map(String::as_str), Some("k8s-file"));
         assert_eq!(
             log_opt_max_size_display(&args.log_opt),

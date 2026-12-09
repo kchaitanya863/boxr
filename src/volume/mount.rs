@@ -297,7 +297,7 @@ pub fn parse_mount_flag(
                     "true" => chown_u = true,
                     "false" => chown_u = false,
                     other => {
-                        crate::cli::usage_errors::exit_usage_error(format!(
+                        crate::cli::usage_errors::bail_usage!(format!(
                             "'U' or 'chown' must be set to true or false, instead received {:?}: must provide an argument for option",
                             other
                         ));
@@ -316,7 +316,7 @@ pub fn parse_mount_flag(
                             | "unbindable"
                             | "runbindable"
                     ) {
-                        crate::cli::usage_errors::exit_usage_error(format!(
+                        crate::cli::usage_errors::bail_usage!(format!(
                             "invalid value \"bind-propagation={}\"",
                             pv
                         ));
@@ -366,12 +366,12 @@ pub fn parse_mount_flag(
     }
 
     if ro_count > 1 {
-        crate::cli::usage_errors::exit_usage_error(
+        crate::cli::usage_errors::bail_usage!(
             "cannot pass 'readonly', 'ro', or 'rw' mnt.Options more than once: must provide an argument for option",
         );
     }
     if tmpcopyup_count > 1 {
-        crate::cli::usage_errors::exit_usage_error(
+        crate::cli::usage_errors::bail_usage!(
             "cannot pass 'tmpcopyup' and 'notmpcopyup' mnt.Options more than once: must provide an argument for option",
         );
     }
@@ -381,7 +381,7 @@ pub fn parse_mount_flag(
         } else {
             "tmpcopyup"
         };
-        crate::cli::usage_errors::exit_usage_error(format!(
+        crate::cli::usage_errors::bail_usage!(format!(
             "\"{}\" option not supported for \"{}\" mount types",
             opt_name, mount_type
         ));
@@ -403,7 +403,7 @@ pub fn parse_mount_flag(
         #[cfg(target_os = "linux")]
         {
             if nix::unistd::geteuid().as_raw() != 0 {
-                crate::cli::usage_errors::exit_usage_error(
+                crate::cli::usage_errors::bail_usage!(
                     "the 'noswap' option is only allowed with rootful tmpfs mounts: must provide an argument for option",
                 );
             }
@@ -443,7 +443,7 @@ pub fn parse_mount_flag(
                 });
             }
             if res.is_empty() {
-                crate::cli::usage_errors::exit_usage_error(format!(
+                crate::cli::usage_errors::bail_usage!(format!(
                     "no file paths matching glob \"{}\"",
                     source
                 ));
@@ -452,7 +452,7 @@ pub fn parse_mount_flag(
         }
         "volume" => {
             if target.is_empty() {
-                crate::cli::usage_errors::exit_usage_error("must set volume destination");
+                crate::cli::usage_errors::bail_usage!("must set volume destination");
             }
             let vol = if source.is_empty() {
                 let opts = (!volume_opts.is_empty()).then_some(volume_opts);
@@ -460,10 +460,7 @@ pub fn parse_mount_flag(
             } else if let Some(vol) = vol_store.find(&source) {
                 vol
             } else if nocreate {
-                crate::cli::usage_errors::exit_usage_error(format!(
-                    "volume {} does not exist",
-                    source
-                ));
+                crate::cli::usage_errors::bail_usage!(format!("volume {} does not exist", source));
             } else {
                 let opts = (!volume_opts.is_empty()).then_some(volume_opts);
                 vol_store.create_with_options(Some(&source), "local", None, "local", opts)?
@@ -490,11 +487,11 @@ pub fn parse_mount_flag(
         }
         "image" => {
             if target.is_empty() {
-                crate::cli::usage_errors::exit_usage_error("must set volume destination");
+                crate::cli::usage_errors::bail_usage!("must set volume destination");
             }
             let img_store = crate::storage::ImageStore::new();
             let Some(img_rec) = crate::find_image_with_shortname(&img_store, &source, None) else {
-                crate::cli::usage_errors::exit_usage_error(format!("{}: image not known", source));
+                crate::cli::usage_errors::bail_usage!(format!("{}: image not known", source));
             };
             let mut final_src = PathBuf::from(&img_rec.rootfs_path);
             if let Some(sp) = &subpath {
@@ -521,7 +518,7 @@ pub fn parse_mount_flag(
         }
         "ramfs" => {
             if target.is_empty() {
-                crate::cli::usage_errors::exit_usage_error("must set volume destination");
+                crate::cli::usage_errors::bail_usage!("must set volume destination");
             }
             Ok(vec![MountSpec {
                 source: PathBuf::from("ramfs"),
@@ -540,7 +537,7 @@ pub fn parse_mount_flag(
         }
         "tmpfs" => {
             if target.is_empty() {
-                crate::cli::usage_errors::exit_usage_error("must set volume destination");
+                crate::cli::usage_errors::bail_usage!("must set volume destination");
             }
             Ok(vec![MountSpec {
                 source: PathBuf::from("tmpfs"),
@@ -559,7 +556,7 @@ pub fn parse_mount_flag(
         }
         "devpts" => {
             if target.is_empty() {
-                crate::cli::usage_errors::exit_usage_error("must set volume destination");
+                crate::cli::usage_errors::bail_usage!("must set volume destination");
             }
             if !devpts_opts.iter().any(|o| o.starts_with("newinstance")) {
                 devpts_opts.insert(0, "newinstance".to_string());
@@ -585,11 +582,11 @@ pub fn parse_mount_flag(
         }
         _ => {
             if target.is_empty() {
-                crate::cli::usage_errors::exit_usage_error("must set volume destination");
+                crate::cli::usage_errors::bail_usage!("must set volume destination");
             }
             let src_p = PathBuf::from(&source);
             if mount_type == "bind" && !src_p.exists() && src_p.symlink_metadata().is_err() {
-                crate::cli::usage_errors::exit_usage_error(format!(
+                crate::cli::usage_errors::bail_usage!(format!(
                     "statfs {}: no such file or directory",
                     source
                 ));
@@ -635,12 +632,10 @@ pub fn parse_containers_conf_mounts(
                                         match parse_mount_flag(item, vol_store) {
                                             Ok(parsed) => mounts.extend(parsed),
                                             Err(e) => {
-                                                crate::cli::usage_errors::exit_usage_error(
-                                                    format!(
-                                                        "parsing containers.conf mounts: {}",
-                                                        e
-                                                    ),
-                                                );
+                                                crate::cli::usage_errors::bail_usage!(format!(
+                                                    "parsing containers.conf mounts: {}",
+                                                    e
+                                                ),);
                                             }
                                         }
                                     }

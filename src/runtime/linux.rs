@@ -19,6 +19,10 @@ use std::time::{Duration, Instant};
 
 use crate::storage::container_store::ContainerStore;
 
+#[cfg(test)]
+#[path = "linux/namespace_tests.rs"]
+mod namespace_tests;
+
 struct TargetNamespaceFds {
     user: Option<fs::File>,
     ipc: Option<fs::File>,
@@ -27,19 +31,23 @@ struct TargetNamespaceFds {
     pid: Option<fs::File>,
 }
 
-fn open_container_target_ns(bundle_path: &Path, target: &str, ns: &str) -> Option<fs::File> {
+fn open_container_target_ns(bundle_path: &Path, target: &str, ns: &str) -> Result<fs::File> {
     let store = if let Some(home) = bundle_path.parent().and_then(|p| p.parent()) {
         crate::storage::ContainerStore::with_home(home.to_path_buf())
     } else {
         crate::storage::ContainerStore::new()
     };
-    let rec = store.find(target)?;
+    let rec = store
+        .find(target)
+        .ok_or_else(|| anyhow!("namespace target container '{target}' not found"))?;
     let bundle = PathBuf::from(&rec.bundle_path);
-    let pid = crate::pod::read_container_pid_from_bundle(&bundle)?;
-    fs::File::open(format!("/proc/{pid}/ns/{ns}")).ok()
+    let pid = crate::pod::read_container_pid_from_bundle(&bundle)
+        .ok_or_else(|| anyhow!("namespace target container '{target}' is not running"))?;
+    fs::File::open(format!("/proc/{pid}/ns/{ns}"))
+        .with_context(|| format!("opening {ns} namespace of container '{target}'"))
 }
 
-fn open_target_namespace_fds(bundle_path: &Path, spec: &Spec) -> TargetNamespaceFds {
+fn open_target_namespace_fds(bundle_path: &Path, spec: &Spec) -> Result<TargetNamespaceFds> {
     let mut fds = TargetNamespaceFds {
         user: None,
         ipc: None,
@@ -47,49 +55,73 @@ fn open_target_namespace_fds(bundle_path: &Path, spec: &Spec) -> TargetNamespace
         net: None,
         pid: None,
     };
+    if let Some(linux) = &spec.linux {
+        for namespace in &linux.namespaces {
+            if let Some(path) = namespace.path.as_deref() {
+                let slot = match namespace.ns_type.as_str() {
+                    "user" => &mut fds.user,
+                    "ipc" => &mut fds.ipc,
+                    "uts" => &mut fds.uts,
+                    "net" | "network" => &mut fds.net,
+                    "pid" => &mut fds.pid,
+                    _ => continue,
+                };
+                *slot = Some(fs::File::open(path).with_context(|| {
+                    format!("opening requested {} namespace '{path}'", namespace.ns_type)
+                })?);
+            }
+        }
+    }
     let Some(ann) = spec.annotations.as_ref() else {
-        return fds;
+        return Ok(fds);
     };
     if let Some(target) = ann.get("boxr.network_container") {
         if fds.user.is_none() {
-            fds.user = open_container_target_ns(bundle_path, target, "user");
+            fds.user = Some(open_container_target_ns(bundle_path, target, "user")?);
         }
-        fds.net = open_container_target_ns(bundle_path, target, "net");
+        fds.net = Some(open_container_target_ns(bundle_path, target, "net")?);
     }
-    if let Some(val) = ann.get("boxr.ipc") {
-        if let Some(target) = val
-            .strip_prefix("container:")
-            .or_else(|| val.strip_prefix("container://"))
+    for (key, ns) in [
+        ("boxr.userns", "user"),
+        ("boxr.ipc", "ipc"),
+        ("boxr.uts", "uts"),
+        ("boxr.pid", "pid"),
+        ("boxr.network", "net"),
+    ] {
+        let Some(value) = ann.get(key) else {
+            continue;
+        };
+        let file = if let Some(path) = value.strip_prefix("ns:") {
+            Some(
+                fs::File::open(path)
+                    .with_context(|| format!("opening requested {ns} namespace '{path}'"))?,
+            )
+        } else if let Some(target) = value
+            .strip_prefix("container://")
+            .or_else(|| value.strip_prefix("container:"))
         {
-            if fds.user.is_none() {
-                fds.user = open_container_target_ns(bundle_path, target, "user");
+            if fds.user.is_none() && ns != "user" {
+                fds.user = Some(open_container_target_ns(bundle_path, target, "user")?);
             }
-            fds.ipc = open_container_target_ns(bundle_path, target, "ipc");
+            Some(open_container_target_ns(bundle_path, target, ns)?)
+        } else {
+            None
+        };
+        if let Some(file) = file {
+            let slot = match ns {
+                "user" => &mut fds.user,
+                "ipc" => &mut fds.ipc,
+                "uts" => &mut fds.uts,
+                "pid" => &mut fds.pid,
+                "net" => &mut fds.net,
+                _ => unreachable!(),
+            };
+            if slot.is_none() {
+                *slot = Some(file);
+            }
         }
     }
-    if let Some(val) = ann.get("boxr.uts") {
-        if let Some(target) = val
-            .strip_prefix("container:")
-            .or_else(|| val.strip_prefix("container://"))
-        {
-            if fds.user.is_none() {
-                fds.user = open_container_target_ns(bundle_path, target, "user");
-            }
-            fds.uts = open_container_target_ns(bundle_path, target, "uts");
-        }
-    }
-    if let Some(val) = ann.get("boxr.pid") {
-        if let Some(target) = val
-            .strip_prefix("container:")
-            .or_else(|| val.strip_prefix("container://"))
-        {
-            if fds.user.is_none() {
-                fds.user = open_container_target_ns(bundle_path, target, "user");
-            }
-            fds.pid = open_container_target_ns(bundle_path, target, "pid");
-        }
-    }
-    fds
+    Ok(fds)
 }
 
 struct NamespaceJoinState {
@@ -144,14 +176,13 @@ fn is_same_as_self_ns(path: &str, ns: &str) -> bool {
     false
 }
 
-fn setns_file_path(path: &str, ns: &str, flag: CloneFlags) -> bool {
+fn setns_file_path(path: &str, ns: &str, flag: CloneFlags) -> Result<()> {
     if is_same_as_self_ns(path, ns) {
-        return true;
+        return Ok(());
     }
-    if let Ok(f) = fs::File::open(path) {
-        return setns(&f, flag).is_ok();
-    }
-    false
+    let file = fs::File::open(path)
+        .with_context(|| format!("opening requested {ns} namespace '{path}'"))?;
+    setns(&file, flag).with_context(|| format!("joining requested {ns} namespace '{path}'"))
 }
 
 fn precheck_host_namespace_joins(spec: &Spec) -> NamespaceJoinState {
@@ -187,8 +218,8 @@ fn precheck_host_namespace_joins(spec: &Spec) -> NamespaceJoinState {
                 let resolved = if let Some(ns_path) = val.strip_prefix("ns:") {
                     Some(ns_path.to_string())
                 } else if let Some(target) = val
-                    .strip_prefix("container:")
-                    .or_else(|| val.strip_prefix("container://"))
+                    .strip_prefix("container://")
+                    .or_else(|| val.strip_prefix("container:"))
                 {
                     crate::pod::container_namespace_path(target, ns).ok()
                 } else {
@@ -214,18 +245,16 @@ fn precheck_host_namespace_joins(spec: &Spec) -> NamespaceJoinState {
     state
 }
 
-fn join_namespace_for_container_target(target: &str, ns: &str) -> bool {
-    let Some(flag) = namespace_clone_flag(ns) else {
-        return false;
-    };
+fn join_namespace_for_container_target(target: &str, ns: &str) -> Result<()> {
+    let flag =
+        namespace_clone_flag(ns).ok_or_else(|| anyhow!("unsupported namespace type '{ns}'"))?;
     let store = crate::storage::ContainerStore::new();
-    let Some(rec) = store.find(target) else {
-        return false;
-    };
+    let rec = store
+        .find(target)
+        .ok_or_else(|| anyhow!("namespace target container '{target}' not found"))?;
     let bundle = PathBuf::from(&rec.bundle_path);
-    let Some(pid) = crate::pod::read_container_pid_from_bundle(&bundle) else {
-        return false;
-    };
+    let pid = crate::pod::read_container_pid_from_bundle(&bundle)
+        .ok_or_else(|| anyhow!("namespace target container '{target}' is not running"))?;
     let proc_ns = proc_ns_name(ns);
     setns_file_path(&format!("/proc/{pid}/ns/{proc_ns}"), proc_ns, flag)
 }
@@ -241,8 +270,8 @@ fn find_donor_userns_fd(spec: &Spec) -> Option<std::fs::File> {
                 return fs::File::open(p).ok();
             }
             if let Some(target) = u
-                .strip_prefix("container:")
-                .or_else(|| u.strip_prefix("container://"))
+                .strip_prefix("container://")
+                .or_else(|| u.strip_prefix("container:"))
             {
                 if let Ok(p) = crate::pod::container_namespace_path(target, "user") {
                     return fs::File::open(p).ok();
@@ -274,8 +303,8 @@ fn find_donor_userns_fd(spec: &Spec) -> Option<std::fs::File> {
                 if let Some(p) = val.strip_prefix("ns:") {
                     candidate_paths.push(p.to_string());
                 } else if let Some(target) = val
-                    .strip_prefix("container:")
-                    .or_else(|| val.strip_prefix("container://"))
+                    .strip_prefix("container://")
+                    .or_else(|| val.strip_prefix("container:"))
                 {
                     if let Ok(p) = crate::pod::container_namespace_path(target, ns_name) {
                         candidate_paths.push(p);
@@ -306,7 +335,10 @@ fn find_donor_userns_fd(spec: &Spec) -> Option<std::fs::File> {
     None
 }
 
-fn apply_spec_namespace_joins(spec: &Spec, pre_joined: NamespaceJoinState) -> NamespaceJoinState {
+fn apply_spec_namespace_joins(
+    spec: &Spec,
+    pre_joined: NamespaceJoinState,
+) -> Result<NamespaceJoinState> {
     let mut state = pre_joined;
     if let Some(linux) = &spec.linux {
         for ns in &linux.namespaces {
@@ -323,17 +355,16 @@ fn apply_spec_namespace_joins(spec: &Spec, pre_joined: NamespaceJoinState) -> Na
             if already {
                 continue;
             }
-            if let (Some(path), Some(flag)) =
-                (ns.path.as_deref(), namespace_clone_flag(&ns.ns_type))
-            {
-                if setns_file_path(path, &ns.ns_type, flag) {
-                    match ns.ns_type.as_str() {
-                        "ipc" => state.ipc = true,
-                        "uts" => state.uts = true,
-                        "net" | "network" => state.net = true,
-                        "cgroup" | "cgroupns" => state.cgroup = true,
-                        _ => {}
-                    }
+            if let Some(path) = ns.path.as_deref() {
+                let flag = namespace_clone_flag(&ns.ns_type)
+                    .ok_or_else(|| anyhow!("unsupported namespace type '{}'", ns.ns_type))?;
+                setns_file_path(path, &ns.ns_type, flag)?;
+                match ns.ns_type.as_str() {
+                    "ipc" => state.ipc = true,
+                    "uts" => state.uts = true,
+                    "net" | "network" => state.net = true,
+                    "cgroup" | "cgroupns" => state.cgroup = true,
+                    _ => {}
                 }
             }
         }
@@ -351,79 +382,74 @@ fn apply_spec_namespace_joins(spec: &Spec, pre_joined: NamespaceJoinState) -> Na
             if let Some(val) = ann.get(key) {
                 if let Some(ns_path) = val.strip_prefix("ns:") {
                     if let Some(flag) = namespace_clone_flag(ns) {
-                        if setns_file_path(ns_path, ns, flag) {
-                            *slot = true;
-                        }
-                    }
-                } else if let Some(target) = val
-                    .strip_prefix("container:")
-                    .or_else(|| val.strip_prefix("container://"))
-                {
-                    if join_namespace_for_container_target(target, ns) {
+                        setns_file_path(ns_path, ns, flag)?;
                         *slot = true;
                     }
+                } else if let Some(target) = val
+                    .strip_prefix("container://")
+                    .or_else(|| val.strip_prefix("container:"))
+                {
+                    join_namespace_for_container_target(target, ns)?;
+                    *slot = true;
                 }
             }
         }
     }
-    state
+    Ok(state)
 }
 
 fn apply_spec_pid_namespace_join(
     spec: &Spec,
     pid_fd: Option<&std::fs::File>,
     state: &mut NamespaceJoinState,
-) {
+) -> Result<()> {
     if state.pid {
-        return;
+        return Ok(());
     }
     if let Some(f) = pid_fd {
-        if setns(f, CloneFlags::CLONE_NEWPID).is_ok() {
-            state.pid = true;
-            return;
-        }
+        setns(f, CloneFlags::CLONE_NEWPID).context("joining requested PID namespace")?;
+        state.pid = true;
+        return Ok(());
     }
     if let Some(linux) = &spec.linux {
         for ns in &linux.namespaces {
             if ns.ns_type == "pid" {
                 if let Some(path) = ns.path.as_deref() {
-                    if setns_file_path(path, "pid", CloneFlags::CLONE_NEWPID) {
-                        state.pid = true;
-                        return;
-                    }
+                    setns_file_path(path, "pid", CloneFlags::CLONE_NEWPID)?;
+                    state.pid = true;
+                    return Ok(());
                 }
             }
         }
     }
     if let Some(val) = spec.annotations.as_ref().and_then(|a| a.get("boxr.pid")) {
         if let Some(ns_path) = val.strip_prefix("ns:") {
-            if setns_file_path(ns_path, "pid", CloneFlags::CLONE_NEWPID) {
-                state.pid = true;
-            }
+            setns_file_path(ns_path, "pid", CloneFlags::CLONE_NEWPID)?;
+            state.pid = true;
         } else if let Some(target) = val
-            .strip_prefix("container:")
-            .or_else(|| val.strip_prefix("container://"))
+            .strip_prefix("container://")
+            .or_else(|| val.strip_prefix("container:"))
         {
-            if join_namespace_for_container_target(target, "pid") {
-                state.pid = true;
-            }
+            join_namespace_for_container_target(target, "pid")?;
+            state.pid = true;
         }
     }
+    Ok(())
 }
 
-fn join_network_namespace_for_spec(spec: &Spec, joined: &mut NamespaceJoinState) {
+fn join_network_namespace_for_spec(spec: &Spec, joined: &mut NamespaceJoinState) -> Result<()> {
     if joined.net {
-        return;
+        return Ok(());
     }
     if let Some(target_cont) = spec
         .annotations
         .as_ref()
         .and_then(|a| a.get("boxr.network_container"))
     {
-        if join_namespace_for_container_target(target_cont, "net") {
-            joined.net = true;
-        }
+        join_namespace_for_container_target(target_cont, "net")?;
+        joined.net = true;
     }
+    Ok(())
 }
 
 /// Podman/crun-style message and exit code when exec fails in the container child.
@@ -2183,6 +2209,22 @@ pub fn run_trampoline(args: &[String]) -> Result<i32> {
     }
     let spec_content = fs::read_to_string(&spec_path)?;
     let spec: Spec = serde_json::from_str(&spec_content)?;
+    if let Some(path) = spec
+        .annotations
+        .as_ref()
+        .and_then(|annotations| annotations.get("boxr.cri.cgroup"))
+    {
+        let cgroup = Path::new(path);
+        if !cgroup.starts_with("/sys/fs/cgroup")
+            || cgroup
+                .components()
+                .any(|component| matches!(component, std::path::Component::ParentDir))
+        {
+            return Err(anyhow!("invalid CRI cgroup path"));
+        }
+        crate::cgroups::CgroupV2Manager::from_path(cgroup.to_path_buf())
+            .add_process_strict(std::process::id() as i32)?;
+    }
     let skip_cgroup_migration = spec.annotations.as_ref().is_some_and(|a| {
         matches!(
             a.get("boxr.cgroups")
@@ -2333,7 +2375,7 @@ pub fn run_trampoline(args: &[String]) -> Result<i32> {
         let requires_netns = network_mode.requires_new_netns();
         let donor_userns = find_donor_userns_fd(&spec);
         let pre_joined = precheck_host_namespace_joins(&spec);
-        let target_ns_fds = open_target_namespace_fds(bundle_path, &spec);
+        let target_ns_fds = open_target_namespace_fds(bundle_path, &spec)?;
 
         let (mut parent_sock, mut child_sock) = UnixStream::pair()
             .context("Failed to create UnixStream pair for user namespace sync")?;
@@ -2541,10 +2583,19 @@ pub fn run_trampoline(args: &[String]) -> Result<i32> {
                         .unwrap_or(false);
                 let status = match waitpid(child, None)? {
                     WaitStatus::Exited(_, code) => {
-                        let cg_oom = crate::cgroups::CgroupV2Manager::for_bundle(bundle_path)
-                            .map(|cg| cg.check_oom_killed())
-                            .unwrap_or(false)
-                            || bundle_path.join("oom_killed").exists();
+                        let cg_oom = if let Some(path) = spec
+                            .annotations
+                            .as_ref()
+                            .and_then(|annotations| annotations.get("boxr.cri.cgroup"))
+                        {
+                            crate::cgroups::CgroupV2Manager::from_path(PathBuf::from(path))
+                                .check_oom_killed()
+                        } else {
+                            !skip_cgroup_migration
+                                && crate::cgroups::CgroupV2Manager::for_bundle(bundle_path)
+                                    .map(|cg| cg.check_oom_killed())
+                                    .unwrap_or(false)
+                        } || bundle_path.join("oom_killed").exists();
                         if code != 0 && (cg_oom || (has_mem_limit && oom_adj_max)) {
                             let _ = fs::write(bundle_path.join("oom_killed"), "1");
                             Ok(137)
@@ -2581,17 +2632,15 @@ pub fn run_trampoline(args: &[String]) -> Result<i32> {
                 }
                 drop(parent_sock);
                 let mut joined_existing_userns = false;
-                if let Some(ref donor_f) = donor_userns {
-                    if setns(donor_f, CloneFlags::CLONE_NEWUSER).is_ok() {
-                        joined_existing_userns = true;
+                if let Some(ufd) = target_ns_fds.user.as_ref().or(donor_userns.as_ref()) {
+                    use std::os::unix::fs::MetadataExt;
+                    let current = fs::metadata("/proc/self/ns/user")?;
+                    let target = ufd.metadata()?;
+                    if current.dev() != target.dev() || current.ino() != target.ino() {
+                        setns(ufd, CloneFlags::CLONE_NEWUSER)
+                            .context("joining requested user namespace")?;
                     }
-                }
-                if !joined_existing_userns {
-                    if let Some(ufd) = &target_ns_fds.user {
-                        if setns(ufd, CloneFlags::CLONE_NEWUSER).is_ok() {
-                            joined_existing_userns = true;
-                        }
-                    }
+                    joined_existing_userns = true;
                 }
                 if !joined_existing_userns {
                     // 1. Unshare user namespace cleanly in single-threaded child
@@ -2644,17 +2693,29 @@ pub fn run_trampoline(args: &[String]) -> Result<i32> {
                     } else {
                         None
                     };
-                let mut ns_join = apply_spec_namespace_joins(&spec, pre_joined);
+                let mut ns_join = pre_joined;
                 if let Some(ipc_fd) = &target_ns_fds.ipc {
-                    if !ns_join.ipc && setns(ipc_fd, CloneFlags::CLONE_NEWIPC).is_ok() {
+                    if !ns_join.ipc {
+                        setns(ipc_fd, CloneFlags::CLONE_NEWIPC)
+                            .context("joining requested IPC namespace")?;
                         ns_join.ipc = true;
                     }
                 }
                 if let Some(uts_fd) = &target_ns_fds.uts {
-                    if !ns_join.uts && setns(uts_fd, CloneFlags::CLONE_NEWUTS).is_ok() {
+                    if !ns_join.uts {
+                        setns(uts_fd, CloneFlags::CLONE_NEWUTS)
+                            .context("joining requested UTS namespace")?;
                         ns_join.uts = true;
                     }
                 }
+                if let Some(net_fd) = &target_ns_fds.net {
+                    if !ns_join.net {
+                        setns(net_fd, CloneFlags::CLONE_NEWNET)
+                            .context("joining requested network namespace")?;
+                        ns_join.net = true;
+                    }
+                }
+                ns_join = apply_spec_namespace_joins(&spec, ns_join)?;
                 let deferred_pid_fd = target_ns_fds.pid;
                 if requires_netns && !ns_join.net {
                     if let Err(e) = unshare(CloneFlags::CLONE_NEWNET) {
@@ -2668,12 +2729,7 @@ pub fn run_trampoline(args: &[String]) -> Result<i32> {
                         .stderr(Stdio::null())
                         .status();
                 } else {
-                    if let Some(net_fd) = &target_ns_fds.net {
-                        if !ns_join.net && setns(net_fd, CloneFlags::CLONE_NEWNET).is_ok() {
-                            ns_join.net = true;
-                        }
-                    }
-                    join_network_namespace_for_spec(&spec, &mut ns_join);
+                    join_network_namespace_for_spec(&spec, &mut ns_join)?;
                 }
 
                 // If using pasta, notify parent that netns has been unshared so pasta can attach
@@ -2981,7 +3037,7 @@ pub fn run_trampoline(args: &[String]) -> Result<i32> {
 
                 // Now join target PID namespace (after tap_worker and fwd_helper are forked)
                 // or unshare container namespaces: PID, Mount, UTS, IPC
-                apply_spec_pid_namespace_join(&spec, deferred_pid_fd.as_ref(), &mut ns_join);
+                apply_spec_pid_namespace_join(&spec, deferred_pid_fd.as_ref(), &mut ns_join)?;
                 drop(deferred_pid_fd);
                 let mut flags = CloneFlags::CLONE_NEWNS;
                 let pid_host = spec
@@ -3319,8 +3375,14 @@ pub fn run_trampoline(args: &[String]) -> Result<i32> {
                     Err(_) => {}
                 }
             }
-            let ns_join_root = apply_spec_namespace_joins(&spec, NamespaceJoinState::default());
-            let mut flags = CloneFlags::CLONE_NEWPID | CloneFlags::CLONE_NEWNS;
+            let mut ns_join_root =
+                apply_spec_namespace_joins(&spec, NamespaceJoinState::default())?;
+            apply_spec_pid_namespace_join(&spec, None, &mut ns_join_root)?;
+            join_network_namespace_for_spec(&spec, &mut ns_join_root)?;
+            let mut flags = CloneFlags::CLONE_NEWNS;
+            if !ns_join_root.pid {
+                flags |= CloneFlags::CLONE_NEWPID;
+            }
             if !ns_join_root.uts {
                 flags |= CloneFlags::CLONE_NEWUTS;
             }
@@ -3330,10 +3392,14 @@ pub fn run_trampoline(args: &[String]) -> Result<i32> {
             unshare(flags)
                 .context("Failed to unshare namespaces (requires root or CAP_SYS_ADMIN)")?;
         } else {
-            let mut ns_join = apply_spec_namespace_joins(&spec, NamespaceJoinState::default());
-            join_network_namespace_for_spec(&spec, &mut ns_join);
+            let mut ns_join = apply_spec_namespace_joins(&spec, NamespaceJoinState::default())?;
+            join_network_namespace_for_spec(&spec, &mut ns_join)?;
+            apply_spec_pid_namespace_join(&spec, None, &mut ns_join)?;
 
-            let mut flags = CloneFlags::CLONE_NEWPID | CloneFlags::CLONE_NEWNS;
+            let mut flags = CloneFlags::CLONE_NEWNS;
+            if !ns_join.pid {
+                flags |= CloneFlags::CLONE_NEWPID;
+            }
             if !ns_join.uts {
                 flags |= CloneFlags::CLONE_NEWUTS;
             }

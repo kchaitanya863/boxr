@@ -14,6 +14,13 @@ pub struct StrictResourceUpdate {
 }
 
 impl CgroupV2Manager {
+    pub fn add_process_strict(&self, pid: i32) -> Result<()> {
+        if pid <= 0 {
+            bail!("cgroup process ID must be positive");
+        }
+        write_existing(&self.cgroup_path().join("cgroup.procs"), &pid.to_string())
+    }
+
     /// Apply requested values without creating cgroups or modifying their parents.
     ///
     /// Kernel writes are not transactional: a later write can fail after an
@@ -164,6 +171,15 @@ mod tests {
                 .is_err()
         );
         assert!(!dir.path().join("memory.max").exists());
+        assert!(manager.add_process_strict(1).is_err());
+        assert!(!dir.path().join("cgroup.procs").exists());
+        fs::write(dir.path().join("cgroup.procs"), "").unwrap();
+        assert!(manager.add_process_strict(0).is_err());
+        manager.add_process_strict(123).unwrap();
+        assert_eq!(
+            fs::read_to_string(dir.path().join("cgroup.procs")).unwrap(),
+            "123"
+        );
     }
 
     #[test]

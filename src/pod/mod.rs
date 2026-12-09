@@ -859,24 +859,28 @@ pub fn resolve_namespace_spec(spec: &str, ns_type: &str) -> Result<Option<String
 }
 
 /// Apply pod namespace sharing settings onto run arguments.
-pub fn apply_pod_to_run_args(pod: &PodRecord, infra_name: &str, args: &mut crate::cli::RunArgs) {
+pub fn apply_pod_to_run_args(
+    pod: &PodRecord,
+    infra_name: &str,
+    args: &mut crate::cli::RunArgs,
+) -> Result<()> {
     if pod.share_uts && args.hostname.is_some() {
-        crate::cli::usage_errors::exit_usage_error(
+        crate::cli::usage_errors::bail_usage!(
             "invalid config provided: cannot set hostname when joining the pod UTS namespace: invalid configuration",
         );
     }
     if pod.share_net && (!args.ports.is_empty() || !args.expose.is_empty() || args.publish_all) {
-        crate::cli::usage_errors::exit_usage_error(
+        crate::cli::usage_errors::bail_usage!(
             "invalid config provided: published or exposed ports must be defined when the pod is created: network cannot be configured when it is shared with a pod",
         );
     }
     if pod.share_net && (args.ip.is_some() || args.mac_address.is_some()) {
-        crate::cli::usage_errors::exit_usage_error(
+        crate::cli::usage_errors::bail_usage!(
             "invalid config provided: networks must be defined when the pod is created: network cannot be configured when it is shared with a pod",
         );
     }
     if pod.share_net && !args.add_host.is_empty() {
-        crate::cli::usage_errors::exit_usage_error(
+        crate::cli::usage_errors::bail_usage!(
             "extra host entries must be specified on the pod: network cannot be configured when it is shared with a pod",
         );
     }
@@ -908,7 +912,7 @@ pub fn apply_pod_to_run_args(pod: &PodRecord, infra_name: &str, args: &mut crate
         }
     }
     if pod.labels.get("boxr.pod.shm_size").is_some() && args.ipc.as_deref() == Some("host") {
-        crate::cli::usage_errors::exit_usage_error("cannot set --shm-size with --ipc=host");
+        crate::cli::usage_errors::bail_usage!("cannot set --shm-size with --ipc=host");
     }
     if args.ipc.as_deref() == Some("pod") && has_infra {
         args.ipc = Some(format!("container:{}", infra_name));
@@ -1071,6 +1075,7 @@ pub fn apply_pod_to_run_args(pod: &PodRecord, infra_name: &str, args: &mut crate
             args.labels.push(format!("{}={}", k, v));
         }
     }
+    Ok(())
 }
 
 impl PodReader for PodStore {

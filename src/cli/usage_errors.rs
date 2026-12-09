@@ -500,6 +500,58 @@ pub fn exit_on_clap_error(err: Error, argv: &[String]) -> ! {
     }
 }
 
+/// A recoverable validation failure with its CLI-compatible exit status.
+#[derive(Debug, thiserror::Error)]
+#[error("{message}")]
+pub struct ValidationError {
+    message: String,
+    exit_code: i32,
+    shutdown_engines: bool,
+}
+
+impl ValidationError {
+    pub fn usage(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            exit_code: 125,
+            shutdown_engines: false,
+        }
+    }
+
+    pub fn config(message: impl Into<String>) -> Self {
+        Self {
+            exit_code: 126,
+            ..Self::usage(message)
+        }
+    }
+
+    pub fn with_shutdown_engines(mut self) -> Self {
+        self.shutdown_engines = true;
+        self
+    }
+
+    pub fn exit_code(&self) -> i32 {
+        self.exit_code
+    }
+
+    pub fn emit_cli_diagnostics(&self) {
+        if self.shutdown_engines {
+            super::log_level::emit_shutdown_engines();
+        }
+    }
+}
+
+pub fn usage_error(msg: impl Into<String>) -> anyhow::Error {
+    ValidationError::usage(msg).into()
+}
+
+macro_rules! bail_usage {
+    ($msg:expr $(,)?) => {
+        return Err($crate::cli::usage_errors::usage_error($msg))
+    };
+}
+pub(crate) use bail_usage;
+
 /// Podman-compatible CLI validation errors (exit 125).
 pub fn exit_usage_error(msg: impl AsRef<str>) -> ! {
     eprintln!("Error: {}", msg.as_ref());
