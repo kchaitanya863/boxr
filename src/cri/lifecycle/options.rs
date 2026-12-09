@@ -18,12 +18,12 @@ pub(super) fn sandbox_args(config: &PodSandboxConfig, args: &mut RunArgs) -> Res
                     ]
                     .contains(&options.pid)
                     || !options.target_id.is_empty()
-                    || options.userns_options.is_some()
                 {
                     return Err(Status::unimplemented(
                         "requested sandbox namespace mode is unsupported",
                     ));
                 }
+                validate_user_namespace(options.userns_options.as_ref())?;
             }
             args.user = user(
                 security.run_as_user.as_ref(),
@@ -166,11 +166,7 @@ pub(super) fn namespaces(
         .or(sandbox_options)
         .cloned()
         .unwrap_or_default();
-    if options.userns_options.is_some() {
-        return Err(Status::unimplemented(
-            "custom user namespace mappings are unsupported",
-        ));
-    }
+    validate_user_namespace(options.userns_options.as_ref())?;
     for (mode, network) in [(options.network, true), (options.ipc, false)] {
         let value = match NamespaceMode::try_from(mode) {
             Ok(NamespaceMode::Pod) => format!("container:{sandbox_id}"),
@@ -218,6 +214,21 @@ pub(super) fn namespaces(
     if options.pid != NamespaceMode::Target as i32 && !options.target_id.is_empty() {
         return Err(Status::invalid_argument(
             "namespace target requires TARGET PID mode",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_user_namespace(options: Option<&UserNamespace>) -> Result<(), Status> {
+    // Kubelet sends NODE when no Kubernetes-managed user namespace was requested.
+    // Boxr still applies its own rootless user-namespace isolation.
+    if options.is_some_and(|options| {
+        options.mode != NamespaceMode::Node as i32
+            || !options.uids.is_empty()
+            || !options.gids.is_empty()
+    }) {
+        return Err(Status::unimplemented(
+            "Kubernetes-managed user namespaces are unsupported",
         ));
     }
     Ok(())
@@ -325,6 +336,21 @@ fn profiles(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn kubelet_default_does_not_enable_kubernetes_managed_user_namespaces() {
+        assert!(validate_user_namespace(None).is_ok());
+        let mut options = UserNamespace {
+            mode: NamespaceMode::Node as i32,
+            ..Default::default()
+        };
+        assert!(validate_user_namespace(Some(&options)).is_ok());
+        options.uids.push(Default::default());
+        assert!(validate_user_namespace(Some(&options)).is_err());
+        options.uids.clear();
+        options.mode = NamespaceMode::Pod as i32;
+        assert!(validate_user_namespace(Some(&options)).is_err());
+    }
 
     #[test]
     fn zero_host_port_does_not_publish_a_host_listener() {

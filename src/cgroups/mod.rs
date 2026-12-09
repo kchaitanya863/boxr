@@ -5,7 +5,7 @@ use std::fs;
 use std::path::PathBuf;
 
 mod strict;
-pub use strict::StrictResourceUpdate;
+pub use strict::{StrictResourceUpdate, SwapLimit};
 
 fn cpu_shares_to_weight(shares: u64) -> u64 {
     1 + (shares.clamp(2, 262_144) - 2) * 9_999 / 262_142

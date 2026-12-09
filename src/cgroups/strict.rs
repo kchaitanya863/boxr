@@ -10,9 +10,17 @@ use std::path::Path;
 pub struct StrictResourceUpdate {
     pub memory_max_bytes: Option<i64>,
     pub memory_and_swap_max_bytes: Option<i64>,
+    pub memory_swap_max: Option<SwapLimit>,
+    pub memory_oom_group: Option<bool>,
     pub cpu_quota_us: Option<i64>,
     pub cpu_period_us: Option<u64>,
     pub cpu_shares: Option<u64>,
+}
+
+#[derive(Debug)]
+pub enum SwapLimit {
+    Bytes(u64),
+    Unlimited,
 }
 
 impl CgroupV2Manager {
@@ -35,6 +43,9 @@ impl CgroupV2Manager {
         if update.memory_max_bytes.is_some_and(|v| v == 0 || v < -1) {
             bail!("memory limit must be positive or -1");
         }
+        if update.memory_swap_max.is_some() && update.memory_and_swap_max_bytes.is_some() {
+            bail!("cannot set both a swap-only limit and a combined memory and swap limit");
+        }
         let swap = match update.memory_and_swap_max_bytes {
             None => None,
             Some(-1) => Some("max".to_owned()),
@@ -53,7 +64,13 @@ impl CgroupV2Manager {
                 }
                 Some((total - memory).to_string())
             }
-        };
+        }
+        .or_else(|| {
+            update.memory_swap_max.as_ref().map(|limit| match limit {
+                SwapLimit::Bytes(bytes) => bytes.to_string(),
+                SwapLimit::Unlimited => "max".to_owned(),
+            })
+        });
         if update.cpu_quota_us.is_some_and(|v| v == 0 || v < -1) {
             bail!("CPU quota must be positive or -1");
         }
@@ -104,6 +121,12 @@ impl CgroupV2Manager {
         }
         if let Some(swap) = swap {
             write_existing(&path.join("memory.swap.max"), &swap)?;
+        }
+        if let Some(group) = update.memory_oom_group {
+            write_existing(
+                &path.join("memory.oom.group"),
+                if group { "1" } else { "0" },
+            )?;
         }
         if let Some(cpu) = cpu {
             write_existing(&path.join("cpu.max"), &cpu)?;

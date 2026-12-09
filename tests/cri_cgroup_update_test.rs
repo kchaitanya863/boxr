@@ -69,6 +69,8 @@ fn strict_update_writes_real_cgroup_controls() {
     manager
         .apply_v2_limits_strict(&StrictResourceUpdate {
             memory_max_bytes: Some(268_435_456),
+            memory_swap_max: Some(boxr::cgroups::SwapLimit::Bytes(0)),
+            memory_oom_group: Some(true),
             cpu_quota_us: Some(50_000),
             cpu_period_us: Some(100_000),
             cpu_shares: Some(1024),
@@ -78,6 +80,18 @@ fn strict_update_writes_real_cgroup_controls() {
     assert_eq!(
         fs::read_to_string(path.join("memory.max")).unwrap().trim(),
         "268435456"
+    );
+    assert_eq!(
+        fs::read_to_string(path.join("memory.swap.max"))
+            .unwrap()
+            .trim(),
+        "0"
+    );
+    assert_eq!(
+        fs::read_to_string(path.join("memory.oom.group"))
+            .unwrap()
+            .trim(),
+        "1"
     );
     assert_eq!(
         fs::read_to_string(path.join("cpu.max")).unwrap().trim(),

@@ -508,11 +508,14 @@ subordinate UID/GID mappings.
 Sandbox cgroup-parent names are scoped beneath that delegated runtime root;
 explicit `/sys/fs/cgroup/...` parents must already lie within it.
 Unsupported security and resource options are rejected rather than ignored.
+Kubelet's default user-namespace option does not disable Boxr's rootless
+isolation. Kubernetes-managed pod user namespaces (`hostUsers: false`) are not supported.
 Mount SELinux relabel requests are a no-op only when the kernel reports SELinux
 inactive; active SELinux relabeling is not yet supported.
 Container stats report actual cgroup CPU/memory/fault counters and physical writable-layer
 storage usage. Live updates support memory limits, CPU quota/period/shares, and permitted
-OOM adjustments, plus combined memory and swap limits; omitted controls are preserved.
+OOM adjustments, plus combined memory and swap limits. CRI also accepts the cgroup v2
+`memory.oom.group` and `memory.swap.max` controls; omitted controls are preserved.
 CRI metric descriptors and pod metric listings expose cgroup, filesystem, process and
 network counters. I/O and file descriptor samples are omitted when unavailable.
 Failed multi-control updates can be

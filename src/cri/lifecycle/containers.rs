@@ -115,13 +115,7 @@ impl Lifecycle {
         }
         if let Some(linux) = &config.linux {
             if let Some(security) = &linux.security_context {
-                if security.privileged
-                    || security.selinux_options.is_some()
-                    || security
-                        .namespace_options
-                        .as_ref()
-                        .is_some_and(|options| options.userns_options.is_some())
-                {
+                if security.privileged || security.selinux_options.is_some() {
                     return Err(Status::unimplemented(
                         "requested container security profile is unsupported",
                     ));
@@ -590,15 +584,39 @@ pub(super) fn apply_resources(
     if !resources.cpuset_cpus.is_empty()
         || !resources.cpuset_mems.is_empty()
         || !resources.hugepage_limits.is_empty()
-        || !resources.unified.is_empty()
     {
         bail!("requested resource controls are not yet supported");
+    }
+    let mut memory_oom_group = None;
+    let mut memory_swap_max = None;
+    for (key, value) in &resources.unified {
+        match key.as_str() {
+            "memory.oom.group" => {
+                memory_oom_group = Some(match value.as_str() {
+                    "0" => false,
+                    "1" => true,
+                    _ => bail!("memory.oom.group must be 0 or 1"),
+                });
+            }
+            "memory.swap.max" => {
+                memory_swap_max = Some(if value == "max" {
+                    crate::cgroups::SwapLimit::Unlimited
+                } else {
+                    crate::cgroups::SwapLimit::Bytes(
+                        value.parse().context("invalid memory.swap.max")?,
+                    )
+                });
+            }
+            _ => bail!("unsupported unified resource control: {key}"),
+        }
     }
     CgroupV2Manager::from_path(path.to_path_buf()).apply_v2_limits_strict(&StrictResourceUpdate {
         memory_max_bytes: (resources.memory_limit_in_bytes != 0)
             .then_some(resources.memory_limit_in_bytes),
         memory_and_swap_max_bytes: (resources.memory_swap_limit_in_bytes != 0)
             .then_some(resources.memory_swap_limit_in_bytes),
+        memory_swap_max,
+        memory_oom_group,
         cpu_quota_us: (resources.cpu_quota != 0).then_some(resources.cpu_quota),
         cpu_shares: if resources.cpu_shares == 0 {
             None
@@ -628,6 +646,31 @@ fn validate_selinux_relabel(active: &str) -> Result<(), Status> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn applies_kubelet_unified_memory_controls_without_accepting_arbitrary_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let swap = dir.path().join("memory.swap.max");
+        let group = dir.path().join("memory.oom.group");
+        fs::write(&swap, "max").unwrap();
+        fs::write(&group, "0").unwrap();
+        let mut resources = LinuxContainerResources {
+            unified: [
+                ("memory.swap.max".into(), "0".into()),
+                ("memory.oom.group".into(), "1".into()),
+            ]
+            .into(),
+            ..Default::default()
+        };
+        apply_resources(dir.path(), Some(&resources)).unwrap();
+        assert_eq!(fs::read_to_string(&swap).unwrap(), "0");
+        assert_eq!(fs::read_to_string(&group).unwrap(), "1");
+        resources.unified.insert("cgroup.kill".into(), "1".into());
+        assert!(apply_resources(dir.path(), Some(&resources)).is_err());
+        resources.unified.remove("cgroup.kill");
+        resources.memory_swap_limit_in_bytes = -1;
+        assert!(apply_resources(dir.path(), Some(&resources)).is_err());
+    }
 
     #[test]
     fn relabel_is_only_a_noop_when_selinux_is_inactive() {
