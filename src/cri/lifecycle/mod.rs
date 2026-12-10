@@ -246,6 +246,9 @@ fn timestamp() -> Result<i64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cri::v1::runtime_service_server::RuntimeService;
+    use prost::Message;
+    use tokio_stream::StreamExt;
 
     #[test]
     fn pending_process_recovery_requires_matching_cgroup_membership() {
@@ -266,6 +269,112 @@ mod tests {
             recover_process(home.path(), &id, &cgroup.join("another-container"))
                 .unwrap()
                 .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn container_stats_stream_returns_real_samples_and_propagates_errors() {
+        let home = tempfile::tempdir().unwrap();
+        let images = Arc::new(ImageStore::with_home(home.path().to_path_buf()));
+        let lifecycle = Arc::new(Lifecycle::open(images.clone()).unwrap());
+        let process = Process::capture(std::process::id() as i32).unwrap();
+        for (id_char, label) in [('a', "first"), ('b', "second")] {
+            let id = id_char.to_string().repeat(64);
+            let cgroup = home.path().join(format!("cgroup-{id_char}"));
+            fs::create_dir(&cgroup).unwrap();
+            for (file, contents) in [
+                ("cpu.stat", "usage_usec 150\n"),
+                ("memory.current", "4096"),
+                (
+                    "memory.stat",
+                    "anon 3000\ninactive_file 1000\npgfault 22\npgmajfault 2\n",
+                ),
+                ("memory.max", "8192"),
+                ("pids.current", "1"),
+            ] {
+                fs::write(cgroup.join(file), contents).unwrap();
+            }
+            let bundle = home.path().join("containers").join(&id);
+            fs::create_dir_all(bundle.join("rootfs")).unwrap();
+            let mut spec = Spec::new_default(None, None, None);
+            spec.annotations = Some(std::collections::HashMap::from([(
+                "boxr.cri.writableLayer".into(),
+                "rootfs".into(),
+            )]));
+            spec.save_to_bundle(&bundle).unwrap();
+            let config = ContainerConfig {
+                labels: std::collections::HashMap::from([("app".into(), label.into())]),
+                ..Default::default()
+            };
+            lifecycle.state.lock().await.containers.insert(
+                id.clone(),
+                state::Container {
+                    id,
+                    sandbox_id: "sandbox".into(),
+                    config: config.encode_to_vec(),
+                    image_ref: String::new(),
+                    created_at: 1,
+                    creating: false,
+                    started_at: 1,
+                    finished_at: 0,
+                    exit_code: None,
+                    process: Some(process.clone()),
+                    cgroup,
+                },
+            );
+        }
+        let service = super::super::Cri { images, lifecycle };
+        let mut stream = service
+            .stream_container_stats(tonic::Request::new(StreamContainerStatsRequest::default()))
+            .await
+            .unwrap()
+            .into_inner();
+        let mut ids = Vec::new();
+        while let Some(batch) = stream.next().await {
+            let batch = batch.unwrap();
+            assert_eq!(batch.container_stats.len(), 1);
+            let stat = &batch.container_stats[0];
+            ids.push(stat.attributes.as_ref().unwrap().id.clone());
+            assert_eq!(
+                stat.cpu
+                    .as_ref()
+                    .unwrap()
+                    .usage_core_nano_seconds
+                    .as_ref()
+                    .unwrap()
+                    .value,
+                150_000
+            );
+        }
+        assert_eq!(ids, vec!["a".repeat(64), "b".repeat(64)]);
+        let filter = ContainerStatsFilter {
+            label_selector: std::collections::HashMap::from([("app".into(), "second".into())]),
+            ..Default::default()
+        };
+        let mut stream = service
+            .stream_container_stats(tonic::Request::new(StreamContainerStatsRequest {
+                filter: Some(filter),
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(
+            stream.next().await.unwrap().unwrap().container_stats[0]
+                .attributes
+                .as_ref()
+                .unwrap()
+                .id,
+            "b".repeat(64)
+        );
+        assert!(stream.next().await.is_none());
+        fs::remove_file(home.path().join("cgroup-a/cpu.stat")).unwrap();
+        assert_eq!(
+            service
+                .stream_container_stats(tonic::Request::new(StreamContainerStatsRequest::default()))
+                .await
+                .unwrap_err()
+                .code(),
+            tonic::Code::Internal
         );
     }
 }

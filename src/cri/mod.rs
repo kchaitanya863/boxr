@@ -31,7 +31,9 @@ struct Cri {
 
 macro_rules! runtime_service {
     (implemented { $( $implemented:ident : $input:ty => $output:ty ),* $(,)? }
-     pending { $( $method:ident : $request:ty => $response:ty ),* $(,)? }) => {
+     pending { $( $method:ident : $request:ty => $response:ty ),* $(,)? }
+     streams { $( $associated:ident, $stream:ident, $stream_request:ty, $stream_response:ident,
+                  $list:ident, $list_request:expr, $list_field:ident, $stream_field:ident; )* }) => {
         #[tonic::async_trait]
         impl RuntimeService for Cri {
             async fn version(&self, _: Request<VersionRequest>) -> Result<Response<VersionResponse>, Status> {
@@ -91,25 +93,18 @@ macro_rules! runtime_service {
             async fn get_container_events(&self, _: Request<GetEventsRequest>) -> Result<Response<Self::GetContainerEventsStream>, Status> {
                 Err(Status::unimplemented("container events are not implemented"))
             }
-            type StreamPodSandboxesStream = tokio_stream::Empty<Result<StreamPodSandboxesResponse, Status>>;
-            async fn stream_pod_sandboxes(&self, _: Request<StreamPodSandboxesRequest>) -> Result<Response<Self::StreamPodSandboxesStream>, Status> {
-                Err(Status::unimplemented("sandbox streaming is not implemented"))
-            }
-            type StreamContainersStream = tokio_stream::Empty<Result<StreamContainersResponse, Status>>;
-            async fn stream_containers(&self, _: Request<StreamContainersRequest>) -> Result<Response<Self::StreamContainersStream>, Status> {
-                Err(Status::unimplemented("container streaming is not implemented"))
-            }
-            type StreamContainerStatsStream = tokio_stream::Empty<Result<StreamContainerStatsResponse, Status>>;
-            async fn stream_container_stats(&self, _: Request<StreamContainerStatsRequest>) -> Result<Response<Self::StreamContainerStatsStream>, Status> {
-                Err(Status::unimplemented("container stats streaming is not implemented"))
-            }
+            $(
+                type $associated = tokio_stream::Iter<std::vec::IntoIter<Result<$stream_response, Status>>>;
+                async fn $stream(&self, request: Request<$stream_request>) -> Result<Response<Self::$associated>, Status> {
+                    let request = request.into_inner();
+                    let items = self.$list(Request::new(($list_request)(request))).await?.into_inner().$list_field;
+                    let batches = items.into_iter().map(|item| Ok($stream_response { $stream_field: vec![item] })).collect::<Vec<_>>();
+                    Ok(Response::new(tokio_stream::iter(batches)))
+                }
+            )*
             type StreamPodSandboxStatsStream = tokio_stream::Empty<Result<StreamPodSandboxStatsResponse, Status>>;
             async fn stream_pod_sandbox_stats(&self, _: Request<StreamPodSandboxStatsRequest>) -> Result<Response<Self::StreamPodSandboxStatsStream>, Status> {
                 Err(Status::unimplemented("sandbox stats streaming is not implemented"))
-            }
-            type StreamPodSandboxMetricsStream = tokio_stream::Empty<Result<StreamPodSandboxMetricsResponse, Status>>;
-            async fn stream_pod_sandbox_metrics(&self, _: Request<StreamPodSandboxMetricsRequest>) -> Result<Response<Self::StreamPodSandboxMetricsStream>, Status> {
-                Err(Status::unimplemented("sandbox metrics streaming is not implemented"))
             }
         }
     };
@@ -148,6 +143,16 @@ runtime_service! {
     checkpoint_pod: CheckpointPodRequest => CheckpointPodResponse,
     restore_pod: RestorePodRequest => RestorePodResponse,
     update_pod_sandbox_resources: UpdatePodSandboxResourcesRequest => UpdatePodSandboxResourcesResponse,
+    }
+    streams {
+    StreamPodSandboxesStream, stream_pod_sandboxes, StreamPodSandboxesRequest, StreamPodSandboxesResponse,
+        list_pod_sandbox, |r: StreamPodSandboxesRequest| ListPodSandboxRequest { filter: r.filter }, items, pod_sandboxes;
+    StreamContainersStream, stream_containers, StreamContainersRequest, StreamContainersResponse,
+        list_containers, |r: StreamContainersRequest| ListContainersRequest { filter: r.filter }, containers, containers;
+    StreamContainerStatsStream, stream_container_stats, StreamContainerStatsRequest, StreamContainerStatsResponse,
+        list_container_stats, |r: StreamContainerStatsRequest| ListContainerStatsRequest { filter: r.filter }, stats, container_stats;
+    StreamPodSandboxMetricsStream, stream_pod_sandbox_metrics, StreamPodSandboxMetricsRequest, StreamPodSandboxMetricsResponse,
+        list_pod_sandbox_metrics, |_: StreamPodSandboxMetricsRequest| ListPodSandboxMetricsRequest {}, pod_metrics, pod_sandbox_metrics;
     }
 }
 
