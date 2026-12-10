@@ -346,15 +346,7 @@ impl<'a> Samples<'a> {
         }
         let text = fs::read_to_string(format!("/proc/{}/net/dev", process.pid))
             .context("reading sandbox network counters")?;
-        for row in text.lines().skip(2) {
-            let (interface, fields) = row.split_once(':').context("invalid network counter row")?;
-            let fields = fields
-                .split_whitespace()
-                .map(str::parse::<u64>)
-                .collect::<std::result::Result<Vec<_>, _>>()?;
-            if fields.len() != 16 {
-                bail!("invalid network counter count");
-            }
+        for (interface, fields) in super::pod_stats::network_counters(&text)? {
             for (index, name) in [
                 (0, "network_receive_bytes_total"),
                 (1, "network_receive_packets_total"),
@@ -365,7 +357,7 @@ impl<'a> Samples<'a> {
                 (10, "network_transmit_errors_total"),
                 (11, "network_transmit_packets_dropped_total"),
             ] {
-                self.add(name, fields[index], &[interface.trim()]);
+                self.add(name, fields[index], &[interface]);
             }
         }
         Ok(())

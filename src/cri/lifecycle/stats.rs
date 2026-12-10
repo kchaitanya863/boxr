@@ -1,6 +1,6 @@
 use super::state::Container as StoredContainer;
 use super::*;
-use crate::stats::read_cgroup_v2_stats;
+use crate::stats::{CgroupV2Stats, read_cgroup_v2_stats};
 
 impl Lifecycle {
     pub async fn container_stats(
@@ -52,7 +52,7 @@ impl Lifecycle {
         Ok(ListContainerStatsResponse { stats })
     }
 
-    fn measure_container(&self, container: &StoredContainer) -> Result<ContainerStats> {
+    pub(super) fn measure_container(&self, container: &StoredContainer) -> Result<ContainerStats> {
         if container.creating {
             bail!("container creation is incomplete");
         }
@@ -61,6 +61,7 @@ impl Lifecycle {
         let writable_layer =
             super::super::image_fs::path_usage(&self.writable_layer(&container.id)?)?;
         let timestamp = timestamp()?;
+        let (cpu, memory) = cgroup_usage(&counters, timestamp);
         Ok(ContainerStats {
             attributes: Some(ContainerAttributes {
                 id: container.id.clone(),
@@ -68,35 +69,8 @@ impl Lifecycle {
                 labels: config.labels,
                 annotations: config.annotations,
             }),
-            cpu: Some(CpuUsage {
-                timestamp,
-                usage_core_nano_seconds: Some(UInt64Value {
-                    value: counters.cpu_usage_nanos,
-                }),
-                ..Default::default()
-            }),
-            memory: Some(MemoryUsage {
-                timestamp,
-                working_set_bytes: Some(UInt64Value {
-                    value: counters.memory_working_set_bytes,
-                }),
-                available_bytes: counters.memory_limit_bytes.map(|limit| UInt64Value {
-                    value: limit.saturating_sub(counters.memory_working_set_bytes),
-                }),
-                usage_bytes: Some(UInt64Value {
-                    value: counters.memory_usage_bytes,
-                }),
-                rss_bytes: Some(UInt64Value {
-                    value: counters.memory_rss_bytes,
-                }),
-                page_faults: Some(UInt64Value {
-                    value: counters.minor_page_faults,
-                }),
-                major_page_faults: Some(UInt64Value {
-                    value: counters.major_page_faults,
-                }),
-                ..Default::default()
-            }),
+            cpu: Some(cpu),
+            memory: Some(memory),
             writable_layer: Some(writable_layer),
             ..Default::default()
         })
@@ -115,4 +89,38 @@ impl Lifecycle {
         }
         Ok(bundle.join(layer))
     }
+}
+
+pub(super) fn cgroup_usage(counters: &CgroupV2Stats, timestamp: i64) -> (CpuUsage, MemoryUsage) {
+    (
+        CpuUsage {
+            timestamp,
+            usage_core_nano_seconds: Some(UInt64Value {
+                value: counters.cpu_usage_nanos,
+            }),
+            ..Default::default()
+        },
+        MemoryUsage {
+            timestamp,
+            working_set_bytes: Some(UInt64Value {
+                value: counters.memory_working_set_bytes,
+            }),
+            available_bytes: counters.memory_limit_bytes.map(|limit| UInt64Value {
+                value: limit.saturating_sub(counters.memory_working_set_bytes),
+            }),
+            usage_bytes: Some(UInt64Value {
+                value: counters.memory_usage_bytes,
+            }),
+            rss_bytes: Some(UInt64Value {
+                value: counters.memory_rss_bytes,
+            }),
+            page_faults: Some(UInt64Value {
+                value: counters.minor_page_faults,
+            }),
+            major_page_faults: Some(UInt64Value {
+                value: counters.major_page_faults,
+            }),
+            ..Default::default()
+        },
+    )
 }

@@ -515,10 +515,14 @@ custom system paths are rejected.
 Mount SELinux relabel requests are a no-op only when the kernel reports SELinux
 inactive; active SELinux relabeling is not yet supported.
 Container stats report actual cgroup CPU/memory/fault counters and physical writable-layer
-storage usage. Sandboxes, containers, container stats, and pod metrics support filtered
-streaming where applicable, with one item per response. Live updates support memory
-limits, CPU quota/period/shares, and permitted OOM adjustments, plus combined memory
-and swap limits. CRI also accepts the cgroup v2
+storage usage. Pod stats report aggregate cgroup CPU/memory counters, running container
+stats, and network interface counters for live, non-host-network sandboxes; process
+and I/O usage are not yet reported. Sandboxes, containers, container and pod stats, and
+pod metrics support filtered streaming where applicable, with one item per response.
+Live updates support memory limits, CPU quota/period/shares, and permitted OOM
+adjustments, plus combined memory and swap limits. Pod resource updates apply supported
+limits to the pod cgroup and sandbox-overhead leaf; pod OOM score changes are rejected.
+CRI also accepts the cgroup v2
 `memory.oom.group` and `memory.swap.max` controls; omitted controls are preserved.
 HugeTLB per-page-size limits are enforced when the controller is delegated; requests
 fail if the corresponding control is unavailable.

@@ -15,6 +15,7 @@ mod exec;
 mod forward;
 mod metrics;
 mod options;
+mod pod_stats;
 mod pty;
 mod resources;
 mod sandboxes;

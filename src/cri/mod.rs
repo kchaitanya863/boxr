@@ -102,10 +102,6 @@ macro_rules! runtime_service {
                     Ok(Response::new(tokio_stream::iter(batches)))
                 }
             )*
-            type StreamPodSandboxStatsStream = tokio_stream::Empty<Result<StreamPodSandboxStatsResponse, Status>>;
-            async fn stream_pod_sandbox_stats(&self, _: Request<StreamPodSandboxStatsRequest>) -> Result<Response<Self::StreamPodSandboxStatsStream>, Status> {
-                Err(Status::unimplemented("sandbox stats streaming is not implemented"))
-            }
         }
     };
 }
@@ -124,8 +120,11 @@ runtime_service! {
     list_containers: ListContainersRequest => ListContainersResponse,
     container_status: ContainerStatusRequest => ContainerStatusResponse,
     update_container_resources: UpdateContainerResourcesRequest => UpdateContainerResourcesResponse,
+    update_pod_sandbox_resources: UpdatePodSandboxResourcesRequest => UpdatePodSandboxResourcesResponse,
     container_stats: ContainerStatsRequest => ContainerStatsResponse,
     list_container_stats: ListContainerStatsRequest => ListContainerStatsResponse,
+    pod_sandbox_stats: PodSandboxStatsRequest => PodSandboxStatsResponse,
+    list_pod_sandbox_stats: ListPodSandboxStatsRequest => ListPodSandboxStatsResponse,
     runtime_config: RuntimeConfigRequest => RuntimeConfigResponse,
     exec_sync: ExecSyncRequest => ExecSyncResponse,
     exec: ExecRequest => ExecResponse,
@@ -136,13 +135,10 @@ runtime_service! {
     list_pod_sandbox_metrics: ListPodSandboxMetricsRequest => ListPodSandboxMetricsResponse,
     }
     pending {
-    pod_sandbox_stats: PodSandboxStatsRequest => PodSandboxStatsResponse,
-    list_pod_sandbox_stats: ListPodSandboxStatsRequest => ListPodSandboxStatsResponse,
     update_runtime_config: UpdateRuntimeConfigRequest => UpdateRuntimeConfigResponse,
     checkpoint_container: CheckpointContainerRequest => CheckpointContainerResponse,
     checkpoint_pod: CheckpointPodRequest => CheckpointPodResponse,
     restore_pod: RestorePodRequest => RestorePodResponse,
-    update_pod_sandbox_resources: UpdatePodSandboxResourcesRequest => UpdatePodSandboxResourcesResponse,
     }
     streams {
     StreamPodSandboxesStream, stream_pod_sandboxes, StreamPodSandboxesRequest, StreamPodSandboxesResponse,
@@ -151,6 +147,8 @@ runtime_service! {
         list_containers, |r: StreamContainersRequest| ListContainersRequest { filter: r.filter }, containers, containers;
     StreamContainerStatsStream, stream_container_stats, StreamContainerStatsRequest, StreamContainerStatsResponse,
         list_container_stats, |r: StreamContainerStatsRequest| ListContainerStatsRequest { filter: r.filter }, stats, container_stats;
+    StreamPodSandboxStatsStream, stream_pod_sandbox_stats, StreamPodSandboxStatsRequest, StreamPodSandboxStatsResponse,
+        list_pod_sandbox_stats, |r: StreamPodSandboxStatsRequest| ListPodSandboxStatsRequest { filter: r.filter }, stats, pod_sandbox_stats;
     StreamPodSandboxMetricsStream, stream_pod_sandbox_metrics, StreamPodSandboxMetricsRequest, StreamPodSandboxMetricsResponse,
         list_pod_sandbox_metrics, |_: StreamPodSandboxMetricsRequest| ListPodSandboxMetricsRequest {}, pod_metrics, pod_sandbox_metrics;
     }
