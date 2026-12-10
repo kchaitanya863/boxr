@@ -1068,6 +1068,7 @@ fn wait_for_detached_conmon_start(bundle_path: &Path, supervisor: &mut Child) ->
         crate::bundle_auto_remove(bundle_path) || crate::bundle_auto_remove_image(bundle_path);
     let wait_start = Instant::now();
     let mut conmon_started_at: Option<Instant> = None;
+    let mut poll_count = 0usize;
     while wait_start.elapsed() < Duration::from_secs(30) {
         if bundle_path.join("conmon.pid").exists() {
             let started = *conmon_started_at.get_or_insert_with(Instant::now);
@@ -1105,7 +1106,15 @@ fn wait_for_detached_conmon_start(bundle_path: &Path, supervisor: &mut Child) ->
             Ok(None) => {}
             Err(e) => return Err(e.into()),
         }
-        thread::sleep(Duration::from_millis(50));
+        let sleep_us = match poll_count {
+            0..=2 => 100,
+            3..=5 => 250,
+            6..=10 => 500,
+            11..=20 => 1000,
+            _ => 5000,
+        };
+        poll_count += 1;
+        thread::sleep(Duration::from_micros(sleep_us));
     }
     Err(anyhow!(
         "Container failed to start: conmon supervisor did not start"

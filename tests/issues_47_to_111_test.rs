@@ -356,6 +356,7 @@ fn test_issue_67_commit_preserves_message_and_author() {
     let temp = tempdir().unwrap();
     let img_store = ImageStore::with_home(temp.path().to_path_buf());
     let cont = dummy_container_record("c67", "cont-67", temp.path(), ContainerStatus::Running);
+    fs::create_dir(Path::new(&cont.bundle_path).join("rootfs")).unwrap();
 
     let rec = img_store
         .commit_container(
