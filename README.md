@@ -518,6 +518,8 @@ Container stats report actual cgroup CPU/memory/fault counters and physical writ
 storage usage. Live updates support memory limits, CPU quota/period/shares, and permitted
 OOM adjustments, plus combined memory and swap limits. CRI also accepts the cgroup v2
 `memory.oom.group` and `memory.swap.max` controls; omitted controls are preserved.
+HugeTLB per-page-size limits are enforced when the controller is delegated; requests
+fail if the corresponding control is unavailable.
 CRI metric descriptors and pod metric listings expose cgroup, filesystem, process and
 network counters. I/O and file descriptor samples are omitted when unavailable.
 Failed multi-control updates can be

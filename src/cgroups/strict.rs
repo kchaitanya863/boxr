@@ -15,6 +15,13 @@ pub struct StrictResourceUpdate {
     pub cpu_quota_us: Option<i64>,
     pub cpu_period_us: Option<u64>,
     pub cpu_shares: Option<u64>,
+    pub hugepage_limits: Vec<HugePageLimit>,
+}
+
+#[derive(Debug)]
+pub struct HugePageLimit {
+    pub page_size: String,
+    pub limit: u64,
 }
 
 #[derive(Debug)]
@@ -86,6 +93,21 @@ impl CgroupV2Manager {
         {
             bail!("CPU shares must be between 2 and 262144");
         }
+        let mut hugepages = Vec::new();
+        let mut sizes = std::collections::HashSet::new();
+        for limit in &update.hugepage_limits {
+            let size = parse_hugepage_size(&limit.page_size)?;
+            if !sizes.insert(&limit.page_size) {
+                bail!("duplicate HugeTLB page size {}", limit.page_size);
+            }
+            if limit.limit % size != 0 {
+                bail!("HugeTLB limit must be a multiple of the page size");
+            }
+            let control = path.join(format!("hugetlb.{}.max", limit.page_size));
+            fs::metadata(&control)
+                .with_context(|| format!("HugeTLB control unavailable: {}", control.display()))?;
+            hugepages.push((control, limit.limit.to_string()));
+        }
 
         let cpu = if update.cpu_quota_us.is_some() || update.cpu_period_us.is_some() {
             let current = fs::read_to_string(path.join("cpu.max"))
@@ -137,8 +159,36 @@ impl CgroupV2Manager {
                 &super::cpu_shares_to_weight(shares).to_string(),
             )?;
         }
+        for (control, value) in hugepages {
+            write_existing(&control, &value)?;
+        }
         Ok(())
     }
+}
+
+fn parse_hugepage_size(value: &str) -> Result<u64> {
+    let (number, factor) = if let Some(number) = value.strip_suffix("KB") {
+        (number, 1024u64)
+    } else if let Some(number) = value.strip_suffix("MB") {
+        (number, 1024u64.pow(2))
+    } else if let Some(number) = value.strip_suffix("GB") {
+        (number, 1024u64.pow(3))
+    } else if let Some(number) = value.strip_suffix("TB") {
+        (number, 1024u64.pow(4))
+    } else {
+        bail!("invalid HugeTLB page size");
+    };
+    if number.is_empty() || !number.bytes().all(|byte| byte.is_ascii_digit()) {
+        bail!("invalid HugeTLB page size");
+    }
+    let size = number
+        .parse::<u64>()?
+        .checked_mul(factor)
+        .context("HugeTLB page size overflow")?;
+    if size == 0 {
+        bail!("HugeTLB page size must be positive");
+    }
+    Ok(size)
 }
 
 fn write_existing(path: &Path, value: &str) -> Result<()> {
@@ -154,6 +204,41 @@ fn write_existing(path: &Path, value: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hugepage_limits_are_validated_and_written_to_existing_controls() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hugetlb.2MB.max");
+        fs::write(&path, "max").unwrap();
+        let manager = CgroupV2Manager::from_path(dir.path().to_path_buf());
+        let request = |size: &str, limit| HugePageLimit {
+            page_size: size.into(),
+            limit,
+        };
+        manager
+            .apply_v2_limits_strict(&StrictResourceUpdate {
+                hugepage_limits: vec![request("2MB", 2_097_152)],
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "2097152");
+        for limits in [
+            vec![request("../2MB", 0)],
+            vec![request("2MB", 1)],
+            vec![request("2MB", 0), request("2MB", 0)],
+            vec![request("1GB", 0)],
+        ] {
+            assert!(
+                manager
+                    .apply_v2_limits_strict(&StrictResourceUpdate {
+                        hugepage_limits: limits,
+                        ..Default::default()
+                    })
+                    .is_err()
+            );
+            assert_eq!(fs::read_to_string(&path).unwrap(), "2097152");
+        }
+    }
 
     #[test]
     fn maps_cpu_shares_and_validates_them_before_other_writes() {

@@ -108,3 +108,28 @@ fn strict_update_writes_real_cgroup_controls() {
     assert!(stats.memory_usage_bytes > 0);
     assert!(stats.pids >= 1);
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires an explicitly delegated writable HugeTLB cgroup"]
+fn strict_update_writes_real_hugetlb_controls() {
+    let path = std::path::PathBuf::from(
+        std::env::var_os("BOXR_CRI_TEST_CGROUP").expect("delegated cgroup path required"),
+    );
+    let manager = CgroupV2Manager::from_path(path.clone());
+    manager
+        .apply_v2_limits_strict(&StrictResourceUpdate {
+            hugepage_limits: vec![boxr::cgroups::HugePageLimit {
+                page_size: "2MB".into(),
+                limit: 0,
+            }],
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(
+        fs::read_to_string(path.join("hugetlb.2MB.max"))
+            .unwrap()
+            .trim(),
+        "0"
+    );
+}

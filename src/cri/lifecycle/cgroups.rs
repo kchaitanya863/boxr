@@ -145,7 +145,15 @@ fn enable(path: &Path) -> Result<()> {
             bail!("CRI requires the delegated '{required}' cgroup v2 controller");
         }
     }
-    fs::write(path.join("cgroup.subtree_control"), "+cpu +memory +pids")
+    let controls = if controllers
+        .split_whitespace()
+        .any(|value| value == "hugetlb")
+    {
+        "+cpu +memory +pids +hugetlb"
+    } else {
+        "+cpu +memory +pids"
+    };
+    fs::write(path.join("cgroup.subtree_control"), controls)
         .context("enabling delegated CRI cgroup controllers")
 }
 

@@ -593,10 +593,7 @@ pub(super) fn apply_resources(
     let Some(resources) = resources else {
         return Ok(());
     };
-    if !resources.cpuset_cpus.is_empty()
-        || !resources.cpuset_mems.is_empty()
-        || !resources.hugepage_limits.is_empty()
-    {
+    if !resources.cpuset_cpus.is_empty() || !resources.cpuset_mems.is_empty() {
         bail!("requested resource controls are not yet supported");
     }
     let mut memory_oom_group = None;
@@ -640,6 +637,14 @@ pub(super) fn apply_resources(
         } else {
             Some(u64::try_from(resources.cpu_period).context("CPU period must not be negative")?)
         },
+        hugepage_limits: resources
+            .hugepage_limits
+            .iter()
+            .map(|limit| crate::cgroups::HugePageLimit {
+                page_size: limit.page_size.clone(),
+                limit: limit.limit,
+            })
+            .collect(),
     })
 }
 
@@ -658,6 +663,24 @@ fn validate_selinux_relabel(active: &str) -> Result<(), Status> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn applies_cri_hugetlb_limits_and_rejects_missing_controls() {
+        let dir = tempfile::tempdir().unwrap();
+        let control = dir.path().join("hugetlb.2MB.max");
+        fs::write(&control, "max").unwrap();
+        let mut resources = LinuxContainerResources {
+            hugepage_limits: vec![HugepageLimit {
+                page_size: "2MB".into(),
+                limit: 0,
+            }],
+            ..Default::default()
+        };
+        apply_resources(dir.path(), Some(&resources)).unwrap();
+        assert_eq!(fs::read_to_string(&control).unwrap(), "0");
+        resources.hugepage_limits[0].page_size = "1GB".into();
+        assert!(apply_resources(dir.path(), Some(&resources)).is_err());
+    }
 
     #[test]
     fn applies_kubelet_unified_memory_controls_without_accepting_arbitrary_keys() {
