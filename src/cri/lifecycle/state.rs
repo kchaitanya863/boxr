@@ -105,8 +105,17 @@ pub(super) struct State {
     pub cgroup_roots: BTreeSet<PathBuf>,
     pub sandboxes: BTreeMap<String, Sandbox>,
     pub containers: BTreeMap<String, Container>,
+    #[serde(default)]
+    pub pod_network: Option<PodNetwork>,
     #[serde(skip)]
     pub event_stopped: BTreeSet<String>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub(super) struct PodNetwork {
+    pub subnet: String,
+    pub gateway: String,
+    pub name: String,
 }
 
 pub(super) struct Store {

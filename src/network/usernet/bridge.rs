@@ -6,12 +6,14 @@ use std::net::Ipv4Addr;
 use std::os::fd::AsRawFd;
 use std::path::Path;
 
-const GATEWAY: Ipv4Addr = Ipv4Addr::new(10, 88, 0, 1);
-
 pub(crate) struct Port {
     host: File,
     ip: Ipv4Addr,
     mac: [u8; 6],
+    gateway: Ipv4Addr,
+    prefix: u8,
+    network: u32,
+    mask: u32,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -33,9 +35,7 @@ impl Port {
             .parse()
             .context("reading CRI bridge pod IPv4 address")?;
         let [a, b, c, d] = ip.octets();
-        if !on_bridge(ip) || ip == GATEWAY {
-            bail!("CRI bridge requires a pod address in 10.88.0.0/16");
-        }
+        let (gateway, subnet_prefix, network, mask) = bridge_subnet(bundle, ip)?;
         let name = format!("{prefix}{c:02x}{d:02x}");
         let c_name = std::ffi::CString::new(name.as_str())?;
         if unsafe { libc::if_nametoindex(c_name.as_ptr()) } == 0 {
@@ -47,18 +47,23 @@ impl Port {
             host,
             ip,
             mac: [2, 0, a, b, c, d],
+            gateway,
+            prefix: subnet_prefix,
+            network,
+            mask,
         })
     }
 
     pub(crate) fn configure(&self, interface: &str) -> Result<()> {
         let mac = self.mac.map(|byte| format!("{byte:02x}")).join(":");
-        let cidr = format!("{}/16", self.ip);
+        let cidr = format!("{}/{}", self.ip, self.prefix);
+        let gateway = self.gateway.to_string();
         for args in [
             &["link", "set", "lo", "up"][..],
             &["link", "set", interface, "address", &mac],
             &["addr", "replace", &cidr, "dev", interface],
             &["link", "set", interface, "up"],
-            &["route", "replace", "default", "via", "10.88.0.1"],
+            &["route", "replace", "default", "via", &gateway],
         ] {
             let status = std::process::Command::new("ip").args(args).status()?;
             if !status.success() {
@@ -122,27 +127,49 @@ impl Port {
             ETHERTYPE_ARP => {
                 let arp = ArpPacket::parse(payload)?;
                 (arp.sender_mac == self.mac && arp.sender_ip == self.ip)
-                    .then(|| route(arp.target_ip))
+                    .then(|| self.route(arp.target_ip))
             }
             ETHERTYPE_IPV4 => {
                 let (ip, _) = Ipv4Header::parse(payload)?;
-                (ip.src_ip == self.ip).then(|| route(ip.dst_ip))
+                (ip.src_ip == self.ip).then(|| self.route(ip.dst_ip))
             }
             _ => None,
         }
     }
-}
-
-fn route(ip: Ipv4Addr) -> Destination {
-    if on_bridge(ip) {
-        Destination::Bridge
-    } else {
-        Destination::Usernet
+    fn route(&self, ip: Ipv4Addr) -> Destination {
+        if u32::from(ip) & self.mask == self.network {
+            Destination::Bridge
+        } else {
+            Destination::Usernet
+        }
     }
 }
 
-fn on_bridge(ip: Ipv4Addr) -> bool {
-    ip.octets()[..2] == [10, 88]
+fn bridge_subnet(bundle: &Path, ip: Ipv4Addr) -> Result<(Ipv4Addr, u8, u32, u32)> {
+    let interfaces: Vec<(String, Vec<(String, String, String)>, bool)> =
+        serde_json::from_slice(&fs::read(bundle.join("network_interfaces_v2.json"))?)
+            .context("reading CRI bridge network configuration")?;
+    let (_, addresses, _) = interfaces.first().context("missing CRI bridge interface")?;
+    let (_, prefix, gateway) = addresses
+        .iter()
+        .find(|(address, _, _)| address.parse::<Ipv4Addr>().ok() == Some(ip))
+        .context("missing CRI bridge address")?;
+    let prefix: u8 = prefix.parse().context("invalid CRI bridge prefix")?;
+    if !(16..=30).contains(&prefix) {
+        bail!("CRI bridge requires an IPv4 subnet between /16 and /30");
+    }
+    let gateway: Ipv4Addr = gateway.parse().context("invalid CRI bridge gateway")?;
+    let mask = u32::MAX << (32 - prefix);
+    let network = u32::from(ip) & mask;
+    let broadcast = network | !mask;
+    if u32::from(gateway) & mask != network
+        || u32::from(gateway) == network
+        || u32::from(gateway) == broadcast
+        || ip == gateway
+    {
+        bail!("invalid gateway for CRI bridge subnet");
+    }
+    Ok((gateway, prefix, network, mask))
 }
 
 fn read_packet<'a>(file: &mut File, buf: &'a mut [u8]) -> Result<Option<&'a [u8]>> {
@@ -173,7 +200,12 @@ mod tests {
             host: File::open("/dev/null").unwrap(),
             ip: Ipv4Addr::new(10, 88, 0, 2),
             mac: [2, 0, 10, 88, 0, 2],
+            gateway: Ipv4Addr::new(10, 88, 0, 1),
+            prefix: 16,
+            network: u32::from(Ipv4Addr::new(10, 88, 0, 0)),
+            mask: 0xffff_0000,
         };
+        let gateway = port.gateway;
         let frame = |mac, src, dst| {
             let mut frame = Vec::new();
             EthernetHeader {
@@ -198,17 +230,50 @@ mod tests {
             frame
         };
         assert_eq!(
-            port.destination(&frame(port.mac, port.ip, GATEWAY)),
+            port.destination(&frame(port.mac, port.ip, gateway)),
             Some(Destination::Bridge)
         );
         assert_eq!(
             port.destination(&frame(port.mac, port.ip, DEFAULT_DNS_IP)),
             Some(Destination::Usernet)
         );
-        assert_eq!(port.destination(&frame(port.mac, GATEWAY, port.ip)), None);
+        assert_eq!(port.destination(&frame(port.mac, gateway, port.ip)), None);
         assert_eq!(
-            port.destination(&frame(VIRTUAL_GATEWAY_MAC, port.ip, GATEWAY)),
+            port.destination(&frame(VIRTUAL_GATEWAY_MAC, port.ip, gateway)),
             None
         );
+    }
+
+    #[test]
+    fn bridge_uses_configured_subnet_and_rejects_bad_gateway() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("network_interfaces_v2.json");
+        fs::write(
+            &path,
+            r#"[["eth0",[["10.99.2.3","24","10.99.2.1"]],false]]"#,
+        )
+        .unwrap();
+        let ip = Ipv4Addr::new(10, 99, 2, 3);
+        let (gateway, prefix, network, mask) = bridge_subnet(home.path(), ip).unwrap();
+        let port = Port {
+            host: File::open("/dev/null").unwrap(),
+            ip,
+            mac: [2, 0, 10, 99, 2, 3],
+            gateway,
+            prefix,
+            network,
+            mask,
+        };
+        assert_eq!(port.route(Ipv4Addr::new(10, 99, 2, 7)), Destination::Bridge);
+        assert_eq!(
+            port.route(Ipv4Addr::new(10, 99, 3, 7)),
+            Destination::Usernet
+        );
+        fs::write(
+            &path,
+            r#"[["eth0",[["10.99.2.3","24","10.99.3.1"]],false]]"#,
+        )
+        .unwrap();
+        assert!(bridge_subnet(home.path(), ip).is_err());
     }
 }

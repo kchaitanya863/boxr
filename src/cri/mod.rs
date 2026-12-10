@@ -128,6 +128,7 @@ runtime_service! {
     container_status: ContainerStatusRequest => ContainerStatusResponse,
     update_container_resources: UpdateContainerResourcesRequest => UpdateContainerResourcesResponse,
     update_pod_sandbox_resources: UpdatePodSandboxResourcesRequest => UpdatePodSandboxResourcesResponse,
+    update_runtime_config: UpdateRuntimeConfigRequest => UpdateRuntimeConfigResponse,
     container_stats: ContainerStatsRequest => ContainerStatsResponse,
     list_container_stats: ListContainerStatsRequest => ListContainerStatsResponse,
     pod_sandbox_stats: PodSandboxStatsRequest => PodSandboxStatsResponse,
@@ -142,7 +143,6 @@ runtime_service! {
     list_pod_sandbox_metrics: ListPodSandboxMetricsRequest => ListPodSandboxMetricsResponse,
     }
     pending {
-    update_runtime_config: UpdateRuntimeConfigRequest => UpdateRuntimeConfigResponse,
     checkpoint_container: CheckpointContainerRequest => CheckpointContainerResponse,
     checkpoint_pod: CheckpointPodRequest => CheckpointPodResponse,
     restore_pod: RestorePodRequest => RestorePodResponse,

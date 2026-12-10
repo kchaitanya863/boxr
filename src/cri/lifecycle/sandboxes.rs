@@ -65,6 +65,32 @@ impl Lifecycle {
                 "invalid sandbox network namespace mode",
             ));
         }
+        let network_name = if host_network {
+            "host".to_string()
+        } else if let Some(network) = &state.pod_network {
+            let networks = crate::network::NetworkStore::primary_with_home_checked(&self.home)
+                .map_err(internal)?
+                .list_primary_checked()
+                .map_err(internal)?;
+            let selected = networks
+                .iter()
+                .find(|candidate| candidate.name == network.name)
+                .ok_or_else(|| Status::failed_precondition("configured CRI network is missing"))?;
+            if selected.subnet != network.subnet
+                || selected.gateway != network.gateway
+                || selected.driver != "bridge"
+                || selected.effective_subnets()
+                    != vec![(network.subnet.clone(), network.gateway.clone())]
+                || selected.labels.get("io.boxr.cri").map(String::as_str) != Some("true")
+            {
+                return Err(Status::failed_precondition(
+                    "configured CRI network does not match the pod CIDR",
+                ));
+            }
+            network.name.clone()
+        } else {
+            "podman".to_string()
+        };
         let host_tap_prefix = if host_network {
             None
         } else {
@@ -88,7 +114,7 @@ impl Lifecycle {
             pull: Some("never".into()),
             detach: true,
             name: Some(format!("cri-sandbox-{}", crate::new_container_id())),
-            network: if host_network { "host" } else { "podman" }.into(),
+            network: network_name,
             cgroups: Some("disabled".into()),
             systemd: Some("false".into()),
             no_healthcheck: true,

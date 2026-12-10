@@ -16,6 +16,7 @@ pub(super) mod events;
 mod exec;
 mod forward;
 mod metrics;
+mod network_config;
 mod options;
 mod pod_stats;
 mod pty;

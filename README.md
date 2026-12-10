@@ -522,6 +522,11 @@ pod metrics support filtered streaming where applicable, with one item per respo
 Container event streams report create, start, stop (including observed process exits),
 and deletion with sandbox and container status snapshots. Events are live-only;
 slow subscribers receive an error if their bounded queue overflows.
+Runtime network configuration selects a persistent IPv4 pod CIDR for new sandboxes;
+changing it requires existing networked sandboxes to be stopped. IPv6 and CIDRs
+overlapping existing or reserved Boxr networks or the usernet DNS address are
+rejected. The opt-in host TAP bridge supports prefixes /16 through /30 and must
+be provisioned for the selected subnet separately.
 Live updates support memory limits, CPU quota/period/shares, and permitted OOM
 adjustments, plus combined memory and swap limits. Pod resource updates apply supported
 limits to the pod cgroup and sandbox-overhead leaf; pod OOM score changes are rejected.

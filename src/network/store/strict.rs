@@ -12,7 +12,7 @@ impl NetworkStore {
         Ok(store)
     }
 
-    fn load_primary_checked(&self) -> Result<NetworkStoreData> {
+    pub(super) fn load_primary_checked(&self) -> Result<NetworkStoreData> {
         match fs::read(&self.index_file) {
             Ok(bytes) => serde_json::from_slice(&bytes).context("parsing primary network index"),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
