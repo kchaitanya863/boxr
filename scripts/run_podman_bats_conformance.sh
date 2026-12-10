@@ -109,8 +109,7 @@ if [[ "\${BOXR_TEST_EMBEDDED_USERNET:-}" == "1" ]]; then
 fi
 args=()
 prev=""
-for ((i=1; i<=\$#; i++)); do
-  arg="\${!i}"
+for arg in "\$@"; do
   if [[ -z "\$arg" && ( "\$prev" == "-f" || "\$prev" == "--format" ) ]]; then
     args+=("__EMPTY_FORMAT__")
   else
