@@ -89,9 +89,16 @@ macro_rules! runtime_service {
                 }
             )*
 
-            type GetContainerEventsStream = tokio_stream::Empty<Result<ContainerEventResponse, Status>>;
+            type GetContainerEventsStream = std::pin::Pin<Box<dyn futures_util::Stream<Item = Result<ContainerEventResponse, Status>> + Send + 'static>>;
             async fn get_container_events(&self, _: Request<GetEventsRequest>) -> Result<Response<Self::GetContainerEventsStream>, Status> {
-                Err(Status::unimplemented("container events are not implemented"))
+                #[cfg(target_os = "linux")]
+                {
+                    Ok(Response::new(self.lifecycle.container_events()))
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    Err(Status::unimplemented("container events require Linux"))
+                }
             }
             $(
                 type $associated = tokio_stream::Iter<std::vec::IntoIter<Result<$stream_response, Status>>>;
@@ -482,6 +489,8 @@ pub async fn serve_with_image_store(path: &Path, image_store: ImageStore) -> Res
         .with_context(|| format!("binding CRI socket {}", path.display()))?;
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
         .with_context(|| format!("setting CRI socket permissions {}", path.display()))?;
+    #[cfg(target_os = "linux")]
+    lifecycle::events::start(&lifecycle);
     Server::builder()
         .add_service(RuntimeServiceServer::new(Cri {
             images: Arc::clone(&images),

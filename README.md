@@ -519,6 +519,9 @@ storage usage. Pod stats report aggregate cgroup CPU/memory counters, running co
 stats, and network interface counters for live, non-host-network sandboxes; process
 and I/O usage are not yet reported. Sandboxes, containers, container and pod stats, and
 pod metrics support filtered streaming where applicable, with one item per response.
+Container event streams report create, start, stop (including observed process exits),
+and deletion with sandbox and container status snapshots. Events are live-only;
+slow subscribers receive an error if their bounded queue overflows.
 Live updates support memory limits, CPU quota/period/shares, and permitted OOM
 adjustments, plus combined memory and swap limits. Pod resource updates apply supported
 limits to the pod cgroup and sandbox-overhead leaf; pod OOM score changes are rejected.

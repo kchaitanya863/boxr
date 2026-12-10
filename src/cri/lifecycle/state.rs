@@ -105,6 +105,8 @@ pub(super) struct State {
     pub cgroup_roots: BTreeSet<PathBuf>,
     pub sandboxes: BTreeMap<String, Sandbox>,
     pub containers: BTreeMap<String, Container>,
+    #[serde(skip)]
+    pub event_stopped: BTreeSet<String>,
 }
 
 pub(super) struct Store {

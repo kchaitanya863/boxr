@@ -10,7 +10,9 @@ use tokio::sync::Mutex;
 use tonic::Status;
 
 mod cgroups;
+mod container_status;
 mod containers;
+pub(super) mod events;
 mod exec;
 mod forward;
 mod metrics;
@@ -32,6 +34,7 @@ pub(super) struct Lifecycle {
     store: Store,
     state: Mutex<State>,
     streaming: streaming::Registry,
+    events: events::EventHub,
 }
 
 impl Lifecycle {
@@ -55,6 +58,13 @@ impl Lifecycle {
         }) {
             container.process = recover_process(&home, &container.id, &container.cgroup)?;
         }
+        state.event_stopped.extend(
+            state
+                .containers
+                .values()
+                .filter(|container| container.exit_code.is_some())
+                .map(|container| container.id.clone()),
+        );
         exec::cleanup_pending(&state)?;
         store.save(&state)?;
         Ok(Self {
@@ -63,6 +73,7 @@ impl Lifecycle {
             store,
             state: Mutex::new(state),
             streaming: streaming::Registry::default(),
+            events: events::EventHub::new(),
         })
     }
 }

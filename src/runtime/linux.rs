@@ -579,8 +579,28 @@ fn bind_mount_destinations(spec: &Spec, mounts: &[MountSpec]) -> Vec<String> {
 /// Create a missing workdir when it is an ancestor of a bind mount (Podman BATS 030-run).
 fn write_container_exit_code(bundle_path: &Path, status: i32) {
     let stored = if status == 255 { -1 } else { status };
-    let _ = fs::write(bundle_path.join("boxr-exitcode"), stored.to_string());
+    if let Err(error) = publish_container_exit_code(bundle_path, stored) {
+        report_exit_publish_error(bundle_path, &error);
+    }
     let _ = fs::remove_file(bundle_path.join("container.pid"));
+}
+
+fn report_exit_publish_error(bundle_path: &Path, error: &anyhow::Error) {
+    let removed = error
+        .downcast_ref::<std::io::Error>()
+        .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+        && !bundle_path.exists();
+    if !removed {
+        eprintln!("failed to publish container exit status: {error:#}");
+    }
+}
+
+fn publish_container_exit_code(bundle_path: &Path, status: i32) -> Result<()> {
+    let mut file = tempfile::NamedTempFile::new_in(bundle_path)?;
+    write!(file, "{status}")?;
+    file.persist(bundle_path.join("boxr-exitcode"))
+        .map_err(|error| error.error)?;
+    Ok(())
 }
 
 fn process_alive(pid: i32) -> bool {
@@ -1565,7 +1585,9 @@ pub fn run_conmon_supervisor(args: &[String]) -> Result<i32> {
                     exit_code = parsed_ec;
                 }
             }
-            let _ = fs::write(bundle_path.join("boxr-exitcode"), exit_code.to_string());
+            if let Err(error) = publish_container_exit_code(bundle_path, exit_code) {
+                report_exit_publish_error(bundle_path, &error);
+            }
             let mut systemd_stop_ok = false;
             if let Ok(spec_str) = fs::read_to_string(bundle_path.join("config.json")) {
                 if let Ok(spec) = serde_json::from_str::<Spec>(&spec_str) {
@@ -1587,7 +1609,9 @@ pub fn run_conmon_supervisor(args: &[String]) -> Result<i32> {
                 if let Ok(svc_ec) = fs::read_to_string(bundle_path.join("service-exitcode")) {
                     if let Ok(parsed_ec) = svc_ec.trim().parse::<i32>() {
                         exit_code = parsed_ec;
-                        let _ = fs::write(bundle_path.join("boxr-exitcode"), exit_code.to_string());
+                        if let Err(error) = publish_container_exit_code(bundle_path, exit_code) {
+                            report_exit_publish_error(bundle_path, &error);
+                        }
                     }
                 }
                 let _ = fs::remove_file(bundle_path.join("conmon.pid"));

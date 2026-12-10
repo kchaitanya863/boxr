@@ -302,38 +302,8 @@ impl Lifecycle {
             .sandboxes
             .get(&request.pod_sandbox_id)
             .ok_or_else(|| Status::not_found("sandbox not found"))?;
-        let config = sandbox.config().map_err(internal)?;
-        let ready = sandbox_ready(sandbox).map_err(internal)?;
-        let options = config
-            .linux
-            .as_ref()
-            .and_then(|linux| linux.security_context.as_ref())
-            .and_then(|security| security.namespace_options.clone());
         Ok(PodSandboxStatusResponse {
-            status: Some(PodSandboxStatus {
-                id: sandbox.id.clone(),
-                metadata: config.metadata,
-                state: if ready {
-                    PodSandboxState::SandboxReady
-                } else {
-                    PodSandboxState::SandboxNotready
-                } as i32,
-                created_at: sandbox.created_at,
-                network: Some(PodSandboxNetworkStatus {
-                    ip: if ready {
-                        sandbox.ip.clone()
-                    } else {
-                        String::new()
-                    },
-                    ..Default::default()
-                }),
-                linux: Some(LinuxPodSandboxStatus {
-                    namespaces: Some(Namespace { options }),
-                }),
-                labels: config.labels,
-                annotations: config.annotations,
-                ..Default::default()
-            }),
+            status: Some(sandbox_status(sandbox).map_err(internal)?),
             ..Default::default()
         })
     }
@@ -384,4 +354,38 @@ pub(super) fn sandbox_ready(sandbox: &Sandbox) -> Result<bool> {
         Some(process) if !sandbox.stopped => process.running(),
         _ => Ok(false),
     }
+}
+
+pub(super) fn sandbox_status(sandbox: &Sandbox) -> Result<PodSandboxStatus> {
+    let config = sandbox.config()?;
+    let ready = sandbox_ready(sandbox)?;
+    let options = config
+        .linux
+        .as_ref()
+        .and_then(|linux| linux.security_context.as_ref())
+        .and_then(|security| security.namespace_options.clone());
+    Ok(PodSandboxStatus {
+        id: sandbox.id.clone(),
+        metadata: config.metadata,
+        state: if ready {
+            PodSandboxState::SandboxReady
+        } else {
+            PodSandboxState::SandboxNotready
+        } as i32,
+        created_at: sandbox.created_at,
+        network: Some(PodSandboxNetworkStatus {
+            ip: if ready {
+                sandbox.ip.clone()
+            } else {
+                String::new()
+            },
+            ..Default::default()
+        }),
+        linux: Some(LinuxPodSandboxStatus {
+            namespaces: Some(Namespace { options }),
+        }),
+        labels: config.labels,
+        annotations: config.annotations,
+        ..Default::default()
+    })
 }
