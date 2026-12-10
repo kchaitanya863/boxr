@@ -2982,7 +2982,16 @@ pub fn run_trampoline(args: &[String]) -> Result<i32> {
                                     ]);
                                 }
                             }
-                            if let Some((_, ips, ipam_none)) = net_ifaces_v2.first() {
+                            let single_bridge_address =
+                                net_ifaces_v2.first().is_some_and(|(_, ips, ipam_none)| {
+                                    !ipam_none
+                                        && ips.len() == 1
+                                        && ips[0].0 != "10.0.2.15"
+                                        && !ips[0].0.contains(':')
+                                });
+                            if let (Some(port), true) = (&bridge_port, single_bridge_address) {
+                                port.configure(primary_ifname)?;
+                            } else if let Some((_, ips, ipam_none)) = net_ifaces_v2.first() {
                                 run_ip_userns(&["link", "set", "lo", "up"]);
                                 if *ipam_none {
                                     run_ip_userns(&["link", "set", primary_ifname, "up"]);
@@ -3120,7 +3129,7 @@ pub fn run_trampoline(args: &[String]) -> Result<i32> {
                                     _extra_tap_files.push(tf);
                                 }
                             }
-                            if let Some(port) = &bridge_port {
+                            if let (Some(port), false) = (&bridge_port, single_bridge_address) {
                                 port.configure(primary_ifname)?;
                             }
                             // Fork background TAP engine worker before unsharing PID namespace

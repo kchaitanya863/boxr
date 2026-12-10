@@ -2,9 +2,11 @@
 
 use anyhow::{Result, ensure};
 use boxr::cri::v1::{
+    ContainerConfig, ContainerMetadata, CreateContainerRequest, ExecSyncRequest, ImageSpec,
     NetworkConfig, PodSandboxConfig, PodSandboxMetadata, PodSandboxStatusRequest,
-    RemovePodSandboxRequest, RunPodSandboxRequest, RuntimeConfig, StopPodSandboxRequest,
-    UpdateRuntimeConfigRequest, runtime_service_client::RuntimeServiceClient,
+    RemoveContainerRequest, RemovePodSandboxRequest, RunPodSandboxRequest, RuntimeConfig,
+    StartContainerRequest, StopContainerRequest, StopPodSandboxRequest, UpdateRuntimeConfigRequest,
+    runtime_service_client::RuntimeServiceClient,
 };
 use hyper_util::rt::TokioIo;
 use tokio::net::UnixStream;
@@ -61,7 +63,7 @@ async fn configured_cidr_controls_real_pod_allocation() -> Result<()> {
     };
     let id = client
         .run_pod_sandbox(RunPodSandboxRequest {
-            config: Some(pod),
+            config: Some(pod.clone()),
             ..Default::default()
         })
         .await?
@@ -89,6 +91,73 @@ async fn configured_cidr_controls_real_pod_allocation() -> Result<()> {
             .success(),
         "host cannot reach pod at {ip}"
     );
+    let container = client
+        .create_container(CreateContainerRequest {
+            pod_sandbox_id: id.clone(),
+            sandbox_config: Some(pod),
+            config: Some(ContainerConfig {
+                metadata: Some(ContainerMetadata {
+                    name: "network-check".into(),
+                    ..Default::default()
+                }),
+                image: Some(ImageSpec {
+                    image: "docker.io/library/busybox:1.37.0".into(),
+                    ..Default::default()
+                }),
+                command: ["/bin/sleep", "60"].map(str::to_owned).into(),
+                ..Default::default()
+            }),
+        })
+        .await?
+        .into_inner()
+        .container_id;
+    client
+        .start_container(StartContainerRequest {
+            container_id: container.clone(),
+        })
+        .await?;
+    let octets = ip.parse::<std::net::Ipv4Addr>()?.octets();
+    for (command, expected) in [
+        (
+            "ip -4 addr show dev eth0",
+            format!("inet {ip}/16 brd 10.99.255.255"),
+        ),
+        (
+            "ip link show dev eth0",
+            format!(
+                "02:00:{:02x}:{:02x}:{:02x}:{:02x}",
+                octets[0], octets[1], octets[2], octets[3]
+            ),
+        ),
+        ("ip route", "default via 10.99.0.1".into()),
+        ("ip link show dev lo", "<LOOPBACK,UP".into()),
+    ] {
+        let output = client
+            .exec_sync(ExecSyncRequest {
+                container_id: container.clone(),
+                cmd: ["/bin/sh", "-c", command].map(str::to_owned).into(),
+                timeout: 10,
+            })
+            .await?
+            .into_inner();
+        ensure!(
+            output.exit_code == 0 && String::from_utf8_lossy(&output.stdout).contains(&expected),
+            "{command} failed or missing {expected}: stdout={} stderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    client
+        .stop_container(StopContainerRequest {
+            container_id: container.clone(),
+            timeout: 0,
+        })
+        .await?;
+    client
+        .remove_container(RemoveContainerRequest {
+            container_id: container,
+        })
+        .await?;
     assert_eq!(
         client
             .update_runtime_config(update("10.100.0.0/16"))

@@ -55,17 +55,53 @@ impl Port {
     }
 
     pub(crate) fn configure(&self, interface: &str) -> Result<()> {
+        self.configure_with(interface, Path::new("ip"))
+    }
+
+    fn configure_with(&self, interface: &str, ip: &Path) -> Result<()> {
         let mac = self.mac.map(|byte| format!("{byte:02x}")).join(":");
         let cidr = format!("{}/{}", self.ip, self.prefix);
         let gateway = self.gateway.to_string();
-        for args in [
+        let commands = [
             &["link", "set", "lo", "up"][..],
             &["link", "set", interface, "address", &mac],
-            &["addr", "replace", &cidr, "dev", interface],
+            &["addr", "replace", &cidr, "brd", "+", "dev", interface],
             &["link", "set", interface, "up"],
             &["route", "replace", "default", "via", &gateway],
-        ] {
-            let status = std::process::Command::new("ip").args(args).status()?;
+        ];
+        let safe_for_batch = !interface.is_empty()
+            && interface
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte));
+        let supports_batch = safe_for_batch
+            && std::process::Command::new(ip)
+                .args(["-batch", "-"])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .context("checking ip batch support")?
+                .success();
+        if supports_batch {
+            let mut child = std::process::Command::new(ip)
+                .args(["-batch", "-"])
+                .stdin(std::process::Stdio::piped())
+                .spawn()
+                .context("starting CRI bridge interface configuration")?;
+            let mut input = child.stdin.take().context("missing ip batch stdin")?;
+            let write_result = commands
+                .iter()
+                .try_for_each(|args| writeln!(input, "{}", args.join(" ")));
+            drop(input);
+            let status = child.wait().context("waiting for ip batch")?;
+            write_result.context("writing CRI bridge interface configuration")?;
+            if !status.success() {
+                bail!("configuring CRI bridge interface: ip batch: {status}");
+            }
+            return Ok(());
+        }
+        for args in commands {
+            let status = std::process::Command::new(ip).args(args).status()?;
             if !status.success() {
                 bail!(
                     "configuring CRI bridge interface: ip {}: {status}",
@@ -193,6 +229,68 @@ fn write_packet(file: &mut File, frame: &[u8]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn test_port() -> Port {
+        Port {
+            host: File::open("/dev/null").unwrap(),
+            ip: Ipv4Addr::new(10, 99, 2, 3),
+            mac: [2, 0, 10, 99, 2, 3],
+            gateway: Ipv4Addr::new(10, 99, 2, 1),
+            prefix: 24,
+            network: u32::from(Ipv4Addr::new(10, 99, 2, 0)),
+            mask: 0xffff_ff00,
+        }
+    }
+
+    fn fake_ip(path: &Path, probe_status: u8, batch_status: u8) {
+        fs::write(
+            path,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$0.log\"\n\
+                 if [ \"$1\" = '-batch' ]; then\n\
+                   if [ -p /dev/stdin ]; then cat >> \"$0.log\"; exit {batch_status}; fi\n\
+                   exit {probe_status}\n\
+                 fi\n"
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    #[test]
+    fn bridge_configuration_batches_or_falls_back() {
+        for probe_status in [0, 1] {
+            let dir = tempfile::tempdir().unwrap();
+            let ip = dir.path().join("ip");
+            fake_ip(&ip, probe_status, 0);
+            test_port().configure_with("eth0", &ip).unwrap();
+            let calls = fs::read_to_string(dir.path().join("ip.log")).unwrap();
+            assert_eq!(
+                calls.matches("-batch -").count(),
+                if probe_status == 0 { 2 } else { 1 }
+            );
+            assert!(calls.contains("addr replace 10.99.2.3/24 brd + dev eth0"));
+            assert!(calls.contains("route replace default via 10.99.2.1"));
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let ip = dir.path().join("ip");
+        fake_ip(&ip, 0, 0);
+        test_port().configure_with("eth 0", &ip).unwrap();
+        let calls = fs::read_to_string(dir.path().join("ip.log")).unwrap();
+        assert!(!calls.contains("-batch"));
+        assert!(calls.contains("link set eth 0 address"));
+    }
+
+    #[test]
+    fn bridge_configuration_reports_batch_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let ip = dir.path().join("ip");
+        fake_ip(&ip, 0, 42);
+        let error = test_port().configure_with("eth0", &ip).unwrap_err();
+        assert!(error.to_string().contains("ip batch"));
+    }
 
     #[test]
     fn only_leased_identity_can_send_to_bridge_or_usernet() {
