@@ -74,6 +74,9 @@ where
 
 /// Returns path to the boxr binary under `target/{debug|release}/`.
 pub fn boxr_bin() -> PathBuf {
+    if let Some(path) = std::env::var_os("BOXR_CI_BINARY") {
+        return PathBuf::from(path);
+    }
     let mut path = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     path.push("target");
     path.push(if cfg!(debug_assertions) {

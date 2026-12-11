@@ -41,6 +41,8 @@ Options:
   -j, --junit <file>      Write JUnit XML results
   --include-stress        Run stress tests (slow/flaky)
   --no-rust               Skip cargo test blackbox_* at end
+                          Set BOXR_QA_NETWORK_TEST_BIN to run the Podman
+                          network check with a prebuilt test executable.
   -h, --help              Show help
 
 Examples:
@@ -463,7 +465,11 @@ if section_enabled podman; then
         skip_step "K5 quadlet" "fixture missing"
     fi
     if [[ "${BOXR_TEST_EMBEDDED_USERNET:-}" == "1" && "$(uname -s)" == "Linux" ]]; then
-        test_step "K6 embedded usernet gateway" run_cargo_tests --test network_integration_matrix_test test_matrix_embedded_usernet_resolv -- --exact --test-threads=1
+        if [[ -n "${BOXR_QA_NETWORK_TEST_BIN:-}" ]]; then
+            test_step "K6 embedded usernet gateway" run_cmd "$BOXR_QA_NETWORK_TEST_BIN" test_matrix_embedded_usernet_resolv --exact --test-threads=1
+        else
+            test_step "K6 embedded usernet gateway" run_cargo_tests --test network_integration_matrix_test test_matrix_embedded_usernet_resolv -- --exact --test-threads=1
+        fi
     fi
     test_step "K7 image exists" image_exists
     SPEC_C="bb-spec-$(rand_id)"

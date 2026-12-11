@@ -216,6 +216,7 @@ pub fn podman_subcommand_index(argv: &[String]) -> usize {
         "diff",
         "rename",
         "daemon",
+        "cri",
         "builder",
         "completion",
         "alias",

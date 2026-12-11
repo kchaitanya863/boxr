@@ -985,33 +985,29 @@ function assert() {
         *)   die "Internal error: too many arguments to 'assert'" ;;
     esac
 
-    # Comparisons.
-    # Special case: there is no !~ operator, so fake it via '! x =~ y'
-    local not=
-    local actual_op="$operator"
-    if [[ $operator == '!~' ]]; then
-        not='!'
-        actual_op='=~'
-    fi
-    if [[ $operator == '=' || $operator == '==' ]]; then
-        # Special case: we can't use '=' or '==' inside [[ ... ]] because
-        # the right-hand side is treated as a pattern... and '[xy]' will
-        # not compare literally. There seems to be no way to turn that off.
-        if [ "$actual_string" = "$expect_string" ]; then
-            return
-        fi
-    elif [[ $operator == '!=' ]]; then
-        # Same special case as above
-        if [ "$actual_string" != "$expect_string" ]; then
-            return
-        fi
-    else
-        if eval "[[ $not \$actual_string $actual_op \$expect_string ]]"; then
-            return
-        elif [ $? -gt 1 ]; then
-            die "Internal error: could not process 'actual' $operator 'expect'"
-        fi
-    fi
+    local comparison_status=0
+    case "$operator" in
+        '='|'==') [[ $actual_string == "$expect_string" ]] || comparison_status=$? ;;
+        '!=')     [[ $actual_string != "$expect_string" ]] || comparison_status=$? ;;
+        '=~'|'!~')
+            [[ $actual_string =~ $expect_string ]] || comparison_status=$?
+            if [[ $operator == '!~' && $comparison_status -le 1 ]]; then
+                comparison_status=$((1 - comparison_status))
+            fi
+            ;;
+        -eq|-ne|-lt|-le|-gt|-ge|-nt|-ot|-ef)
+            [ "$actual_string" "$operator" "$expect_string" ] || comparison_status=$?
+            ;;
+        '<') [[ $actual_string < $expect_string ]] || comparison_status=$? ;;
+        '>') [[ $actual_string > $expect_string ]] || comparison_status=$? ;;
+        *) comparison_status=2 ;;
+    esac
+    case "$comparison_status" in
+        0) return 0 ;;
+        1) ;;
+        *) die "Internal error: could not process 'actual' $operator 'expect'"
+           return 2 ;;
+    esac
 
     # Test has failed. Get a descriptive test name.
     if [ -z "$testname" ]; then

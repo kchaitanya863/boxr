@@ -12,15 +12,17 @@ Releases are fully automatic. Merging a PR to `main` is the only trigger you nee
 2. The `test` job (`Test & Lint (macOS Self-Hosted)` — legacy check name) runs on
    **GitHub-hosted Ubuntu** with rootless deps (`uidmap`, `passt`): `cargo fmt --check`,
    clippy, the full test suite, Podman parity audit/blackbox, and shell black-box QA.
-3. If tests pass, the `bump-and-tag` job (`Bump Version & Create Git Tag`) runs:
+3. If `test` and `multiplatform-test` pass, the `bump-and-tag` job
+   (`Bump Version & Create Git Tag`) runs:
    - Checks out `main` with full history.
    - Computes the next version: takes the highest existing `v*` tag and increments
      the patch number.
    - Updates `version = ` in `Cargo.toml`, commits
      `chore(release): bump version to vX.Y.Z [skip ci]`, pushes to `main`,
      creates the annotated tag `vX.Y.Z`, and pushes the tag.
-   - The `[skip ci]` in the commit message keeps the bump commit from re-triggering
-     the pipeline; the tag push is what triggers the release jobs.
+   - The `[skip ci]` in the commit message keeps the bump commit from starting
+     another release. The job passes the new tag to the release jobs in the
+     original `main` push run; pushing the tag does not trigger a workflow.
 4. The `release` job (`Build & Publish Release`) builds binaries for macOS
    (arm64, x86_64), Linux musl (arm64, x86_64), and Windows (x86_64), packages the
    tarballs/zips plus `.deb`/`.rpm` packages, and publishes the GitHub release
@@ -67,9 +69,8 @@ machine logged in as the repo owner:
     gh auth token | gh secret set RELEASE_TOKEN --repo kchaitanya863/boxr
 
 Then verify: the next push to `main` should show a green
-`Bump Version & Create Git Tag` run followed by a new release. You can also
-trigger the workflow manually from the Actions tab (the workflow has
-`workflow_dispatch`).
+`Bump Version & Create Git Tag` run followed by a new release. A manual workflow
+dispatch runs checks but does not publish a release.
 
 To switch to a scoped fine-grained PAT later instead, generate one (GitHub
 Settings > Developer settings > Fine-grained tokens: name `boxr-release`,
@@ -90,19 +91,12 @@ value. Note the expiry date at the bottom of this file and rotate it yearly.
 - From the outside, the symptom is: merges to `main` stop producing new releases.
   The `Test & Lint` job stays green while `Bump Version & Create Git Tag` fails.
 
-## Manual fallback
+## Recovering a failed release
 
-If the automation cannot push (for example, the token expired and no replacement
-is ready yet), cut the release by hand. The repo owner is a bypass actor on
-`main`, so pushing directly works:
-
-1. `git checkout main && git pull`
-2. Compute the next version: take the highest `v*` tag and increment the patch
-   number. Update `version = ` in `Cargo.toml` to match.
-3. `git commit -am "chore(release): bump version to vX.Y.Z [skip ci]" && git push origin main`
-4. `git tag -a vX.Y.Z -m "Release vX.Y.Z" && git push origin vX.Y.Z`
-5. The tag push triggers the `release` and `update-brew-tap` jobs automatically.
-   Watch the Actions run to confirm the GitHub release and the formula update.
+Correct the failure, then resume the automated `main` push workflow. If the
+release or tap update failed after the tag was published, rerun the failed jobs
+in the original workflow run so they reuse its tag. A manual tag push does not
+run the build, publish, or tap update jobs.
 
 ---
 

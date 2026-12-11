@@ -46,6 +46,11 @@ cargo test --test blackbox_stress_test -- --ignored --test-threads=1
 | `--include-stress` | Run stress section |
 | `--no-rust` | Skip `cargo test blackbox_*` at end |
 
+When running a Mac-built Linux test executable on a Linux host, set
+`BOXR_QA_NETWORK_TEST_BIN` to the prebuilt `network_integration_matrix_test`
+executable and `BOXR_CI_BINARY` to the matching Boxr binary. The Podman QA
+section still runs its embedded usernet gateway case, without invoking Cargo.
+
 Examples:
 
 ```bash

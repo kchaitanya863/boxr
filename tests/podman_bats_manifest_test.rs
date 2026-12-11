@@ -87,6 +87,34 @@ fn vendored_upstream_includes_helpers_bash() {
 }
 
 #[test]
+#[cfg(target_os = "linux")]
+fn vendored_assertion_distinguishes_invalid_operators_from_mismatches() {
+    let helpers = repo_root().join("tests/podman_bats/upstream/helpers.bash");
+    let result = std::process::Command::new("bash")
+        .args([
+            "-c",
+            r#"
+source "$1" || exit 1
+assert 'a * b' == 'a * b' || exit 1
+assert 'a * b' '!=' 'a ? b' || exit 1
+assert 'a b' '=~' '^a[[:space:]]b$' || exit 1
+assert 'a b' '!~' '^c' || exit 1
+assert 'a b' '==' 'a *'
+[[ $? == 1 ]] || exit 1
+for operator in '=~' '!~' 'invalid'; do
+    diagnostic=$(assert 'a b' "$operator" '[' 2>&1)
+    [[ $? == 2 && $diagnostic == *'Internal error: could not process'* ]] || exit 1
+done
+"#,
+            "bash",
+        ])
+        .arg(helpers)
+        .output()
+        .expect("run vendored Bash assertions");
+    assert!(result.status.success(), "{result:?}");
+}
+
+#[test]
 fn curated_e2e_manifest_contains_31_suites() {
     let e2e_manifest = repo_root().join("tests/podman_bats/e2e_manifest.txt");
     let raw = fs::read_to_string(&e2e_manifest).expect("e2e_manifest.txt");
