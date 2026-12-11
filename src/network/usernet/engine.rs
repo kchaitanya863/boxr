@@ -1,4 +1,5 @@
 use super::packets::*;
+use super::tcp::{self, ACK, RST, SYN, TcpFlow};
 use crate::network::PortMapping;
 use anyhow::{Context, Result, anyhow};
 use std::collections::HashMap;
@@ -11,22 +12,11 @@ use std::sync::atomic::AtomicBool;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct TcpFlowKey {
+    src_ip: Ipv4Addr,
     src_port: u16,
     dst_ip: Ipv4Addr,
     dst_port: u16,
 }
-
-struct TcpFlowState {
-    relay: super::relay::RelayStream,
-    /// Next sequence number we send toward the container.
-    host_seq: u32,
-}
-
-const TCP_FLAG_FIN: u16 = 0x01;
-const TCP_FLAG_SYN: u16 = 0x02;
-const TCP_FLAG_RST: u16 = 0x04;
-const TCP_FLAG_PSH: u16 = 0x08;
-const TCP_FLAG_ACK: u16 = 0x10;
 
 pub struct UserNetEngine {
     pub container_ip: Ipv4Addr,
@@ -37,7 +27,7 @@ pub struct UserNetEngine {
     #[allow(dead_code)]
     bundle_path: Option<PathBuf>,
     host_netns: Option<File>,
-    tcp_flows: Mutex<HashMap<TcpFlowKey, TcpFlowState>>,
+    tcp_flows: Mutex<HashMap<TcpFlowKey, TcpFlow>>,
 }
 
 impl UserNetEngine {
@@ -76,6 +66,7 @@ impl UserNetEngine {
 
     fn tcp_flow_key(tcp: &TcpHeader, ip: &Ipv4Header) -> TcpFlowKey {
         TcpFlowKey {
+            src_ip: ip.src_ip,
             src_port: tcp.src_port,
             dst_ip: ip.dst_ip,
             dst_port: tcp.dst_port,
@@ -85,13 +76,17 @@ impl UserNetEngine {
     fn build_tcp_reply(
         eth: &EthernetHeader,
         ip: &Ipv4Header,
-        reply_tcp: TcpHeader,
+        mut reply_tcp: TcpHeader,
         payload: &[u8],
     ) -> Vec<u8> {
+        let syn = reply_tcp.flags & SYN != 0;
+        if syn {
+            reply_tcp.data_offset = 24;
+        }
         let reply_ip = Ipv4Header {
             ihl: 5,
             tos: 0,
-            total_length: (20 + 20 + payload.len()) as u16,
+            total_length: (20 + usize::from(reply_tcp.data_offset) + payload.len()) as u16,
             id: ip.id.wrapping_add(1),
             flags_and_frag: 0x4000,
             ttl: 64,
@@ -109,6 +104,10 @@ impl UserNetEngine {
 
         let mut tcp_bytes = Vec::with_capacity(20 + payload.len());
         reply_tcp.write_to(&mut tcp_bytes);
+        if syn {
+            tcp_bytes.extend_from_slice(&[2, 4]);
+            tcp_bytes.extend_from_slice(&(tcp::TAP_MSS as u16).to_be_bytes());
+        }
         tcp_bytes.extend_from_slice(payload);
 
         let csum =
@@ -174,144 +173,144 @@ impl UserNetEngine {
 
     fn handle_tcp(&self, eth: &EthernetHeader, ip: &Ipv4Header, payload: &[u8]) -> Option<Vec<u8>> {
         let (tcp, tcp_data) = TcpHeader::parse(payload)?;
-        let outbound = self.is_outbound_ipv4(ip);
-        let flow = Self::tcp_flow_key(&tcp, ip);
-
-        // Outbound SYN (no ACK): dial from host network namespace and track the socket.
-        let is_syn = (tcp.flags & TCP_FLAG_SYN) != 0 && (tcp.flags & TCP_FLAG_ACK) == 0;
-        if outbound && is_syn && tcp_data.is_empty() {
-            let bundle = self.bundle_path.as_deref();
-            let connected =
-                bundle.and_then(|b| super::relay::dial_via_relay(b, ip.dst_ip, tcp.dst_port).ok());
-            match connected {
-                Some(relay) => {
-                    let host_seq = 1000u32;
-                    if let Ok(mut guard) = self.tcp_flows.lock() {
-                        guard.insert(
-                            flow,
-                            TcpFlowState {
-                                relay,
-                                host_seq: host_seq + 1,
-                            },
-                        );
-                    }
-                    let reply_tcp = TcpHeader {
-                        src_port: tcp.dst_port,
-                        dst_port: tcp.src_port,
-                        seq_num: host_seq,
-                        ack_num: tcp.seq_num.wrapping_add(1),
-                        data_offset: 20,
-                        flags: TCP_FLAG_SYN | TCP_FLAG_ACK,
-                        window_size: 65535,
-                        checksum: 0,
-                        urgent_ptr: 0,
-                    };
-                    Self::tcp_debug(&format!(
-                        "syn-ack {}:{} -> container port {}",
-                        ip.dst_ip, tcp.dst_port, tcp.src_port
-                    ));
-                    return Some(Self::build_tcp_reply(eth, ip, reply_tcp, &[]));
-                }
-                None => {
-                    Self::tcp_debug(&format!(
-                        "syn relay dial failed {}:{}",
-                        ip.dst_ip, tcp.dst_port
-                    ));
-                    return None;
-                }
-            }
-        }
-
-        // FIN: tear down tracked flow
-        if outbound && (tcp.flags & TCP_FLAG_FIN) != 0 {
-            if let Ok(mut guard) = self.tcp_flows.lock() {
-                guard.remove(&flow);
-            }
-            let reply_tcp = TcpHeader {
-                src_port: tcp.dst_port,
-                dst_port: tcp.src_port,
-                seq_num: tcp.ack_num,
-                ack_num: tcp.seq_num.wrapping_add(1),
-                data_offset: 20,
-                flags: 0x11,
-                window_size: 65535,
-                checksum: 0,
-                urgent_ptr: 0,
-            };
-            return Some(Self::build_tcp_reply(eth, ip, reply_tcp, &[]));
-        }
-
-        // Payload on established outbound flow (or late connect for unit tests)
-        if outbound && !tcp_data.is_empty() {
-            let mut guard = self.tcp_flows.lock().ok()?;
-            if !guard.contains_key(&flow) {
-                if let Some(b) = self.bundle_path.as_deref() {
-                    if let Ok(relay) = super::relay::dial_via_relay(b, ip.dst_ip, tcp.dst_port) {
-                        guard.insert(
-                            flow,
-                            TcpFlowState {
-                                relay,
-                                host_seq: 1001,
-                            },
-                        );
-                    }
-                }
-            }
-            if let Some(flow_state) = guard.get_mut(&flow) {
-                if let Ok(response_data) =
-                    super::relay::relay_exchange(&mut flow_state.relay, tcp_data)
-                {
-                    if !response_data.is_empty() {
-                        let n = response_data.len();
-                        let reply_tcp = TcpHeader {
-                            src_port: tcp.dst_port,
-                            dst_port: tcp.src_port,
-                            seq_num: flow_state.host_seq,
-                            ack_num: tcp.seq_num.wrapping_add(tcp_data.len() as u32),
-                            data_offset: 20,
-                            flags: TCP_FLAG_PSH | TCP_FLAG_ACK,
-                            window_size: 65535,
-                            checksum: 0,
-                            urgent_ptr: 0,
-                        };
-                        flow_state.host_seq = flow_state.host_seq.wrapping_add(n as u32);
-                        return Some(Self::build_tcp_reply(eth, ip, reply_tcp, &response_data));
-                    } else {
-                        let reply_tcp = TcpHeader {
-                            src_port: tcp.dst_port,
-                            dst_port: tcp.src_port,
-                            seq_num: flow_state.host_seq,
-                            ack_num: tcp.seq_num.wrapping_add(tcp_data.len() as u32),
-                            data_offset: 20,
-                            flags: TCP_FLAG_ACK,
-                            window_size: 65535,
-                            checksum: 0,
-                            urgent_ptr: 0,
-                        };
-                        return Some(Self::build_tcp_reply(eth, ip, reply_tcp, &[]));
-                    }
-                }
-            }
+        let key = Self::tcp_flow_key(&tcp, ip);
+        let mut flows = self.tcp_flows.lock().ok()?;
+        if tcp.flags & RST != 0 {
+            flows.remove(&key);
             return None;
         }
-
-        // Legacy SYN-ACK for non-outbound probes (unit tests)
-        if is_syn {
-            let reply_tcp = TcpHeader {
-                src_port: tcp.dst_port,
-                dst_port: tcp.src_port,
-                seq_num: 1000,
-                ack_num: tcp.seq_num.wrapping_add(1),
-                data_offset: 20,
-                flags: 0x12,
-                window_size: 65535,
-                checksum: 0,
-                urgent_ptr: 0,
-            };
-            return Some(Self::build_tcp_reply(eth, ip, reply_tcp, &[]));
+        if tcp.flags & (SYN | ACK) == SYN && tcp_data.is_empty() {
+            if self.is_outbound_ipv4(ip) {
+                if !flows.get(&key).is_some_and(|flow| flow.syn == tcp.seq_num) {
+                    let bundle = self.bundle_path.as_deref()?;
+                    let relay = match super::relay::dial_via_relay(bundle, ip.dst_ip, tcp.dst_port)
+                    {
+                        Ok(relay) => relay,
+                        Err(error) => {
+                            Self::tcp_debug(&format!("{error:#}"));
+                            return None;
+                        }
+                    };
+                    let mss = tcp::receive_mss(&payload[..usize::from(tcp.data_offset)]);
+                    flows.insert(
+                        key,
+                        TcpFlow::new(relay, eth.clone(), ip.clone(), tcp.seq_num, mss),
+                    );
+                }
+            }
+            return Some(Self::tcp_reply(
+                eth,
+                ip,
+                key,
+                1000,
+                tcp.seq_num.wrapping_add(1),
+                SYN | ACK,
+                &[],
+            ));
         }
 
-        None
+        let flow = flows.get_mut(&key)?;
+        let ack = match flow.receive(&tcp, tcp_data) {
+            Ok(ack) => ack,
+            Err(error) => {
+                Self::tcp_debug(&format!("{error:#}"));
+                let reply = Self::tcp_reply(
+                    eth,
+                    ip,
+                    key,
+                    flow.host_next,
+                    flow.guest_next,
+                    RST | ACK,
+                    &[],
+                );
+                flows.remove(&key);
+                return Some(reply);
+            }
+        };
+        let reply = if ack {
+            Some(Self::tcp_reply(
+                eth,
+                ip,
+                key,
+                flow.host_next,
+                flow.guest_next,
+                ACK,
+                &[],
+            ))
+        } else {
+            None
+        };
+        if flow.closed() {
+            flows.remove(&key);
+        }
+        reply
+    }
+
+    fn tcp_reply(
+        eth: &EthernetHeader,
+        ip: &Ipv4Header,
+        key: TcpFlowKey,
+        seq_num: u32,
+        ack_num: u32,
+        flags: u16,
+        data: &[u8],
+    ) -> Vec<u8> {
+        Self::build_tcp_reply(
+            eth,
+            ip,
+            TcpHeader {
+                src_port: key.dst_port,
+                dst_port: key.src_port,
+                seq_num,
+                ack_num,
+                data_offset: 20,
+                flags,
+                window_size: u16::MAX,
+                checksum: 0,
+                urgent_ptr: 0,
+            },
+            data,
+        )
+    }
+
+    pub(super) fn poll_tcp_replies(&self) -> Vec<Vec<u8>> {
+        let mut replies = Vec::new();
+        if let Ok(mut flows) = self.tcp_flows.lock() {
+            flows.retain(|&key, flow| {
+                let ack = flow.guest_next;
+                let seq = flow.host_next;
+                let eth = &flow.eth.clone();
+                let ip = &flow.ip.clone();
+                match flow.next_reply() {
+                    Ok(Some(segment)) => replies.push(Self::tcp_reply(
+                        eth,
+                        ip,
+                        key,
+                        segment.seq,
+                        ack,
+                        segment.flags,
+                        &segment.bytes,
+                    )),
+                    Ok(None) => {}
+                    Err(error) => {
+                        Self::tcp_debug(&format!("{error:#}"));
+                        replies.push(Self::tcp_reply(eth, ip, key, seq, ack, RST | ACK, &[]));
+                        return false;
+                    }
+                }
+                true
+            });
+        }
+        replies
+    }
+
+    pub(super) fn tap_poll_timeout(&self, idle_timeout: libc::c_int) -> libc::c_int {
+        if self.tcp_flows.lock().is_ok_and(|flows| !flows.is_empty()) {
+            // Host data may arrive even when the guest has no TAP frames to send.
+            5
+        } else {
+            idle_timeout
+        }
     }
 
     fn handle_icmp(
@@ -675,7 +674,7 @@ pub mod platform {
                 events: libc::POLLIN,
                 revents: 0,
             };
-            let poll_ret = unsafe { libc::poll(&mut pollfd, 1, 100) };
+            let poll_ret = unsafe { libc::poll(&mut pollfd, 1, engine.tap_poll_timeout(100)) };
             if poll_ret < 0 {
                 let err = std::io::Error::last_os_error();
                 if err.kind() == std::io::ErrorKind::Interrupted {
@@ -684,18 +683,20 @@ pub mod platform {
                 break;
             }
 
-            match tap_file.read(&mut buf) {
-                Ok(0) => break,
-                Ok(n) => {
-                    if let Some(reply) = engine.handle_incoming_frame(&buf[..n]) {
-                        let _ = tap_file.write_all(&reply);
+            if poll_ret > 0 {
+                match tap_file.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        if let Some(reply) = engine.handle_incoming_frame(&buf[..n]) {
+                            let _ = tap_file.write_all(&reply);
+                        }
                     }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                    Err(_) => break,
                 }
-                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    // Handled by poll above; short yield
-                    std::thread::yield_now();
-                }
-                Err(_) => break,
+            }
+            for reply in engine.poll_tcp_replies() {
+                let _ = tap_file.write_all(&reply);
             }
         }
     }

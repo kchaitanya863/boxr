@@ -3,6 +3,7 @@ pub(crate) mod bridge;
 pub mod engine;
 pub mod packets;
 pub mod relay;
+mod tcp;
 
 pub use engine::UserNetEngine;
 pub use packets::*;
@@ -200,89 +201,135 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn test_usernet_tcp_payload_forwarding() {
+    fn test_usernet_tcp_forwards_split_request_and_segments_streamed_response() {
         use std::io::{Read, Write};
         use std::net::TcpListener;
+        use std::time::{Duration, Instant};
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
+        let response: Vec<u8> = (0..4096).map(|i| (i % 251) as u8).collect();
+        let host_response = response.clone();
 
-        std::thread::spawn(move || {
-            if let Ok((mut stream, _)) = listener.accept() {
-                let mut buf = [0u8; 128];
-                if let Ok(n) = stream.read(&mut buf) {
-                    if n > 0 {
-                        let _ = stream.write_all(b"HTTP/1.1 200 OK\r\n\r\n");
-                    }
-                }
-            }
+        let host = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            let mut request = vec![0; 1552];
+            stream.read_exact(&mut request).unwrap();
+            assert_eq!(request[..1460], vec![b'a'; 1460]);
+            assert_eq!(request[1460..], vec![b'b'; 92]);
+            stream.write_all(&host_response).unwrap();
         });
 
-        let bundle = std::env::temp_dir().join(format!("boxr-usernet-test-{}", port));
-        std::fs::create_dir_all(&bundle).unwrap();
-        let _relay_pid = relay::spawn_host_relay(&bundle).unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(50));
+        let bundle = tempfile::tempdir().unwrap();
+        let _relay_pid = relay::spawn_host_relay(bundle.path()).unwrap();
+        let engine = UserNetEngine::new(Some(bundle.path()), &[], None);
 
-        let engine = UserNetEngine::new(Some(&bundle), &[], None);
-
-        let tcp_payload = b"GET / HTTP/1.1\r\n\r\n";
-        let tcp_data = TcpHeader {
-            src_port: 43210,
-            dst_port: port,
-            seq_num: 501,
-            ack_num: 1001,
-            data_offset: 20,
-            flags: 0x18, // PSH | ACK
-            window_size: 65535,
-            checksum: 0,
-            urgent_ptr: 0,
+        let incoming = |flags, seq_num, ack_num, data: &[u8]| {
+            let mut frame = Vec::new();
+            EthernetHeader {
+                dst_mac: VIRTUAL_GATEWAY_MAC,
+                src_mac: CONTAINER_MAC,
+                ethertype: ETHERTYPE_IPV4,
+            }
+            .write_to(&mut frame);
+            let options: &[u8] = if flags & tcp::SYN != 0 {
+                &[2, 4, 5, 180]
+            } else {
+                &[]
+            };
+            Ipv4Header {
+                ihl: 5,
+                tos: 0,
+                total_length: (40 + options.len() + data.len()) as u16,
+                id: 2,
+                flags_and_frag: 0,
+                ttl: 64,
+                protocol: IP_PROTO_TCP,
+                checksum: 0,
+                src_ip: DEFAULT_CONTAINER_IP,
+                dst_ip: Ipv4Addr::LOCALHOST,
+            }
+            .write_to(&mut frame);
+            TcpHeader {
+                src_port: 43210,
+                dst_port: port,
+                seq_num,
+                ack_num,
+                data_offset: (20 + options.len()) as u8,
+                flags,
+                window_size: 65535,
+                checksum: 0,
+                urgent_ptr: 0,
+            }
+            .write_to(&mut frame);
+            frame.extend_from_slice(options);
+            frame.extend_from_slice(data);
+            engine.handle_incoming_frame(&frame)
         };
 
-        let mut tcp_bytes = Vec::new();
-        tcp_data.write_to(&mut tcp_bytes);
-        tcp_bytes.extend_from_slice(tcp_payload);
-
-        let ip = Ipv4Header {
-            ihl: 5,
-            tos: 0,
-            total_length: 20 + 20 + tcp_payload.len() as u16,
-            id: 2,
-            flags_and_frag: 0,
-            ttl: 64,
-            protocol: IP_PROTO_TCP,
-            checksum: 0,
-            src_ip: DEFAULT_CONTAINER_IP,
-            dst_ip: Ipv4Addr::new(127, 0, 0, 1),
+        let decode = |frame: Vec<u8>| {
+            let (eth, ipv4) = EthernetHeader::parse(&frame).unwrap();
+            assert_eq!(eth.dst_mac, CONTAINER_MAC);
+            let (ip, segment) = Ipv4Header::parse(ipv4).unwrap();
+            assert!(ip.total_length <= 1500);
+            let (header, bytes) = TcpHeader::parse(segment).unwrap();
+            (header, bytes.to_vec())
         };
 
-        let eth = EthernetHeader {
-            dst_mac: VIRTUAL_GATEWAY_MAC,
-            src_mac: CONTAINER_MAC,
-            ethertype: ETHERTYPE_IPV4,
+        let (syn, _) = decode(incoming(tcp::SYN, 500, 0, &[]).unwrap());
+        assert_eq!(syn.flags, tcp::SYN | tcp::ACK);
+        let mut host_next = syn.seq_num + 1;
+        let first = vec![b'a'; 1460];
+        for _ in 0..2 {
+            let (ack, payload) = decode(incoming(tcp::ACK, 501, host_next, &first).unwrap());
+            assert_eq!(ack.ack_num, 1961);
+            assert!(payload.is_empty());
+        }
+        let (ack, _) = decode(incoming(tcp::ACK, 1961, host_next, &[b'b'; 92]).unwrap());
+        assert_eq!(ack.ack_num, 2053);
+
+        let mut received = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while received.len() < response.len() {
+            assert!(
+                Instant::now() < deadline,
+                "timed out draining host response"
+            );
+            let Some(frame) = engine.poll_tcp_replies().pop() else {
+                std::thread::sleep(Duration::from_millis(1));
+                continue;
+            };
+            let (header, payload) = decode(frame);
+            assert_eq!(header.seq_num, host_next);
+            assert_eq!(header.ack_num, 2053);
+            assert_eq!(header.flags, tcp::ACK | tcp::PSH);
+            assert!(
+                engine.poll_tcp_replies().is_empty(),
+                "sent before guest ack"
+            );
+            host_next += payload.len() as u32;
+            received.extend(payload);
+            assert!(incoming(tcp::ACK, 2053, host_next, &[]).is_none());
+        }
+        assert_eq!(received, response);
+        host.join().unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let fin = loop {
+            assert!(Instant::now() < deadline, "timed out waiting for host FIN");
+            if let Some(frame) = engine.poll_tcp_replies().pop() {
+                break decode(frame).0;
+            }
+            std::thread::sleep(Duration::from_millis(1));
         };
-
-        let mut frame = Vec::new();
-        eth.write_to(&mut frame);
-        ip.write_to(&mut frame);
-        frame.extend_from_slice(&tcp_bytes);
-
-        let reply = engine.handle_incoming_frame(&frame);
-        assert!(
-            reply.is_some(),
-            "UserNetEngine must reply with forwarded TCP response"
-        );
-        let reply_frame = reply.unwrap();
-
-        let (r_eth, r_payload) = EthernetHeader::parse(&reply_frame).unwrap();
-        assert_eq!(r_eth.dst_mac, CONTAINER_MAC);
-
-        let (r_ip, r_tcp_raw) = Ipv4Header::parse(r_payload).unwrap();
-        assert_eq!(r_ip.protocol, IP_PROTO_TCP);
-        let (r_tcp, r_data) = TcpHeader::parse(r_tcp_raw).unwrap();
-        assert_eq!(r_tcp.src_port, port);
-        assert_eq!(r_tcp.dst_port, 43210);
-        assert_eq!(r_tcp.flags, 0x18);
-        assert!(r_data.starts_with(b"HTTP/1.1 200 OK"));
+        assert_eq!(fin.flags, tcp::ACK | tcp::FIN);
+        assert_eq!(fin.seq_num, host_next);
+        let (ack, _) = decode(incoming(tcp::ACK | tcp::FIN, 2053, host_next + 1, &[]).unwrap());
+        assert_eq!(ack.ack_num, 2054);
+        assert_eq!(engine.tap_poll_timeout(-1), -1);
     }
 
     #[test]

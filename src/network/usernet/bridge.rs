@@ -120,7 +120,7 @@ impl Port {
             revents: 0,
         });
         loop {
-            if unsafe { libc::poll(poll.as_mut_ptr(), 2, -1) } < 0 {
+            if unsafe { libc::poll(poll.as_mut_ptr(), 2, engine.tap_poll_timeout(-1)) } < 0 {
                 let error = io::Error::last_os_error();
                 if error.kind() == io::ErrorKind::Interrupted {
                     continue;
@@ -150,6 +150,9 @@ impl Port {
                 && let Some(frame) = read_packet(&mut self.host, &mut packet)?
             {
                 write_packet(&mut pod, frame)?;
+            }
+            for reply in engine.poll_tcp_replies() {
+                write_packet(&mut pod, &reply)?;
             }
         }
     }

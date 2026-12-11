@@ -71,6 +71,7 @@ ioctl(fd, TUNSETIFF, &ifr);
 5. **TCP NAT Stream Proxying**:
    - Tracks active sessions: `(src_ip, src_port, dst_ip, dst_port)`.
    - Establishes unprivileged host TCP sockets to outbound destinations, streaming data bidirectionally without root rights.
+   - Acknowledges guest bytes independently of host replies and splits host data by the guest's advertised MSS, up to 1460 bytes per IPv4 segment. Delayed host data can reach the guest even when the guest has nothing more to send.
 
 ---
 

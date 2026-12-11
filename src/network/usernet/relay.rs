@@ -183,7 +183,7 @@ fn dispatch_client(unix: &mut UnixStream, bundle_path: &Path) -> Result<()> {
     let rest = line
         .strip_prefix("CONNECT ")
         .ok_or_else(|| anyhow!("expected CONNECT or DNSUDP"))?;
-    serve_tcp_flow(unix, &mut reader, rest, bundle_path)
+    serve_tcp_flow(unix, rest, bundle_path)
 }
 
 fn parse_dns_qname(pkt: &[u8], start: usize) -> Option<(String, usize)> {
@@ -817,12 +817,7 @@ fn try_connect_peer_container(bundle_path: &Path, ip: Ipv4Addr, port: u16) -> Op
 }
 
 #[cfg(unix)]
-fn serve_tcp_flow(
-    unix: &mut UnixStream,
-    reader: &mut BufReader<UnixStream>,
-    rest: &str,
-    bundle_path: &Path,
-) -> Result<()> {
+fn serve_tcp_flow(unix: &mut UnixStream, rest: &str, bundle_path: &Path) -> Result<()> {
     let (ip_s, port_s) = rest
         .split_once(' ')
         .ok_or_else(|| anyhow!("bad CONNECT line"))?;
@@ -861,102 +856,109 @@ fn serve_tcp_flow(
             peer_stream.flush()?;
             let mut status = [0u8; 1];
             if peer_stream.read_exact(&mut status).is_ok() && status[0] == 1 {
-                writeln!(unix, "OK")?;
-                unix.flush()?;
-                loop {
-                    let mut hdr = String::new();
-                    reader.read_line(&mut hdr)?;
-                    let hdr = hdr.trim();
-                    if hdr == "CLOSE" || hdr.is_empty() {
-                        break;
-                    }
-                    let len_s = hdr
-                        .strip_prefix("DATA ")
-                        .ok_or_else(|| anyhow!("expected DATA or CLOSE"))?;
-                    let len: usize = len_s.parse().context("bad DATA length")?;
-                    let mut buf = vec![0u8; len];
-                    reader.read_exact(&mut buf)?;
-                    peer_stream.write_all(&buf)?;
-                    peer_stream.flush()?;
-                    let mut resp = [0u8; 65536];
-                    let n = match peer_stream.read(&mut resp) {
-                        Ok(n) => n,
-                        Err(ref e)
-                            if e.kind() == std::io::ErrorKind::WouldBlock
-                                || e.kind() == std::io::ErrorKind::TimedOut =>
-                        {
-                            0
-                        }
-                        Err(_) => 0,
-                    };
-                    writeln!(unix, "DATA {}", n)?;
-                    if n > 0 {
-                        unix.write_all(&resp[..n])?;
-                    }
-                    unix.flush()?;
-                }
-                return Ok(());
+                peer_stream.set_read_timeout(None)?;
+                peer_stream.set_write_timeout(None)?;
+                return proxy_tcp_stream(
+                    unix,
+                    peer_stream.try_clone()?,
+                    peer_stream.try_clone()?,
+                    move || peer_stream.shutdown(std::net::Shutdown::Write),
+                );
             }
         }
     }
 
-    if let Some(mut peer_stream) = try_connect_peer_container(bundle_path, ip, port) {
-        writeln!(unix, "OK")?;
-        unix.flush()?;
-        loop {
-            let mut hdr = String::new();
-            reader.read_line(&mut hdr)?;
-            let hdr = hdr.trim();
-            if hdr == "CLOSE" {
-                break;
-            }
-            let len_s = hdr
-                .strip_prefix("DATA ")
-                .ok_or_else(|| anyhow!("expected DATA or CLOSE"))?;
-            let len: usize = len_s.parse().context("bad DATA length")?;
-            let mut buf = vec![0u8; len];
-            reader.read_exact(&mut buf)?;
-            peer_stream.write_all(&buf)?;
-            peer_stream.flush()?;
-            let mut resp = [0u8; 65536];
-            let n = peer_stream.read(&mut resp)?;
-            writeln!(unix, "DATA {}", n)?;
-            unix.write_all(&resp[..n])?;
-            unix.flush()?;
-        }
-        return Ok(());
+    if let Some(peer_stream) = try_connect_peer_container(bundle_path, ip, port) {
+        peer_stream.set_read_timeout(None)?;
+        peer_stream.set_write_timeout(None)?;
+        return proxy_tcp_stream(
+            unix,
+            peer_stream.try_clone()?,
+            peer_stream.try_clone()?,
+            move || peer_stream.shutdown(std::net::Shutdown::Write),
+        );
     }
 
     let addr = std::net::SocketAddr::from((ip, port));
-    let mut tcp = TcpStream::connect_timeout(&addr, Duration::from_secs(10))
+    let tcp = TcpStream::connect_timeout(&addr, Duration::from_secs(10))
         .with_context(|| format!("connect {}", addr))?;
-    tcp.set_read_timeout(Some(Duration::from_secs(20)))?;
-    tcp.set_write_timeout(Some(Duration::from_secs(20)))?;
-    writeln!(unix, "OK")?;
-    unix.flush()?;
+    tcp.set_nodelay(true)?;
+    proxy_tcp_stream(unix, tcp.try_clone()?, tcp.try_clone()?, move || {
+        tcp.shutdown(std::net::Shutdown::Write)
+    })
+}
 
-    loop {
-        let mut hdr = String::new();
-        reader.read_line(&mut hdr)?;
-        let hdr = hdr.trim();
-        if hdr == "CLOSE" {
-            break;
+#[cfg(unix)]
+fn proxy_tcp_stream(
+    unix: &mut UnixStream,
+    mut upstream_read: impl Read + std::os::fd::AsRawFd,
+    mut upstream_write: impl Write + Send + 'static,
+    shutdown_write: impl FnOnce() -> std::io::Result<()> + Send + 'static,
+) -> Result<()> {
+    use std::os::fd::AsRawFd;
+
+    let mut guest_read = unix.try_clone()?;
+    // No application payload may be buffered or treated as a response to a guest write.
+    unix.write_all(b"OK\n")?;
+    let upload = std::thread::spawn(move || {
+        let result = std::io::copy(&mut guest_read, &mut upstream_write);
+        let _ = shutdown_write();
+        if let Err(error) = result {
+            let _ = guest_read.shutdown(std::net::Shutdown::Both);
+            log_tcp_proxy_error(error);
         }
-        let len_s = hdr
-            .strip_prefix("DATA ")
-            .ok_or_else(|| anyhow!("expected DATA or CLOSE"))?;
-        let len: usize = len_s.parse().context("bad DATA length")?;
-        let mut buf = vec![0u8; len];
-        reader.read_exact(&mut buf)?;
-        tcp.write_all(&buf)?;
-        tcp.flush()?;
-        let mut resp = [0u8; 65536];
-        let n = tcp.read(&mut resp)?;
-        writeln!(unix, "DATA {}", n)?;
-        unix.write_all(&resp[..n])?;
-        unix.flush()?;
+    });
+    let download = (|| -> std::io::Result<()> {
+        let mut fds = [
+            libc::pollfd {
+                fd: upstream_read.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: unix.as_raw_fd(),
+                events: 0,
+                revents: 0,
+            },
+        ];
+        let mut bytes = [0; 16 * 1024];
+        loop {
+            if unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as _, -1) } < 0 {
+                let error = std::io::Error::last_os_error();
+                if error.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(error);
+            }
+            if fds[1].revents & (libc::POLLHUP | libc::POLLERR) != 0 {
+                return Ok(());
+            }
+            match upstream_read.read(&mut bytes) {
+                Ok(0) => return Ok(()),
+                Ok(n) => unix.write_all(&bytes[..n])?,
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(error),
+            }
+        }
+    })();
+    if let Err(error) = download {
+        let _ = unix.shutdown(std::net::Shutdown::Both);
+        log_tcp_proxy_error(error);
+    } else {
+        let _ = unix.shutdown(std::net::Shutdown::Write);
     }
+    let _ = upload.join();
     Ok(())
+}
+
+#[cfg(unix)]
+fn log_tcp_proxy_error(error: std::io::Error) {
+    if matches!(
+        std::env::var("BOXR_USERNET_DEBUG").as_deref(),
+        Ok("1" | "true")
+    ) {
+        eprintln!("usernet TCP relay: {error}");
+    }
 }
 
 /// Dial outbound TCP via the host relay (must run inside container/TAP context).
@@ -966,12 +968,12 @@ pub fn dial_via_relay(bundle_path: &Path, ip: Ipv4Addr, port: u16) -> Result<Rel
         .context("connect usernet-relay.sock")?;
     writeln!(s, "CONNECT {} {}", ip, port)?;
     s.flush()?;
-    let mut reader = BufReader::new(s.try_clone()?);
-    let mut line = String::new();
-    reader.read_line(&mut line)?;
-    if !line.trim().starts_with("OK") {
-        return Err(anyhow!("relay refused: {}", line.trim()));
+    let mut status = [0; 3];
+    s.read_exact(&mut status)?;
+    if &status != b"OK\n" {
+        return Err(anyhow!("relay refused connection to {ip}:{port}"));
     }
+    s.set_nonblocking(true)?;
     Ok(s)
 }
 
@@ -1003,28 +1005,5 @@ pub fn dns_via_relay(bundle_path: &Path, query: &[u8]) -> Result<Vec<u8>> {
 
 #[cfg(not(unix))]
 pub fn dns_via_relay(_bundle_path: &Path, _query: &[u8]) -> Result<Vec<u8>> {
-    anyhow::bail!("usernet relay is only supported on Unix")
-}
-
-#[cfg(unix)]
-pub fn relay_exchange(unix: &mut RelayStream, payload: &[u8]) -> Result<Vec<u8>> {
-    writeln!(unix, "DATA {}", payload.len())?;
-    unix.write_all(payload)?;
-    unix.flush()?;
-    let mut reader = BufReader::new(unix.try_clone()?);
-    let mut hdr = String::new();
-    reader.read_line(&mut hdr)?;
-    let len_s = hdr
-        .trim()
-        .strip_prefix("DATA ")
-        .ok_or_else(|| anyhow!("bad relay response"))?;
-    let len: usize = len_s.parse()?;
-    let mut out = vec![0u8; len];
-    reader.read_exact(&mut out)?;
-    Ok(out)
-}
-
-#[cfg(not(unix))]
-pub fn relay_exchange(_unix: &mut RelayStream, _payload: &[u8]) -> Result<Vec<u8>> {
     anyhow::bail!("usernet relay is only supported on Unix")
 }
