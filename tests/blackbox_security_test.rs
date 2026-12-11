@@ -101,7 +101,12 @@ fn test_f3_readonly_detached_logs_exec_and_exit_status() {
         "{output:?}"
     );
     let output = run_boxr(&home, &["wait", name]);
-    assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "73");
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout).trim(),
+        "73",
+        "{output:?}"
+    );
     let logs = run_boxr_ok(&home, &["logs", name]);
     assert!(logs.contains("readonly-workload-log"), "{logs}");
 }

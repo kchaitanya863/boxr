@@ -128,6 +128,8 @@ boxr run --rm \
 
 On macOS, the VM reports the workload exit status over a separate control
 share; it does not remount the root filesystem writable to report status.
+The guest supervisor stays alive until the kernel completes shutdown so that
+exiting PID 1 cannot race power-off and reboot the workload.
 
 ---
 

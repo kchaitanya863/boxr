@@ -397,6 +397,15 @@ pub fn execute_bundle(
     // Build the runner script inside the container's rootfs
     let mut run_script = String::new();
     run_script.push_str("#!/bin/sh\n");
+    // SysRq queues shutdown; PID 1 must not exit before the kernel powers off.
+    run_script.push_str(
+        "boxr_poweroff() {\n\
+         sync 2>/dev/null || true\n\
+         echo 1 > /proc/sys/kernel/sysrq 2>/dev/null\n\
+         echo o > /proc/sysrq-trigger 2>/dev/null || /bin/busybox poweroff -f 2>/dev/null || poweroff -f 2>/dev/null || halt -f -p 2>/dev/null\n\
+         while :; do sleep 60; done\n\
+         }\n",
+    );
     run_script.push_str("mount -t proc proc /proc 2>/dev/null || true\n");
     run_script.push_str("mount -t sysfs sysfs /sys 2>/dev/null || true\n");
     run_script.push_str("mount -t devtmpfs devtmpfs /dev 2>/dev/null || true\n");
@@ -617,9 +626,7 @@ pub fn execute_bundle(
             "if ! mount -o remount,ro,bind / 2>/dev/null && ! mount -o remount,ro /; then\n\
              echo 'Could not make the container root filesystem read-only' >&2\n\
              echo 125 > /boxr-bundle/vm.exit\n\
-             sync\n\
-             echo 1 > /proc/sys/kernel/sysrq; echo o > /proc/sysrq-trigger\n\
-             while :; do sleep 60; done\n\
+             boxr_poweroff\n\
              fi\n",
         );
     }
@@ -663,15 +670,12 @@ pub fn execute_bundle(
         run_script.push_str("wait $MAIN_PID 2>/dev/null\n");
         run_script.push_str("EXIT_CODE=$?\n");
         run_script.push_str("echo $EXIT_CODE > /boxr-bundle/vm.exit\n");
-        run_script.push_str("sync 2>/dev/null || true\n");
-        run_script.push_str("echo 1 > /proc/sys/kernel/sysrq 2>/dev/null; echo o > /proc/sysrq-trigger 2>/dev/null || /bin/busybox poweroff -f 2>/dev/null || poweroff -f 2>/dev/null || halt -f -p 2>/dev/null\n");
     } else {
         run_script.push_str(&format!("{}\n", final_cmd));
         run_script.push_str("EXIT_CODE=$?\n");
         run_script.push_str("echo $EXIT_CODE > /boxr-bundle/vm.exit\n");
-        run_script.push_str("sync 2>/dev/null || true\n");
-        run_script.push_str("echo 1 > /proc/sys/kernel/sysrq 2>/dev/null; echo o > /proc/sysrq-trigger 2>/dev/null || /bin/busybox poweroff -f 2>/dev/null || poweroff -f 2>/dev/null || halt -f -p 2>/dev/null\n");
     }
+    run_script.push_str("boxr_poweroff\n");
 
     let run_script_path = rootfs_path.join("boxr-run.sh");
     fs::write(&run_script_path, run_script)?;
@@ -697,8 +701,14 @@ pub fn execute_bundle(
         return Ok(0);
     }
 
+    use std::os::unix::process::ExitStatusExt;
     let status = cmd.status()?;
-    Ok(status.code().unwrap_or(0))
+    if let Some(code) = status.code() {
+        return Ok(code);
+    }
+    let signal = status.signal().context("missing VM runner exit status")?;
+    eprintln!("Container VM runner terminated by signal {signal}");
+    Ok(128 + signal)
 }
 
 /// Execute a command in an existing container bundle
