@@ -16,7 +16,7 @@ load helpers.registry
     tests="
 true              |   0 |
 false             |   1 |
-sh -c 'exit 32'   |  32 |
+sh -c exit 32     |  32 |
 echo $rand        |   0 | $rand
 /no/such/command  | 127 | $err_no_such_cmd
 /etc              | 126 | $err_no_exec_dir
@@ -28,17 +28,13 @@ echo $rand        |   0 | $rand
     while read cmd expected_rc expected_output; do
         if [ "$expected_output" = "''" ]; then expected_output=""; fi
 
-        # THIS IS TRICKY: this is what lets us handle a quoted command.
-        # Without this incantation (and the "$@" below), the cmd string
-        # gets passed on as individual tokens: eg "sh" "-c" "'exit" "32'"
-        # (note unmatched opening and closing single-quotes in the last 2).
-        # That results in a bizarre and hard-to-understand failure
-        # in the BATS 'run' invocation.
-        # This should really be done inside parse_table; I can't find
-        # a way to do so.
-        eval set "$cmd"
+        local -a argv
+        case "$cmd" in
+            'sh -c '*) argv=(sh -c "${cmd#sh -c }") ;;
+            *) read -r -a argv <<<"$cmd" ;;
+        esac
 
-        run_podman $expected_rc run --rm $IMAGE "$@"
+        run_podman $expected_rc run --rm $IMAGE "${argv[@]}"
         is "$output" "$expected_output" "podman run $cmd - output"
 
         tests_run=$(expr $tests_run + 1)

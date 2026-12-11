@@ -6,7 +6,7 @@ load helpers
 @test "podman history - basic tests" {
     tests="
                                  | .*[0-9a-f]\\\{12\\\} .* CMD .* LABEL
---format '{{.ID}} {{.Created}}'  | .*[0-9a-f]\\\{12\\\} .* ago
+--format {{.ID}} {{.Created}}    | .*[0-9a-f]\\\{12\\\} .* ago
 --human=false                    | .*[0-9a-f]\\\{12\\\} *[0-9-]\\\+T[0-9:]\\\+Z
 -qH                              | .*[0-9a-f]\\\{12\\\}
 --no-trunc                       | .*[0-9a-f]\\\{64\\\}
@@ -15,11 +15,13 @@ load helpers
     defer-assertion-failures
 
     while read options expect; do
-        if [ "$options" = "''" ]; then options=; fi
-
-        eval set -- "$options"
-
-        run_podman history "$@" $IMAGE
+        local -a argv
+        case "$options" in
+            "''") options=; argv=() ;;
+            '--format '*) argv=(--format "${options#--format }") ;;
+            *) argv=("$options") ;;
+        esac
+        run_podman history "${argv[@]}" $IMAGE
         is "$output" "$expect" "podman history $options"
     done < <(parse_table "$tests")
 }

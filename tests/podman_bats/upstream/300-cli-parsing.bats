@@ -179,17 +179,17 @@ EOF
     local prefix="env$(random_string 10)"
 
     # prefix by itself
-    eval export $prefix=\"just plain basename\"
+    export "$prefix=just plain basename"
     declare -A expect=([$prefix]="just plain basename")
 
     for i in 1 a x _ _xyz CAPS_;do
-        eval export $prefix$i="$i"
+        export "$prefix$i=$i"
         expect[$prefix$i]="$i"
     done
 
     # passthrough is case-sensitive; upper-case var should not be relayed
     prefix_caps=${prefix^^}
-    eval export $prefix_caps="CAPS-NOT-ALLOWED"
+    export "$prefix_caps=CAPS-NOT-ALLOWED"
     expect[$prefix_caps]=
 
     # Asterisk only valid at end

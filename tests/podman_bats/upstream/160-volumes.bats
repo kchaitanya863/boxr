@@ -43,10 +43,11 @@ function teardown() {
     v_opts="-v $vol1:/vol1:z --volume $vol3:/vol3:z -v $vol2:/vol2:z"
     run_podman run --rm $v_opts $IMAGE sh -c "cat /vol?/file?_in"
 
-    for i in 1 2 3; do
-        eval voldir=\$vol${i}
+    local i=1
+    for voldir in "$vol1" "$vol2" "$vol3"; do
         is "${lines[$(($i - 1))]}" "$(< $voldir/file${i}_in)" \
            "contents of /vol${i}/file${i}_in"
+        i=$((i + 1))
     done
 
     # Confirm that container sees vol1 as a mount point
