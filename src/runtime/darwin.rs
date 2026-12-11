@@ -360,20 +360,29 @@ pub fn execute_bundle(
     let (kernel_path, initrd_path) = ensure_vm_assets()?;
 
     let resolved_ports = crate::network::resolve_bundle_ports(bundle_path, ports);
-    write_compose_net_metadata(bundle_path, spec);
+    let control = bundle_path.join("vm-control");
+    fs::create_dir_all(&control)?;
+    let status_path = control.join("vm.exit");
+    match fs::remove_file(&status_path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error).context("clearing previous guest exit status"),
+    }
+    write_compose_net_metadata(&control, spec);
     let _ = crate::network::spawn_port_forward_daemon(bundle_path, &resolved_ports);
 
-    let abs_bundle = bundle_path
+    let abs_control = control
         .canonicalize()
-        .context("Failed to canonicalize bundle path")?;
+        .context("Failed to canonicalize guest control path")?;
 
     let mut cmd = Command::new(&runner_bin);
     cmd.arg("--bundle").arg(bundle_path);
+    cmd.arg("--guest-exit-status").arg(status_path);
     cmd.arg("--rootfs").arg(&abs_rootfs);
     cmd.arg("--kernel").arg(&kernel_path);
     cmd.arg("--initrd").arg(&initrd_path);
     cmd.arg("--mount")
-        .arg(format!("boxr_bundle={}", abs_bundle.display()));
+        .arg(format!("boxr_bundle={}", abs_control.display()));
 
     for p in ports {
         let host_ip_str = p.host_ip.as_deref().unwrap_or("0.0.0.0");
@@ -397,7 +406,7 @@ pub fn execute_bundle(
     run_script.push_str("ln -s /proc/self/fd/2 /dev/stderr 2>/dev/null || true\n");
     run_script.push_str("ip link set lo up 2>/dev/null || ifconfig lo up 2>/dev/null || true\n");
     run_script.push_str("mkdir -p /boxr-bundle 2>/dev/null || true\n");
-    run_script.push_str("mount -t virtiofs boxr_bundle /boxr-bundle 2>/dev/null || true\n");
+    run_script.push_str("mount -t virtiofs boxr_bundle /boxr-bundle || exit 125\n");
     run_script.push_str(macos_guest_network_init_script());
     // Published ports are relayed by the host __internal-port-forward daemon dialing
     // the guest NAT address (192.168.64.2) once eth0 is configured below.
@@ -505,15 +514,6 @@ pub fn execute_bundle(
         }
     }
 
-    let readonly_teardown = if spec.root.readonly {
-        run_script.push_str(
-            "mount -o remount,ro,bind / 2>/dev/null || mount -o remount,ro / 2>/dev/null || true\n",
-        );
-        "mount -o remount,rw,bind / 2>/dev/null || mount -o remount,rw / 2>/dev/null || true\n"
-    } else {
-        ""
-    };
-
     // Environment variables
     for env_var in &spec.process.env {
         if let Some((k, v)) = env_var.split_once('=') {
@@ -612,22 +612,34 @@ pub fn execute_bundle(
         }
     }
 
+    if spec.root.readonly {
+        run_script.push_str(
+            "if ! mount -o remount,ro,bind / 2>/dev/null && ! mount -o remount,ro /; then\n\
+             echo 'Could not make the container root filesystem read-only' >&2\n\
+             echo 125 > /boxr-bundle/vm.exit\n\
+             sync\n\
+             echo 1 > /proc/sys/kernel/sysrq; echo o > /proc/sysrq-trigger\n\
+             while :; do sleep 60; done\n\
+             fi\n",
+        );
+    }
+
     if detach {
-        run_script.push_str(&format!("{} 2>&1 | tee /logs.txt &\n", final_cmd));
-        run_script.push_str("sleep 0.1\n");
+        // The VM runner captures serial output in the host bundle's logs.txt.
+        run_script.push_str(&format!("{} 2>&1 &\n", final_cmd));
         run_script.push_str("MAIN_PID=$!\n");
         run_script.push_str("while kill -0 $MAIN_PID 2>/dev/null; do\n");
         run_script.push_str("  TRUSTED_UID=$(stat -c '%u' /boxr-run.sh 2>/dev/null || echo 0)\n");
-        run_script.push_str("  for f in /boxr-exec-*.sh; do\n");
+        run_script.push_str("  for f in /boxr-bundle/boxr-exec-*.sh; do\n");
         run_script.push_str("    [ -f \"$f\" ] || continue\n");
-        run_script.push_str("    ID=$(echo \"$f\" | sed -n 's|^/boxr-exec-\\([0-9a-fA-F]\\{8,64\\}\\)\\.sh$|\\1|p')\n");
+        run_script.push_str("    ID=$(echo \"$f\" | sed -n 's|^/boxr-bundle/boxr-exec-\\([0-9a-fA-F]\\{8,64\\}\\)\\.sh$|\\1|p')\n");
         run_script.push_str("    [ -n \"$ID\" ] || { rm -f \"$f\"; continue; }\n");
         run_script.push_str("    OWNER_UID=$(stat -c '%u' \"$f\" 2>/dev/null || stat -f '%u' \"$f\" 2>/dev/null || echo 99999)\n");
         run_script.push_str(
             "    if [ \"$OWNER_UID\" != \"$TRUSTED_UID\" ] && [ \"$OWNER_UID\" != \"0\" ]; then\n",
         );
-        run_script.push_str("      echo \"Unauthorized exec script owner UID $OWNER_UID\" > \"/boxr-exec-${ID}.log\"\n");
-        run_script.push_str("      echo 126 > \"/boxr-exec-${ID}.done\"\n");
+        run_script.push_str("      echo \"Unauthorized exec script owner UID $OWNER_UID\" > \"/boxr-bundle/boxr-exec-${ID}.log\"\n");
+        run_script.push_str("      echo 126 > \"/boxr-bundle/boxr-exec-${ID}.done\"\n");
         run_script.push_str("      rm -f \"$f\"\n");
         run_script.push_str("      continue\n");
         run_script.push_str("    fi\n");
@@ -635,31 +647,28 @@ pub fn execute_bundle(
         run_script.push_str("    case \"$PERMS\" in\n");
         run_script.push_str("      *2|*3|*6|*7)\n");
         run_script.push_str(
-            "        echo \"Insecure exec script permissions $PERMS\" > \"/boxr-exec-${ID}.log\"\n",
+            "        echo \"Insecure exec script permissions $PERMS\" > \"/boxr-bundle/boxr-exec-${ID}.log\"\n",
         );
-        run_script.push_str("        echo 126 > \"/boxr-exec-${ID}.done\"\n");
+        run_script.push_str("        echo 126 > \"/boxr-bundle/boxr-exec-${ID}.done\"\n");
         run_script.push_str("        rm -f \"$f\"\n");
         run_script.push_str("        continue\n");
         run_script.push_str("        ;;\n");
         run_script.push_str("    esac\n");
-        run_script.push_str(readonly_teardown);
-        run_script.push_str("    /bin/sh \"$f\" > \"/boxr-exec-${ID}.log\" 2>&1\n");
-        run_script.push_str("    echo $? > \"/boxr-exec-${ID}.done\"\n");
+        run_script.push_str("    /bin/sh \"$f\" > \"/boxr-bundle/boxr-exec-${ID}.log\" 2>&1\n");
+        run_script.push_str("    echo $? > \"/boxr-bundle/boxr-exec-${ID}.done\"\n");
         run_script.push_str("    rm -f \"$f\"\n");
         run_script.push_str("  done\n");
         run_script.push_str("  sleep 0.05 2>/dev/null || sleep 1\n");
         run_script.push_str("done\n");
         run_script.push_str("wait $MAIN_PID 2>/dev/null\n");
         run_script.push_str("EXIT_CODE=$?\n");
-        run_script.push_str(readonly_teardown);
-        run_script.push_str("echo $EXIT_CODE > /boxr-exitcode\n");
+        run_script.push_str("echo $EXIT_CODE > /boxr-bundle/vm.exit\n");
         run_script.push_str("sync 2>/dev/null || true\n");
         run_script.push_str("echo 1 > /proc/sys/kernel/sysrq 2>/dev/null; echo o > /proc/sysrq-trigger 2>/dev/null || /bin/busybox poweroff -f 2>/dev/null || poweroff -f 2>/dev/null || halt -f -p 2>/dev/null\n");
     } else {
         run_script.push_str(&format!("{}\n", final_cmd));
         run_script.push_str("EXIT_CODE=$?\n");
-        run_script.push_str(readonly_teardown);
-        run_script.push_str("echo $EXIT_CODE > /boxr-exitcode\n");
+        run_script.push_str("echo $EXIT_CODE > /boxr-bundle/vm.exit\n");
         run_script.push_str("sync 2>/dev/null || true\n");
         run_script.push_str("echo 1 > /proc/sys/kernel/sysrq 2>/dev/null; echo o > /proc/sysrq-trigger 2>/dev/null || /bin/busybox poweroff -f 2>/dev/null || poweroff -f 2>/dev/null || halt -f -p 2>/dev/null\n");
     }
@@ -763,9 +772,15 @@ pub fn exec_in_bundle(
         exec_script.push_str(&format!("{}\n", final_cmd));
 
         let exec_id = hex::encode(crate::storage::container_store::rand_id());
-        let exec_script_path = rootfs_path.join(format!("boxr-exec-{}.sh", exec_id));
-        let exec_done_path = rootfs_path.join(format!("boxr-exec-{}.done", exec_id));
-        let exec_log_path = rootfs_path.join(format!("boxr-exec-{}.log", exec_id));
+        let control = bundle_path.join("vm-control");
+        let exchange = if control.is_dir() {
+            &control
+        } else {
+            &rootfs_path
+        };
+        let exec_script_path = exchange.join(format!("boxr-exec-{}.sh", exec_id));
+        let exec_done_path = exchange.join(format!("boxr-exec-{}.done", exec_id));
+        let exec_log_path = exchange.join(format!("boxr-exec-{}.log", exec_id));
 
         let _ = fs::remove_file(&exec_done_path);
         let _ = fs::remove_file(&exec_log_path);

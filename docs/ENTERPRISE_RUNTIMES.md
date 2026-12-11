@@ -124,7 +124,10 @@ boxr run --rm \
 1. Rootfs (`/`) is mounted with `MS_RDONLY | MS_REMOUNT | MS_BIND`.
 2. Any write to `/etc`, `/bin`, or rootfs fails immediately with `EROFS (Read-only file system)`.
 3. Designated ephemeral paths (`/tmp`, `/var/run`) use volatile tmpfs mounts.
-4. Persistent state writes exclusively to explicitly mounted volumes (`-v`).
+4. Workloads can persist writes to explicitly mounted writable volumes (`-v`).
+
+On macOS, the VM reports the workload exit status over a separate control
+share; it does not remount the root filesystem writable to report status.
 
 ---
 

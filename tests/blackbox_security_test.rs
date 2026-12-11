@@ -48,10 +48,62 @@ fn test_f3_readonly_rootfs_ero_fs() {
             "alpine",
             "/bin/sh",
             "-c",
-            "echo x > /etc/test-readonly",
+            "touch /etc/test-readonly || exit 73",
         ],
     );
-    assert!(!out.status.success());
+    assert_eq!(
+        out.status.code(),
+        Some(73),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("Read-only file system")
+            || String::from_utf8_lossy(&out.stdout).contains("Read-only file system")
+    );
+}
+
+#[test]
+#[cfg(target_os = "macos")]
+fn test_f3_readonly_detached_logs_exec_and_exit_status() {
+    let (_guard, home) = isolated_home();
+    pull_if_needed(&home, "alpine:latest");
+    let name = "readonly-detached";
+    run_boxr_ok(
+        &home,
+        &[
+            "run",
+            "-d",
+            "--name",
+            name,
+            "--read-only",
+            "alpine",
+            "/bin/sh",
+            "-c",
+            "echo readonly-workload-log; for i in $(seq 30); do [ ! -f /run/finish ] || exit 73; sleep 1; done; exit 74",
+        ],
+    );
+    let output = run_boxr(
+        &home,
+        &[
+            "exec",
+            name,
+            "/bin/sh",
+            "-c",
+            "if touch /etc/test-readonly; then exit 75; fi; touch /run/finish || exit 76; exit 72",
+        ],
+    );
+    assert_eq!(output.status.code(), Some(72), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("Read-only file system")
+            || String::from_utf8_lossy(&output.stdout).contains("Read-only file system"),
+        "{output:?}"
+    );
+    let output = run_boxr(&home, &["wait", name]);
+    assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "73");
+    let logs = run_boxr_ok(&home, &["logs", name]);
+    assert!(logs.contains("readonly-workload-log"), "{logs}");
 }
 
 #[test]

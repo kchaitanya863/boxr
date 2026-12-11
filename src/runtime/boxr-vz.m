@@ -44,6 +44,7 @@ int main(int argc, const char *argv[]) {
         NSString *rootfsPath = nil;
         NSString *kernelPath = nil;
         NSString *initrdPath = nil;
+        NSString *guestExitStatus = nil;
         BOOL isDetach = NO;
         NSUInteger cpuCount = 2;
         unsigned long long memoryBytes = 2048 * 1024 * 1024ULL;
@@ -65,6 +66,8 @@ int main(int argc, const char *argv[]) {
                 kernelPath = [NSString stringWithUTF8String:argv[++i]];
             } else if ([arg isEqualToString:@"--initrd"] && i + 1 < argc) {
                 initrdPath = [NSString stringWithUTF8String:argv[++i]];
+            } else if ([arg isEqualToString:@"--guest-exit-status"] && i + 1 < argc) {
+                guestExitStatus = [NSString stringWithUTF8String:argv[++i]];
             } else if ([arg isEqualToString:@"--detach"]) {
                 isDetach = YES;
             } else if ([arg isEqualToString:@"--cpus"] && i + 1 < argc) {
@@ -257,15 +260,26 @@ int main(int argc, const char *argv[]) {
             } @catch (NSException *e) {}
         }
 
-        // Read container exit code from rootfs
+        // The guest can report status even when its root filesystem is read-only.
         int exitCode = 0;
-        NSString *exitCodePath = [rootfsPath stringByAppendingPathComponent:@"boxr-exitcode"];
-        if ([[NSFileManager defaultManager] fileExistsAtPath:exitCodePath]) {
-            NSString *content = [NSString stringWithContentsOfFile:exitCodePath encoding:NSUTF8StringEncoding error:nil];
-            if (content) {
-                exitCode = [content intValue];
+        if (guestExitStatus) {
+            NSString *content = [NSString stringWithContentsOfFile:guestExitStatus encoding:NSUTF8StringEncoding error:nil];
+            NSScanner *scanner = [NSScanner scannerWithString:content ?: @""];
+            if (![scanner scanInt:&exitCode] || ![scanner isAtEnd] || exitCode < 0 || exitCode > 255) {
+                fprintf(stderr, "Error: container VM exited without a valid guest status\n");
+                exitCode = 125;
             }
-            [[NSFileManager defaultManager] removeItemAtPath:exitCodePath error:nil];
+            [[NSFileManager defaultManager] removeItemAtPath:guestExitStatus error:nil];
+            if (isDetach && bundlePath) {
+                NSString *exitFile = [bundlePath stringByAppendingPathComponent:@"boxr-exitcode"];
+                NSError *exitError = nil;
+                if (![[NSString stringWithFormat:@"%d\n", exitCode] writeToFile:exitFile
+                    atomically:YES encoding:NSUTF8StringEncoding error:&exitError]) {
+                    fprintf(stderr, "Error: could not persist container exit status: %s\n",
+                        [[exitError localizedDescription] UTF8String]);
+                    exitCode = 125;
+                }
+            }
         }
 
         // Clean up runner script
