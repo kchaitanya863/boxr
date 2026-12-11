@@ -176,16 +176,13 @@ impl Lifecycle {
                 super::containers::apply_resources(&pod, linux.resources.as_ref())?;
                 super::containers::apply_resources(&leaf, linux.overhead.as_ref())?;
             }
-            self.configure_bundle(&id, &leaf)?;
-            if let Some(prefix) = host_tap_prefix {
-                let bundle = self.bundle(&id)?;
-                let mut spec: Spec =
-                    serde_json::from_slice(&fs::read(bundle.join("config.json"))?)?;
-                spec.annotations
-                    .get_or_insert_with(Default::default)
-                    .insert("boxr.cri.hostTapPrefix".into(), prefix);
-                spec.save_to_bundle(&bundle)?;
-            }
+            self.configure_bundle(&id, &leaf, |spec| {
+                if let Some(prefix) = host_tap_prefix {
+                    spec.annotations
+                        .get_or_insert_with(Default::default)
+                        .insert("boxr.cri.hostTapPrefix".into(), prefix);
+                }
+            })?;
             let process = self
                 .start(&id)
                 .await

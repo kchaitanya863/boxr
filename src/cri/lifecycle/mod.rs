@@ -132,7 +132,12 @@ impl Lifecycle {
         Ok(self.home.join("containers").join(id))
     }
 
-    fn configure_bundle(&self, id: &str, cgroup: &Path) -> Result<()> {
+    fn configure_bundle(
+        &self,
+        id: &str,
+        cgroup: &Path,
+        configure: impl FnOnce(&mut Spec),
+    ) -> Result<()> {
         let bundle = self.bundle(id)?;
         let mut spec: Spec = serde_json::from_slice(
             &fs::read(bundle.join("config.json")).context("reading CRI OCI configuration")?,
@@ -152,6 +157,7 @@ impl Lifecycle {
                 "boxr.cri.cgroup".into(),
                 cgroup.to_str().context("non-UTF-8 cgroup path")?.into(),
             );
+        configure(&mut spec);
         spec.save_to_bundle(&bundle)
     }
 
