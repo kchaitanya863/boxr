@@ -475,13 +475,15 @@ EOF
     is "$output" "Error: container .* is the service container of pod(s) .* and cannot be removed without removing the pod(s)"
 
     # containers/podman/issues/17482: verify that the log-driver for the Pod's containers is NOT passthrough
-    for name in "c1" "c2"; do
-        run_podman container inspect ${podname}-${!name} --format "{{.HostConfig.LogConfig.Type}}"
+    local name=c1 suffix
+    for suffix in "$c1" "$c2"; do
+        run_podman container inspect "${podname}-${suffix}" --format "{{.HostConfig.LogConfig.Type}}"
         assert $output != "passthrough"
         # check that we can get the logs with passthrough when we run in a systemd unit
-        run_podman logs ${podname}-${!name}
+        run_podman logs "${podname}-${suffix}"
         assert "$output" == "$name stdout
 $name stderr" "logs work with passthrough"
+        name=c2
     done
 
     # we cannot assume the ordering between a b, this depends on timing and would flake in CI
