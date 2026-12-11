@@ -18,6 +18,8 @@ pub struct OverlayDriver;
 impl OverlayDriver {
     /// Initialize a Copy-On-Write layer for a container using base image rootfs.
     pub fn create_cow_layer(bundle_dir: &Path, base_rootfs: &Path) -> Result<OverlayBundle> {
+        #[cfg(unix)]
+        let _image_lease = super::managed_rootfs::read(base_rootfs)?;
         let upper_dir = bundle_dir.join("upper");
         let work_dir = bundle_dir.join("work");
         let merged_dir = bundle_dir.join("rootfs");
@@ -29,7 +31,10 @@ impl OverlayDriver {
         // Try mounting native OverlayFS if on Linux
         #[cfg(target_os = "linux")]
         {
-            if let Ok(()) = Self::mount_overlay(base_rootfs, &upper_dir, &work_dir, &merged_dir) {
+            // Managed CRI images can be reclaimed after the bundle gets its own snapshot.
+            if _image_lease.is_none()
+                && let Ok(()) = Self::mount_overlay(base_rootfs, &upper_dir, &work_dir, &merged_dir)
+            {
                 return Ok(OverlayBundle {
                     lower_dir: base_rootfs.to_path_buf(),
                     upper_dir,

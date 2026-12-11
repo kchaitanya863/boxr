@@ -56,8 +56,9 @@ pub(crate) async fn pull_with_client(
     })?;
     crate::guardrails::DiskGuard::ensure_headroom(&image_dir, compressed_size)?;
     let staging = tempfile::Builder::new()
-        .prefix(".cri-image-")
+        .prefix(crate::storage::managed_rootfs::PREFIX)
         .tempdir_in(&image_dir)?;
+    let _publication_lease = crate::storage::managed_rootfs::stage(staging.path())?;
     let rootfs_dir = staging.path().join("rootfs");
     fs::create_dir(&rootfs_dir)?;
     let mut size = i64::try_from(manifest_bytes.len() + config_bytes.len())?;

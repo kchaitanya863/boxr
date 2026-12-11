@@ -150,6 +150,8 @@ impl ImageBuilder {
         let mut current_rootfs = temp_dir.path().join("stage-0");
         fs::create_dir_all(&current_rootfs)?;
         let mut current_rootfs_is_shared = false;
+        #[cfg(unix)]
+        let mut image_leases = Vec::new();
         let mut prev_layer_rootfs: Option<PathBuf> = None;
         let mut current_config = ExecutionConfig::default();
         let mut current_stage_name: Option<String> = None;
@@ -306,6 +308,10 @@ impl ImageBuilder {
                         };
 
                         let base_rf = PathBuf::from(&base_record.rootfs_path);
+                        #[cfg(unix)]
+                        if let Some(lease) = crate::storage::managed_rootfs::read(&base_rf)? {
+                            image_leases.push(lease);
+                        }
                         let pw_file = base_rf.join("etc/passwd");
                         let needs_pw_clean = fs::read_to_string(&pw_file)
                             .map(|s| s.contains(":container user:"))
@@ -832,6 +838,8 @@ impl ImageBuilder {
                         opts.context_dir.clone()
                     };
 
+                    #[cfg(unix)]
+                    let _image_lease = crate::storage::managed_rootfs::read(&source_root)?;
                     let mut resolved_sources: Vec<PathBuf> = Vec::new();
                     for s in src {
                         if s.contains("..") {

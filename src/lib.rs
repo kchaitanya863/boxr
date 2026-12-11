@@ -8322,7 +8322,10 @@ pub async fn start_container_with_home(
                 }
             })
         {
-            OverlayDriver::create_hardlink_tree(Path::new(&img_rec.rootfs_path), &rootfs)
+            let source = Path::new(&img_rec.rootfs_path);
+            #[cfg(unix)]
+            let _image_lease = storage::managed_rootfs::read(source)?;
+            OverlayDriver::create_hardlink_tree(source, &rootfs)
                 .context("restoring empty container rootfs")?;
         }
     }

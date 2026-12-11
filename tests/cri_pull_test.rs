@@ -253,6 +253,18 @@ async fn run_grpc_pull_test(port: u16) {
         image: response.image_ref.clone(),
         ..Default::default()
     };
+    let active = dir.path().join("active");
+    let snapshot = boxr::storage::overlay::OverlayDriver::create_cow_layer(
+        &active,
+        std::path::Path::new(&first.rootfs_path),
+    )
+    .unwrap();
+    let latest = store.find(&response.image_ref).unwrap();
+    let mut shared = latest.clone();
+    shared.reference = "shared".into();
+    shared.id = digest(b"another image sharing the same rootfs");
+    shared.config_digest = shared.id.clone();
+    store.add_primary_checked(shared.clone()).unwrap();
     client
         .remove_image(RemoveImageRequest {
             image: Some(image.clone()),
@@ -271,14 +283,38 @@ async fn run_grpc_pull_test(port: u16) {
             .image
             .is_none()
     );
-    assert!(std::path::Path::new(&first.rootfs_path).exists());
+    assert!(!std::path::Path::new(&first.rootfs_path).exists());
+    assert!(std::path::Path::new(&latest.rootfs_path).exists());
+    assert_eq!(
+        std::fs::read(snapshot.merged_dir.join("sentinel")).unwrap(),
+        b"keep"
+    );
+    client
+        .remove_image(RemoveImageRequest {
+            image: Some(ImageSpec {
+                image: shared.id,
+                ..Default::default()
+            }),
+        })
+        .await
+        .unwrap();
+    assert!(!std::path::Path::new(&latest.rootfs_path).exists());
+    let reclaimed = client
+        .image_fs_info(ImageFsInfoRequest {})
+        .await
+        .unwrap()
+        .into_inner();
     assert!(
-        after.image_filesystems[0]
-            .inodes_used
+        reclaimed.image_filesystems[0]
+            .used_bytes
             .as_ref()
             .unwrap()
             .value
-            > 0
+            < after.image_filesystems[0]
+                .used_bytes
+                .as_ref()
+                .unwrap()
+                .value
     );
     server.abort();
     registry_server.abort();

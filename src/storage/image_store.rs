@@ -337,6 +337,10 @@ impl ImageStore {
                 parents: data.parents.clone(),
             }
         };
+        #[cfg(unix)]
+        for image in &filtered.images {
+            super::managed_rootfs::check_publish(Path::new(&image.rootfs_path), self.home())?;
+        }
         self.save_primary_unlocked(&filtered)
     }
 
@@ -494,8 +498,8 @@ impl ImageStore {
         self.add_impl(record, true)
     }
 
-    /// Remove all primary-index aliases for the image identified by `query`.
-    /// Image data is retained so existing container root filesystems remain safe.
+    /// Remove all primary-index aliases for the image and collect unused
+    /// generations published with CRI rootfs lease tracking.
     pub fn remove_primary_image_checked(&self, query: &str) -> Result<bool> {
         crate::storage::index_lock::with_index_lock(&self.index_file, || {
             let mut data = self.load_primary_checked()?;
@@ -505,6 +509,11 @@ impl ImageStore {
                 .rev()
                 .find(|image| query_matches_image(image, query))
             else {
+                #[cfg(unix)]
+                super::managed_rootfs::collect(
+                    self.home(),
+                    data.images.iter().map(|img| Path::new(&img.rootfs_path)),
+                )?;
                 return Ok(false);
             };
             let identifier = if selected.config_digest.is_empty() {
@@ -540,6 +549,11 @@ impl ImageStore {
                 }
             }
             self.save_primary_unlocked(&data)?;
+            #[cfg(unix)]
+            super::managed_rootfs::collect(
+                self.home(),
+                data.images.iter().map(|img| Path::new(&img.rootfs_path)),
+            )?;
             Ok(true)
         })
     }
@@ -551,6 +565,8 @@ impl ImageStore {
             } else {
                 self.load_unlocked()
             };
+            #[cfg(unix)]
+            super::managed_rootfs::check_publish(Path::new(&record.rootfs_path), self.home())?;
             fn norm_arch(a: &str) -> &str {
                 match a {
                     "x86_64" => "amd64",
@@ -747,6 +763,16 @@ impl ImageStore {
                         || img.manifest_digest == removed.manifest_digest
                 });
                 let rootfs = PathBuf::from(&removed.rootfs_path);
+                #[cfg(unix)]
+                if super::managed_rootfs::is_managed(&rootfs) {
+                    if !is_shared {
+                        super::managed_rootfs::collect(
+                            self.home(),
+                            data.images.iter().map(|img| Path::new(&img.rootfs_path)),
+                        )?;
+                    }
+                    return Ok(removed);
+                }
                 let store_root = self.index_file.parent().unwrap_or(Path::new("."));
                 let is_local_to_store = rootfs.starts_with(store_root)
                     && !removed

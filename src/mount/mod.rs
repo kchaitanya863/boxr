@@ -139,6 +139,8 @@ impl MountManager {
             .ok_or_else(|| anyhow!("Image '{}' not found", query))?;
 
         let rootfs = PathBuf::from(&img.rootfs_path);
+        #[cfg(unix)]
+        crate::storage::managed_rootfs::keep_external(&rootfs)?;
         if !rootfs.exists() {
             return Err(anyhow!(
                 "Image '{}' rootfs not found at {}",

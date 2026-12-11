@@ -3,6 +3,8 @@ pub mod db_config;
 pub mod external;
 pub mod image_store;
 pub mod index_lock;
+#[cfg(unix)]
+pub(crate) mod managed_rootfs;
 pub mod overlay;
 pub mod traits;
 

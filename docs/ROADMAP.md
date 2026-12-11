@@ -51,6 +51,7 @@ Focus: Enable Kubernetes workloads, WebAssembly integration, and cryptographic s
 
 - [ ] **[v0.5.0: Kubernetes CRI (Container Runtime Interface) v1 Endpoint](https://github.com/kchaitanya863/boxr/milestone/4)** — Tracking Issue: **[#494](https://github.com/kchaitanya863/boxr/issues/494)**
   - Implement native gRPC CRI v1 server (`/run/boxr/cri.sock`) implementing `RuntimeService` and `ImageService`.
+  - CRI image removal reclaims unused, lease-tracked pull generations. Container bundles use independent snapshots for these images. Legacy image data and generations exposed through external indexes or image mounts are retained conservatively.
   - Direct integration with `k3s`, `k0s`, and `kubelet` without requiring `containerd` or `cri-o`.
   - Full compliance with Kubernetes CRI v1 specifications (`k8s.io/cri-api`) validated against `critest`.
   - Low-overhead rootless Kubernetes node execution for edge computing and single-board computers (Raspberry Pi, industrial IoT).
