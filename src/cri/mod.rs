@@ -32,6 +32,7 @@ struct Cri {
 macro_rules! runtime_service {
     (implemented { $( $implemented:ident : $input:ty => $output:ty ),* $(,)? }
      pending { $( $method:ident : $request:ty => $response:ty ),* $(,)? }
+     checkpoints { $( $checkpoint:ident : $checkpoint_request:ty => $checkpoint_response:ty ),* $(,)? }
      streams { $( $associated:ident, $stream:ident, $stream_request:ty, $stream_response:ident,
                   $list:ident, $list_request:expr, $list_field:ident, $stream_field:ident; )* }) => {
         #[tonic::async_trait]
@@ -44,6 +45,20 @@ macro_rules! runtime_service {
                     runtime_api_version: "v1".into(),
                 }))
             }
+
+            $(
+                async fn $checkpoint(&self, request: Request<$checkpoint_request>) -> Result<Response<$checkpoint_response>, Status> {
+                    #[cfg(target_os = "linux")]
+                    {
+                        self.lifecycle.$checkpoint(request).await.map(Response::new)
+                    }
+                    #[cfg(not(target_os = "linux"))]
+                    {
+                        let _ = request;
+                        Err(Status::unimplemented("CRI checkpoint and restore require Linux and optional CRIU"))
+                    }
+                }
+            )*
 
             $(
                 async fn $implemented(&self, request: Request<$input>) -> Result<Response<$output>, Status> {
@@ -143,6 +158,8 @@ runtime_service! {
     list_pod_sandbox_metrics: ListPodSandboxMetricsRequest => ListPodSandboxMetricsResponse,
     }
     pending {
+    }
+    checkpoints {
     checkpoint_container: CheckpointContainerRequest => CheckpointContainerResponse,
     checkpoint_pod: CheckpointPodRequest => CheckpointPodResponse,
     restore_pod: RestorePodRequest => RestorePodResponse,

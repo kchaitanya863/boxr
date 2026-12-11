@@ -53,6 +53,8 @@ struct TargetNamespaceFds {
     pid: Option<fs::File>,
 }
 
+pub(crate) mod cri_checkpoint;
+
 fn open_container_target_ns(bundle_path: &Path, target: &str, ns: &str) -> Result<fs::File> {
     let store = if let Some(home) = bundle_path.parent().and_then(|p| p.parent()) {
         crate::storage::ContainerStore::with_home(home.to_path_buf())
@@ -2373,6 +2375,23 @@ pub fn run_trampoline(args: &[String]) -> Result<i32> {
             Some("disabled") | Some("no-conmon")
         )
     });
+    if spec
+        .annotations
+        .as_ref()
+        .is_some_and(|annotations| annotations.contains_key("boxr.cri.cgroup"))
+        && bundle_path.join("cri-restore.json").try_exists()?
+    {
+        return cri_checkpoint::restore(bundle_path, &spec).map_err(|error| {
+            if let Err(failure) =
+                fs::write(bundle_path.join("cri-restore.error"), format!("{error:#}"))
+            {
+                return error.context(format!(
+                    "recording CRIU restore failure also failed: {failure}"
+                ));
+            }
+            error
+        });
+    }
     if !skip_cgroup_migration {
         if let Ok(cgroup_mgr) = crate::cgroups::CgroupV2Manager::for_bundle(bundle_path) {
             let mut limits = crate::cgroups::ResourceLimits::default();
