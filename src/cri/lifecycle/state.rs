@@ -120,6 +120,7 @@ pub(super) struct PodNetwork {
 
 pub(super) struct Store {
     path: PathBuf,
+    journal: super::state_journal::Journal,
     _lock: File,
 }
 
@@ -139,16 +140,26 @@ impl Store {
             return Err(std::io::Error::last_os_error())
                 .context("CRI state is already in use by another server");
         }
-        let store = Self {
-            path: directory.join("state.json"),
-            _lock: lock,
+        let path = directory.join("state.json");
+        let (journal, data) = super::state_journal::Journal::open(&directory)?;
+        File::open(home)?.sync_all()?;
+        let journal_exists = data.is_some();
+        let data = match data {
+            Some(data) => Some(data),
+            None => match fs::read(&path) {
+                Ok(data) => Some(data),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                Err(error) => return Err(error).context("reading persisted CRI state"),
+            },
         };
-        let mut state: State = match fs::read(&store.path) {
-            Ok(content) => {
-                serde_json::from_slice(&content).context("parsing persisted CRI state")?
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => State::default(),
-            Err(error) => return Err(error).context("reading persisted CRI state"),
+        let mut state: State = match data {
+            Some(data) => serde_json::from_slice(&data).context("parsing persisted CRI state")?,
+            None => State::default(),
+        };
+        let store = Self {
+            path,
+            journal,
+            _lock: lock,
         };
         if let Some(root) = &state.cgroup_root {
             state.cgroup_roots.insert(root.clone());
@@ -185,19 +196,34 @@ impl Store {
             }
             container.config()?;
         }
+        if journal_exists {
+            store.refresh_readable_snapshot(&serde_json::to_vec(&state)?);
+        }
         Ok((store, state))
     }
 
     pub fn save(&self, state: &State) -> Result<()> {
+        let data = serde_json::to_vec(state)?;
+        if self.journal.commit(&data)? {
+            self.refresh_readable_snapshot(&data);
+        }
+        Ok(())
+    }
+
+    fn refresh_readable_snapshot(&self, data: &[u8]) {
+        if let Err(error) = self.publish_readable_snapshot(data) {
+            eprintln!("CRI state committed, but could not publish state.json: {error:#}");
+        }
+    }
+
+    fn publish_readable_snapshot(&self, data: &[u8]) -> Result<()> {
         let mut file = tempfile::NamedTempFile::new_in(
             self.path.parent().context("missing CRI state directory")?,
         )?;
-        file.write_all(&serde_json::to_vec(state)?)?;
-        file.as_file().sync_all()?;
+        file.write_all(data)?;
         file.persist(&self.path)
             .map_err(|error| error.error)
-            .context("publishing CRI state")?;
-        File::open(self.path.parent().context("missing CRI state directory")?)?.sync_all()?;
+            .context("publishing readable CRI state snapshot")?;
         Ok(())
     }
 }
@@ -264,6 +290,74 @@ mod tests {
         )
         .unwrap();
         assert!(Store::open(dir.path()).is_err());
+    }
+
+    #[test]
+    fn legacy_state_can_migrate_to_journal() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cri/state.json");
+        fs::create_dir(dir.path().join("cri")).unwrap();
+        let root = PathBuf::from("/sys/fs/cgroup/boxr-state-test/boxr-cri");
+        fs::write(
+            &path,
+            serde_json::to_vec(&State {
+                cgroup_root: Some(root.clone()),
+                ..State::default()
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        let (store, imported) = Store::open(dir.path()).unwrap();
+        assert_eq!(imported.cgroup_root.as_ref(), Some(&root));
+        store.save(&imported).unwrap();
+        drop(store);
+        fs::remove_file(&path).unwrap();
+        let (_, reopened) = Store::open(dir.path()).unwrap();
+        assert_eq!(reopened.cgroup_root, Some(root));
+        assert!(path.exists());
+    }
+
+    #[test]
+    fn synced_state_survives_process_death_before_json_publication() {
+        use std::os::unix::process::ExitStatusExt;
+
+        const CHILD_HOME: &str = "BOXR_CRI_STATE_CRASH_TEST_HOME";
+        let root = PathBuf::from("/sys/fs/cgroup/boxr-state-test/boxr-cri");
+        if let Some(home) = std::env::var_os(CHILD_HOME) {
+            let (store, mut state) = Store::open(Path::new(&home)).unwrap();
+            state.cgroup_root = Some(root);
+            assert!(
+                store
+                    .journal
+                    .commit(&serde_json::to_vec(&state).unwrap())
+                    .unwrap()
+            );
+            unsafe { libc::kill(libc::getpid(), libc::SIGKILL) };
+            unreachable!("failed to stop crash fixture");
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let (store, state) = Store::open(dir.path()).unwrap();
+        store.save(&state).unwrap();
+        let previous = fs::read(&store.path).unwrap();
+        drop(store);
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                &format!(
+                    "{}::synced_state_survives_process_death_before_json_publication",
+                    module_path!().trim_start_matches("boxr::")
+                ),
+            ])
+            .env(CHILD_HOME, dir.path())
+            .status()
+            .unwrap();
+        assert_eq!(status.signal(), Some(libc::SIGKILL));
+        let path = dir.path().join("cri/state.json");
+        assert_eq!(fs::read(&path).unwrap(), previous);
+        let (_, reopened) = Store::open(dir.path()).unwrap();
+        assert_eq!(reopened.cgroup_root, Some(root));
+        assert_ne!(fs::read(path).unwrap(), previous);
     }
 
     #[test]

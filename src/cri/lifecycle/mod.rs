@@ -23,6 +23,7 @@ mod pty;
 mod resources;
 mod sandboxes;
 mod state;
+mod state_journal;
 mod stats;
 mod status;
 pub(super) mod streaming;
