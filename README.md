@@ -565,6 +565,10 @@ within `10.88.0.0/16` uses the bridge; off-subnet traffic still uses user-mode
 networking. This test fixture does not provide multi-node networking. Stop its
 containers and server before running `sh scripts/cri_test_bridge.sh down`.
 This is not yet a Kubernetes-ready or CRI-conformant runtime.
+Experimental CRI process checkpoint/restore uses optional CRIU, preserves actual
+process memory, and defers restored application execution until `StartContainer`.
+See [CRI checkpoints](docs/CRI_CHECKPOINTS.md) for prerequisites, transactional
+behavior, supported namespaces, and explicit limitations.
 The default socket is `/run/boxr/cri.sock`;
 its parent directory must already exist, be owned by the current user, and be
 inaccessible to group and others. Existing socket paths are never replaced: remove

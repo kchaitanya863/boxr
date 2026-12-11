@@ -10,6 +10,10 @@ use tokio::sync::Mutex;
 use tonic::Status;
 
 mod cgroups;
+mod checkpoint;
+mod checkpoint_capture;
+mod checkpoint_io;
+mod checkpoint_mounts;
 mod container_status;
 mod containers;
 pub(super) mod events;
@@ -21,6 +25,7 @@ mod options;
 mod pod_stats;
 mod pty;
 mod resources;
+mod restore;
 mod sandboxes;
 mod state;
 mod state_journal;
@@ -34,7 +39,7 @@ pub(super) struct Lifecycle {
     home: PathBuf,
     images: Arc<ImageStore>,
     store: Store,
-    state: Mutex<State>,
+    state: Arc<Mutex<State>>,
     streaming: streaming::Registry,
     events: events::EventHub,
 }
@@ -69,14 +74,29 @@ impl Lifecycle {
         );
         exec::cleanup_pending(&state)?;
         store.save(&state)?;
-        Ok(Self {
+        let runtime = Self {
             home,
             images,
             store,
-            state: Mutex::new(state),
+            state: Arc::new(Mutex::new(state)),
             streaming: streaming::Registry::default(),
             events: events::EventHub::new(),
-        })
+        };
+        {
+            let mut state = runtime
+                .state
+                .try_lock()
+                .context("locking startup CRI state")?;
+            for marker in state.pending_restores.clone() {
+                runtime
+                    .cleanup_restore(&mut state, &marker)
+                    .context("rolling back interrupted CRI restore")?;
+            }
+            runtime
+                .recover_prepared_restores(&state)
+                .context("recovering committed CRI process restores")?;
+        }
+        Ok(runtime)
     }
 }
 
@@ -167,8 +187,19 @@ impl Lifecycle {
             .await
             .context("starting native CRI container")?;
         let bundle = self.bundle(id)?;
+        let restore = bundle.join("cri-restore.json").try_exists()?;
         for _ in 0..150 {
+            if restore {
+                match fs::read_to_string(bundle.join("cri-restore.error")) {
+                    Ok(error) => bail!("restoring checkpointed process: {error}"),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(error).context("reading CRIU restore failure"),
+                }
+            }
             if bundle.join("boxr-exitcode").exists() {
+                if restore && !bundle.join("cri-restore.started").try_exists()? {
+                    bail!("CRIU restore exited before restoring the process; see container log");
+                }
                 return Ok(None);
             }
             match fs::read_to_string(bundle.join("container.pid")) {
@@ -186,7 +217,9 @@ impl Lifecycle {
                         }
                         Err(error) => return Err(error).context("capturing container identity"),
                     };
-                    if process.running()? {
+                    if process.running()?
+                        && (!restore || bundle.join("cri-restore.started").try_exists()?)
+                    {
                         return Ok(Some(process));
                     }
                 }

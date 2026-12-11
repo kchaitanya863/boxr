@@ -100,6 +100,8 @@ impl Container {
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub(super) struct State {
+    #[serde(default)]
+    pub pending_restores: BTreeSet<String>,
     pub cgroup_root: Option<PathBuf>,
     #[serde(default)]
     pub cgroup_roots: BTreeSet<PathBuf>,
@@ -169,6 +171,9 @@ impl Store {
             if root.file_name().and_then(|name| name.to_str()) != Some("boxr-cri") {
                 bail!("invalid persisted CRI cgroup root");
             }
+        }
+        for marker in &state.pending_restores {
+            validate_id(marker).context("invalid persisted CRI restore transaction")?;
         }
         for (id, sandbox) in &state.sandboxes {
             validate_id(id)?;
