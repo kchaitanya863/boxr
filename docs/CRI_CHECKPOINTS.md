@@ -74,6 +74,8 @@ when necessary.
 - Caller-provided mounts and devices, populated `/dev/shm`, saved SysV IPC
   objects, shared-memory images, and memfds are rejected rather than silently
   restored with broken sharing.
+- Boxr-generated file mounts such as `/run/.containerenv` are preserved,
+  including when their bind sources share a filesystem with the container rootfs.
 - Established network connections are not migrated. CRIU reports unsupported
   socket and kernel state as errors; the runtime does not substitute a restart.
 - CRIU images are architecture/kernel dependent, not portable OCI images.

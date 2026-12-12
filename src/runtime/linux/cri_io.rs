@@ -31,6 +31,33 @@ pub(super) fn release_supervisor_stdin(spec: &super::Spec) -> Result<()> {
     Ok(())
 }
 
+pub(super) fn bind_closed_stdin_in_container(spec: &super::Spec) -> Result<()> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
+
+    if spec.process.terminal
+        || !spec.annotations.as_ref().is_some_and(|annotations| {
+            annotations.contains_key("boxr.cri.stdinOnce")
+                && annotations.get("boxr.attach_stdin").map(String::as_str) == Some("false")
+        })
+    {
+        return Ok(());
+    }
+
+    // Keep the null descriptor on a mount CRIU can see in the container.
+    let null = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open("/dev/null")?;
+    let metadata = null.metadata()?;
+    if !metadata.file_type().is_char_device() || metadata.rdev() != nix::sys::stat::makedev(1, 3) {
+        bail!("container /dev/null is not the null device");
+    }
+    if unsafe { libc::dup2(null.as_raw_fd(), libc::STDIN_FILENO) } < 0 {
+        return Err(io::Error::last_os_error()).context("binding container stdin to /dev/null");
+    }
+    Ok(())
+}
+
 pub(crate) fn socket_path(bundle: &Path) -> Result<(File, PathBuf)> {
     let directory = File::open(bundle)?;
     let path = PathBuf::from(format!(

@@ -7559,6 +7559,7 @@ fn run_container_child(
         let _ = nix::mount::umount2("/.oldroot", nix::mount::MntFlags::MNT_DETACH);
         let _ = fs::remove_dir("/.oldroot");
     }
+    cri_io::bind_closed_stdin_in_container(spec)?;
 
     // Mount proc inside the new container rootfs (now isolated from host proc)
     let _ = fs::create_dir_all("/proc");

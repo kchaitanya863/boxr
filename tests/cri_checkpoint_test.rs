@@ -369,6 +369,15 @@ async fn live_multi_container_checkpoint_restores_memory_only_after_start() -> R
             .iter()
             .map(|id| identity(id))
             .collect::<Result<Vec<_>>>()?;
+        let container_env = ids
+            .iter()
+            .map(|id| {
+                let pid = init_pid(id)?;
+                Ok(std::fs::read(format!(
+                    "/proc/{pid}/root/run/.containerenv"
+                ))?)
+            })
+            .collect::<Result<Vec<_>>>()?;
         let before = vec![
             counter(&mut client, &ids[0]).await?,
             counter(&mut client, &ids[1]).await?,
@@ -563,6 +572,11 @@ async fn live_multi_container_checkpoint_restores_memory_only_after_start() -> R
                     "restored memory limit was not applied"
                 );
                 let pid = init_pid(&container.container_id)?;
+                ensure!(
+                    std::fs::read(format!("/proc/{pid}/root/run/.containerenv"))?
+                        == container_env[index],
+                    "restored container metadata mount changed"
+                );
                 let sandbox_pid = init_pid(&restore.pod_sandbox_id)?;
                 for namespace in ["ipc", "net"] {
                     ensure!(

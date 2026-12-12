@@ -34,6 +34,7 @@ pub(super) fn capture(
             .ok_or_else(|| Status::internal("missing checkpoint filesystem type"))?;
         mounts.push((
             fields[2].to_owned(),
+            fields[3].to_owned(),
             fields[4].to_owned(),
             filesystem.to_string(),
             fields[0]
@@ -41,16 +42,15 @@ pub(super) fn capture(
                 .map_err(|error| internal(error.into()))?,
         ));
     }
-    let root_device = mounts
+    let (root_device, root_mount, ..) = mounts
         .iter()
-        .find(|(_, path, _, _)| path == "/")
-        .map(|(device, _, _, _)| device)
+        .find(|(_, _, path, _, _)| path == "/")
         .context("checkpoint has no root mount")
         .map_err(internal)?;
     let external = directory.join("external");
     fs::create_dir(&external).map_err(|error| internal(error.into()))?;
     let mut result = Vec::new();
-    for (device, path, filesystem, mount_id) in &mounts {
+    for (device, mount_root, path, filesystem, mount_id) in &mounts {
         operation.check()?;
         let source = PathBuf::from(format!("/proc/{pid}/root")).join(path.trim_start_matches('/'));
         if !visible(&source, *mount_id)
@@ -58,7 +58,7 @@ pub(super) fn capture(
             .map_err(internal)?
             && mounts
                 .iter()
-                .filter(|(_, other, _, _)| other == path)
+                .filter(|(_, _, other, _, _)| other == path)
                 .count()
                 == 1
         {
@@ -79,11 +79,11 @@ pub(super) fn capture(
                 "fusectl",
             ]
             .contains(&filesystem.as_str());
-        if path == "/"
-            || !host_pseudo
-                && path != "/dev/shm"
-                && (rooted.contains(device) || device == root_device)
-        {
+        // A bind source on the rootfs device can still be outside its subtree,
+        // notably bundle files such as /run/.containerenv on a copied rootfs.
+        let rooted_in_container = rooted.contains(device)
+            || device == root_device && Path::new(mount_root).starts_with(root_mount);
+        if path == "/" || !host_pseudo && path != "/dev/shm" && rooted_in_container {
             continue;
         }
         let metadata = fs::metadata(&source)
