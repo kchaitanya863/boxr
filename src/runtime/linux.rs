@@ -45,6 +45,108 @@ pub(crate) fn remove_cri_bundle(path: &std::path::Path) -> Result<()> {
     cri_cleanup::remove_bundle(path)
 }
 
+fn validate_char_device_source(source: &Path) -> Result<()> {
+    use std::os::unix::fs::FileTypeExt;
+
+    let metadata = fs::symlink_metadata(source)
+        .with_context(|| format!("Inspect device source {:?}", source))?;
+    if !metadata.file_type().is_char_device() {
+        return Err(anyhow!(
+            "Device source {:?} is not a character device",
+            source
+        ));
+    }
+    Ok(())
+}
+
+fn ensure_mountpoint_directory(path: &Path) -> Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_dir() => Ok(()),
+        Ok(_) => Err(anyhow!("Mountpoint {:?} is not a directory", path)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            fs::create_dir(path).with_context(|| format!("Create mountpoint directory {:?}", path))
+        }
+        Err(error) => {
+            Err(error).with_context(|| format!("Inspect mountpoint directory {:?}", path))
+        }
+    }
+}
+
+fn ensure_dev_mountpoint_file(path: &Path) -> Result<()> {
+    use std::os::unix::fs::FileTypeExt;
+
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_file() || metadata.file_type().is_char_device() => {
+            Ok(())
+        }
+        Ok(metadata) if metadata.file_type().is_symlink() => {
+            fs::remove_file(path)
+                .with_context(|| format!("Remove device mountpoint symlink {:?}", path))?;
+            fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(path)
+                .with_context(|| format!("Create device mountpoint {:?}", path))?;
+            Ok(())
+        }
+        Ok(_) => Err(anyhow!("Device mountpoint {:?} is not a file", path)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(path)
+                .with_context(|| format!("Create device mountpoint {:?}", path))?;
+            Ok(())
+        }
+        Err(error) => Err(error).with_context(|| format!("Inspect device mountpoint {:?}", path)),
+    }
+}
+
+fn dev_mount_target(dev_root: &Path, destination: &str) -> Result<Option<PathBuf>> {
+    let Some(relative) = destination.strip_prefix("/dev/") else {
+        return Ok(None);
+    };
+    if relative.is_empty() || matches!(relative, "pts" | "shm" | "mqueue") {
+        return Ok(None);
+    }
+
+    let relative_path = Path::new(relative);
+    if relative_path
+        .components()
+        .any(|component| !matches!(component, std::path::Component::Normal(_)))
+    {
+        return Err(anyhow!(
+            "Invalid device mount destination {:?}",
+            destination
+        ));
+    }
+    Ok(Some(dev_root.join(relative_path)))
+}
+
+fn mount_dev_bind(source: &Path, target: &Path, require_char_device: bool) -> Result<()> {
+    if require_char_device {
+        validate_char_device_source(source)?;
+    }
+
+    mount(
+        Some(source),
+        target,
+        None::<&str>,
+        MsFlags::MS_BIND,
+        None::<&str>,
+    )
+    .with_context(|| format!("Bind mount device {:?} at {:?}", source, target))?;
+    mount(
+        None::<&str>,
+        target,
+        None::<&str>,
+        MsFlags::MS_BIND | MsFlags::MS_REMOUNT | MsFlags::MS_NOSUID | MsFlags::MS_NOEXEC,
+        None::<&str>,
+    )
+    .with_context(|| format!("Harden device mount at {:?}", target))?;
+    Ok(())
+}
+
 struct TargetNamespaceFds {
     user: Option<fs::File>,
     ipc: Option<fs::File>,
@@ -420,6 +522,24 @@ fn apply_spec_namespace_joins(
         }
     }
     Ok(state)
+}
+
+/// True when the spec intentionally shares an existing PID namespace (host or joined).
+/// Only then may proc setup fall back to binding the caller's `/proc`, because a fresh
+/// proc mount can legitimately fail with EPERM for a PID namespace owned by another userns.
+fn spec_shares_pid_namespace(spec: &Spec) -> bool {
+    let annotated = spec
+        .annotations
+        .as_ref()
+        .and_then(|a| a.get("boxr.pid"))
+        .is_some_and(|v| !v.is_empty() && v != "private");
+    let joined = spec.linux.as_ref().is_some_and(|linux| {
+        linux
+            .namespaces
+            .iter()
+            .any(|ns| ns.ns_type == "pid" && ns.path.is_some())
+    });
+    annotated || joined
 }
 
 fn apply_spec_pid_namespace_join(
@@ -2334,6 +2454,37 @@ fn apply_process_oom_score(spec: &Spec) -> Result<()> {
     Ok(())
 }
 
+fn restrict_userns_rootfs_permissions(rootfs: &Path, bundle_path: &Path) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    fs::set_permissions(rootfs, fs::Permissions::from_mode(0o755))
+        .context("Restrict rootfs permissions for user namespace")?;
+    fs::set_permissions(bundle_path, fs::Permissions::from_mode(0o755))
+        .context("Restrict bundle permissions for user namespace")?;
+    for sub in ["etc", "dev", "proc", "sys", "run", "tmp", "var/tmp"] {
+        let path = rootfs.join(sub);
+        if !path.exists() {
+            fs::create_dir_all(&path)
+                .with_context(|| format!("Create rootfs directory {:?}", path))?;
+        }
+        let mode = if sub == "tmp" || sub == "var/tmp" {
+            0o1777
+        } else {
+            0o755
+        };
+        fs::set_permissions(&path, fs::Permissions::from_mode(mode))
+            .with_context(|| format!("Restrict rootfs directory permissions for {:?}", path))?;
+    }
+    for file in ["etc/hosts", "etc/resolv.conf", "etc/passwd", "etc/group"] {
+        let path = rootfs.join(file);
+        if path.exists() {
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o644))
+                .with_context(|| format!("Restrict rootfs file permissions for {:?}", path))?;
+        }
+    }
+    Ok(())
+}
+
 pub fn run_trampoline(args: &[String]) -> Result<i32> {
     #[cfg(unix)]
     unsafe {
@@ -2462,35 +2613,7 @@ pub fn run_trampoline(args: &[String]) -> Result<i32> {
             || a.contains_key("boxr.gid_maps")
     }) {
         use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&abs_rootfs, fs::Permissions::from_mode(0o777));
-        let _ = fs::set_permissions(bundle_path, fs::Permissions::from_mode(0o777));
-        let mut cur_anc = abs_rootfs.parent();
-        while let Some(p) = cur_anc {
-            if p == Path::new("/") || p == Path::new("/tmp") {
-                break;
-            }
-            let mode = if p == bundle_path { 0o777 } else { 0o755 };
-            let _ = fs::set_permissions(p, fs::Permissions::from_mode(mode));
-            cur_anc = p.parent();
-        }
-        for sub in ["etc", "dev", "proc", "sys", "run", "tmp", "var/tmp"] {
-            let p = abs_rootfs.join(sub);
-            if !p.exists() {
-                let _ = fs::create_dir_all(&p);
-            }
-            let mode = if sub == "tmp" || sub == "var/tmp" {
-                0o1777
-            } else {
-                0o777
-            };
-            let _ = fs::set_permissions(&p, fs::Permissions::from_mode(mode));
-        }
-        for f in ["etc/hosts", "etc/resolv.conf", "etc/passwd", "etc/group"] {
-            let p = abs_rootfs.join(f);
-            if p.exists() {
-                let _ = fs::set_permissions(&p, fs::Permissions::from_mode(0o666));
-            }
-        }
+        restrict_userns_rootfs_permissions(&abs_rootfs, bundle_path)?;
         for m in &mounts {
             let mut m_anc = Some(m.source.as_path());
             while let Some(p) = m_anc {
@@ -6021,14 +6144,15 @@ fn run_container_child(
 
     ensure_etc_mtab_symlink(rootfs);
 
-    // Ensure root filesystem is private (best-effort: uidmap / hardened hosts may EPERM).
-    let _ = mount(
+    // Ensure root filesystem is private before mounting any container filesystems.
+    mount(
         None::<&str>,
         "/",
         None::<&str>,
         MsFlags::MS_REC | MsFlags::MS_PRIVATE,
         None::<&str>,
-    );
+    )
+    .context("Set recursive-private mount propagation for container")?;
 
     // Bind mount rootfs to itself so it is an active mountpoint (requirement for pivot_root)
     mount(
@@ -6042,27 +6166,31 @@ fn run_container_child(
 
     // Mount proc, sysfs, dev inside rootfs
     let proc_path = rootfs.join("proc");
-    let _ = fs::create_dir_all(&proc_path);
-    if mount(
+    ensure_mountpoint_directory(&proc_path)?;
+    let proc_flags = MsFlags::MS_NOSUID | MsFlags::MS_NOEXEC | MsFlags::MS_NODEV;
+    if let Err(e) = mount(
         Some("proc"),
         &proc_path,
         Some("proc"),
-        MsFlags::empty(),
+        proc_flags,
         None::<&str>,
-    )
-    .is_err()
-    {
-        let _ = mount(
+    ) {
+        if !spec_shares_pid_namespace(spec) {
+            return Err(e)
+                .with_context(|| format!("Mount hardened proc filesystem at {:?}", proc_path));
+        }
+        mount(
             Some(Path::new("/proc")),
             &proc_path,
             None::<&str>,
             MsFlags::MS_BIND | MsFlags::MS_REC,
             None::<&str>,
-        );
+        )
+        .with_context(|| format!("Bind shared PID namespace proc at {:?}", proc_path))?;
     }
 
     let sys_path = rootfs.join("sys");
-    let _ = fs::create_dir_all(&sys_path);
+    ensure_mountpoint_directory(&sys_path)?;
     let sysfs_mounted = mount(
         Some("sysfs"),
         &sys_path,
@@ -6490,46 +6618,35 @@ fn run_container_child(
     }
 
     let dev_path = rootfs.join("dev");
-    let _ = fs::create_dir_all(&dev_path);
-    let _ = mount(
+    ensure_mountpoint_directory(&dev_path)?;
+    mount(
         Some("tmpfs"),
         &dev_path,
         Some("tmpfs"),
         MsFlags::MS_NOSUID | MsFlags::MS_STRICTATIME,
         Some("mode=755"),
-    );
+    )
+    .context("Mount container /dev tmpfs")?;
 
     // Populate essential device nodes via bind mount from host
     for dev in &["null", "zero", "full", "random", "urandom", "tty"] {
         let host_dev = Path::new("/dev").join(dev);
         let guest_dev = dev_path.join(dev);
         if host_dev.exists() {
-            let _ = fs::File::create(&guest_dev);
-            let _ = mount(
-                Some(&host_dev),
-                &guest_dev,
-                None::<&str>,
-                MsFlags::MS_BIND,
-                None::<&str>,
-            );
+            ensure_dev_mountpoint_file(&guest_dev)?;
+            mount_dev_bind(&host_dev, &guest_dev, true)?;
         }
     }
     if spec.process.terminal {
         let host_console = Path::new("/dev/null");
         let guest_console = dev_path.join("console");
         if host_console.exists() {
-            let _ = fs::File::create(&guest_console);
-            let _ = mount(
-                Some(host_console),
-                &guest_console,
-                None::<&str>,
-                MsFlags::MS_BIND,
-                None::<&str>,
-            );
+            ensure_dev_mountpoint_file(&guest_console)?;
+            mount_dev_bind(host_console, &guest_console, true)?;
         }
     }
     let mqueue_path = dev_path.join("mqueue");
-    let _ = fs::create_dir_all(&mqueue_path);
+    ensure_mountpoint_directory(&mqueue_path)?;
     let _ = mount(
         Some("mqueue"),
         &mqueue_path,
@@ -6539,17 +6656,11 @@ fn run_container_child(
     );
 
     let console_dev = dev_path.join("console");
-    let _ = fs::File::create(&console_dev);
+    ensure_dev_mountpoint_file(&console_dev)?;
     if let Ok(pty_name) = fs::read_to_string(bundle_path.join("attach-pty")) {
         let p = Path::new(pty_name.trim());
         if p.exists() {
-            let _ = mount(
-                Some(p),
-                &console_dev,
-                None::<&str>,
-                MsFlags::MS_BIND,
-                None::<&str>,
-            );
+            mount_dev_bind(p, &console_dev, true)?;
         } else {
             let _ = mount(
                 Some(Path::new("/proc/self/fd/1")),
@@ -6570,27 +6681,18 @@ fn run_container_child(
     }
 
     for m in &spec.mounts {
-        if let Some(rel_dev) = m.destination.strip_prefix("/dev/") {
-            if !rel_dev.is_empty() && rel_dev != "pts" && rel_dev != "shm" && rel_dev != "mqueue" {
-                let guest_dev = dev_path.join(rel_dev);
-                if let Some(parent) = guest_dev.parent() {
-                    let _ = fs::create_dir_all(parent);
+        if let Some(guest_dev) = dev_mount_target(&dev_path, &m.destination)? {
+            if let Some(parent) = guest_dev.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            let src_path = Path::new(&m.source);
+            if src_path.exists() {
+                if src_path.is_dir() {
+                    let _ = fs::create_dir_all(&guest_dev);
+                } else {
+                    ensure_dev_mountpoint_file(&guest_dev)?;
                 }
-                let src_path = Path::new(&m.source);
-                if src_path.exists() {
-                    if src_path.is_dir() {
-                        let _ = fs::create_dir_all(&guest_dev);
-                    } else {
-                        let _ = fs::File::create(&guest_dev);
-                    }
-                    let _ = mount(
-                        Some(src_path),
-                        &guest_dev,
-                        None::<&str>,
-                        MsFlags::MS_BIND,
-                        None::<&str>,
-                    );
-                }
+                mount_dev_bind(src_path, &guest_dev, false)?;
             }
         }
     }
@@ -7550,20 +7652,15 @@ fn run_container_child(
     let oldroot_path = rootfs.join(".oldroot");
     let _ = fs::create_dir_all(&oldroot_path);
 
-    if let Err(_e) = pivot_root(rootfs, &oldroot_path) {
-        // Fallback to chroot if pivot_root is unsupported
-        nix::unistd::chroot(rootfs)?;
-        chdir("/")?;
-    } else {
-        chdir("/")?;
-        let _ = nix::mount::umount2("/.oldroot", nix::mount::MntFlags::MNT_DETACH);
-        let _ = fs::remove_dir("/.oldroot");
-    }
+    pivot_root(rootfs, &oldroot_path).context("Failed to isolate rootfs with pivot_root")?;
+    chdir("/")?;
+    let _ = nix::mount::umount2("/.oldroot", nix::mount::MntFlags::MNT_DETACH);
+    let _ = fs::remove_dir("/.oldroot");
     cri_io::bind_closed_stdin_in_container(spec)?;
 
     // Mount proc inside the new container rootfs (now isolated from host proc)
     let _ = fs::create_dir_all("/proc");
-    let mut proc_flags = MsFlags::empty();
+    let mut proc_flags = MsFlags::MS_NOSUID | MsFlags::MS_NOEXEC | MsFlags::MS_NODEV;
     if let Some(proc_opts) = spec
         .annotations
         .as_ref()
@@ -7579,13 +7676,16 @@ fn run_container_child(
             }
         }
     }
-    let _ = mount(
+    let proc_result = mount(
         Some("proc"),
         "/proc",
         Some("proc"),
         proc_flags,
         None::<&str>,
     );
+    if !spec_shares_pid_namespace(spec) {
+        proc_result.context("Mount hardened proc filesystem inside container")?;
+    }
     if let Some(sysctls_json) = spec
         .annotations
         .as_ref()
@@ -8193,7 +8293,10 @@ fn run_container_child(
             },
         ];
         unsafe {
-            let _ = libc::syscall(libc::SYS_capset, &hdr as *const _, data.as_ptr());
+            if libc::syscall(libc::SYS_capset, &hdr as *const _, data.as_ptr()) != 0 {
+                return Err(std::io::Error::last_os_error())
+                    .context("Apply requested container capability sets");
+            }
             if ambient_mask == 0 {
                 // PR_CAP_AMBIENT (47), PR_CAP_AMBIENT_CLEAR_ALL (4)
                 let _ = libc::prctl(47, 4, 0, 0, 0);
@@ -8216,7 +8319,10 @@ fn run_container_child(
 
     if spec.process.no_new_privileges == Some(true) {
         unsafe {
-            let _ = libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
+            if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
+                return Err(std::io::Error::last_os_error())
+                    .context("Apply requested no_new_privileges setting");
+            }
         }
     }
 
