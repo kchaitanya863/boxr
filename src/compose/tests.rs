@@ -81,7 +81,7 @@ services:
 
     let mut env_vec = Vec::new();
     if let Some(ef) = &svc.env_file {
-        for path_str in ef.to_vec() {
+        for path_str in ef.paths() {
             if let Ok(content) = fs::read_to_string(&path_str) {
                 for line in content.lines() {
                     let trimmed = line.trim();

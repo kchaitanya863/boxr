@@ -438,7 +438,12 @@ impl ComposeProject {
                 self.build_service_run_args(&svc_name, svc, &container_name, &image_name, detach)?;
 
             if let Some(ex) = existing {
-                let want_cmd = svc.command.as_ref().map(|c| c.to_vec()).unwrap_or_default();
+                let want_cmd = svc
+                    .command
+                    .as_ref()
+                    .map(CommandOrList::to_vec)
+                    .transpose()?
+                    .unwrap_or_default();
                 let same_cmd = want_cmd.is_empty() || ex.command == want_cmd;
                 if same_cmd && matches!(ex.status, crate::storage::ContainerStatus::Running) {
                     println!(" Container {}  Running", container_name);

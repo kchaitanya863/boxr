@@ -249,7 +249,7 @@ dependencies = [
 
 [[package]]
 name = "boxr"
-version = "0.1.74"
+version = "0.1.76"
 dependencies = [
  "anyhow",
  "axum 0.8.9",
@@ -272,6 +272,7 @@ dependencies = [
  "serde_json",
  "serde_yaml",
  "sha2",
+ "shlex",
  "spdystream-rs",
  "tar",
  "tempfile",
