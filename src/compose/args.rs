@@ -72,7 +72,7 @@ impl ComposeProject {
         let root_dir = self.compose_file_path.parent().unwrap_or(Path::new("."));
         let mut env_vec = Vec::new();
         if let Some(ef) = &svc.env_file {
-            for path_str in ef.to_vec() {
+            for path_str in ef.paths() {
                 let p = root_dir.join(&path_str);
                 if let Ok(content) = fs::read_to_string(&p) {
                     for line in content.lines() {
@@ -87,7 +87,12 @@ impl ComposeProject {
         if let Some(env_entries) = &svc.environment {
             env_vec.extend(env_entries.to_vec());
         }
-        let cmd_vec = svc.command.as_ref().map(|c| c.to_vec()).unwrap_or_default();
+        let cmd_vec = svc
+            .command
+            .as_ref()
+            .map(CommandOrList::to_vec)
+            .transpose()?
+            .unwrap_or_default();
         let port_vec = svc.ports.clone().unwrap_or_default();
         let mut vol_vec = Vec::new();
         if let Some(vols) = &svc.volumes {
@@ -197,27 +202,30 @@ impl ComposeProject {
 
         let labels_vec = svc.labels.as_ref().map(|l| l.to_vec()).unwrap_or_default();
         let security_opt_vec = svc.security_opt.clone().unwrap_or_default();
-        let no_healthcheck = svc.healthcheck.as_ref().is_some_and(|h| {
-            h.disable
-                || h.test
-                    .as_ref()
-                    .is_some_and(|t| t.to_vec().first().is_some_and(|s| s == "NONE"))
-        });
-        let health_cmd = if no_healthcheck {
+        let healthcheck_args = svc
+            .healthcheck
+            .as_ref()
+            .and_then(|h| h.test.as_ref())
+            .map(CommandOrList::to_vec)
+            .transpose()?
+            .unwrap_or_default();
+        let no_healthcheck = svc.healthcheck.as_ref().is_some_and(|h| h.disable)
+            || healthcheck_args.first().is_some_and(|s| s == "NONE");
+        let health_cmd = if no_healthcheck || healthcheck_args.is_empty() {
             None
         } else {
-            svc.healthcheck
-                .as_ref()
-                .and_then(|h| h.test.as_ref())
-                .map(|t| {
-                    let v = t.to_vec();
-                    if v.first().is_some_and(|s| s == "CMD" || s == "CMD-SHELL") {
-                        v[1..].join(" ")
-                    } else {
-                        v.join(" ")
-                    }
-                })
+            let mut args = healthcheck_args;
+            if args.first().is_some_and(|s| s == "CMD" || s == "CMD-SHELL") {
+                args.remove(0);
+            }
+            Some(args.join(" "))
         };
+        let entrypoint = svc
+            .entrypoint
+            .as_ref()
+            .map(CommandOrList::to_vec)
+            .transpose()?
+            .and_then(|args| args.into_iter().next());
 
         Ok(RunArgs {
             registry_auth: Default::default(),
@@ -261,10 +269,7 @@ impl ComposeProject {
             network: svc_net,
             disable_content_trust: false,
             gpus: None,
-            entrypoint: svc
-                .entrypoint
-                .as_ref()
-                .and_then(|e| e.to_vec().into_iter().next()),
+            entrypoint,
             tz: Vec::new(),
             env_file: None,
             user: None,

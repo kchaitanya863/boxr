@@ -7,8 +7,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 
-/// Placeholder for `$$` so later interpolation passes do not expand the escaped `$`.
-const LITERAL_DOLLAR: char = '\u{e000}';
+const MAX_INTERPOLATION_DEPTH: usize = 32;
 
 /// Build the substitution environment: `.env` in the project directory, then process
 /// environment (process values override `.env`, matching Compose).
@@ -44,44 +43,39 @@ pub fn interpolate_yaml(
     Ok(())
 }
 
-/// Interpolate `$VAR` / `${VAR}` references until fixed point (Compose re-expands).
+/// Interpolate `$VAR` / `${VAR}` references without re-expanding substituted values.
 pub fn interpolate(input: &str, env: &HashMap<String, String>) -> Result<String> {
-    let mut current = input.to_string();
-    for _ in 0..32 {
-        let next = interpolate_once(&current, env)?;
-        if next == current {
-            return Ok(current.replace(LITERAL_DOLLAR, "$"));
-        }
-        current = next;
-    }
-    bail!("compose variable substitution did not converge after 32 passes");
+    interpolate_inner(input, env, 0)
 }
 
-fn interpolate_once(input: &str, env: &HashMap<String, String>) -> Result<String> {
+fn interpolate_inner(input: &str, env: &HashMap<String, String>, depth: usize) -> Result<String> {
+    if depth > MAX_INTERPOLATION_DEPTH {
+        bail!(
+            "compose variable substitution exceeds nesting limit of {}",
+            MAX_INTERPOLATION_DEPTH
+        );
+    }
+
     let chars: Vec<char> = input.chars().collect();
     let mut out = String::with_capacity(input.len());
     let mut i = 0usize;
     while i < chars.len() {
         if chars[i] == '$' {
             if i + 1 < chars.len() && chars[i + 1] == '$' {
-                out.push(LITERAL_DOLLAR);
+                out.push('$');
                 i += 2;
                 continue;
             }
             if i + 1 < chars.len() && chars[i + 1] == '{' {
                 let start = i + 2;
-                let mut j = start;
-                while j < chars.len() && chars[j] != '}' {
-                    j += 1;
-                }
-                if j >= chars.len() {
-                    out.push('$');
-                    i += 1;
+                if let Some(end) = find_braced_end(&chars, start) {
+                    let inner: String = chars[start..end].iter().collect();
+                    out.push_str(&expand_braced(&inner, env, depth + 1)?);
+                    i = end + 1;
                     continue;
                 }
-                let inner: String = chars[start..j].iter().collect();
-                out.push_str(&expand_braced(&inner, env)?);
-                i = j + 1;
+                out.push('$');
+                i += 1;
                 continue;
             }
             if i + 1 < chars.len() && is_var_start(chars[i + 1]) {
@@ -102,6 +96,55 @@ fn interpolate_once(input: &str, env: &HashMap<String, String>) -> Result<String
     Ok(out)
 }
 
+fn find_braced_end(chars: &[char], start: usize) -> Option<usize> {
+    let mut depth = 1usize;
+    let mut i = start;
+    while i < chars.len() {
+        if chars[i] == '$' && i + 1 < chars.len() {
+            if chars[i + 1] == '$' {
+                if i + 2 < chars.len() && chars[i + 2] == '{' {
+                    if let Some(end) = find_literal_brace_end(chars, i + 3) {
+                        i = end + 1;
+                        continue;
+                    }
+                }
+                i += 2;
+                continue;
+            }
+            if chars[i + 1] == '{' {
+                depth += 1;
+                i += 2;
+                continue;
+            }
+        }
+        if chars[i] == '}' {
+            depth -= 1;
+            if depth == 0 {
+                return Some(i);
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn find_literal_brace_end(chars: &[char], start: usize) -> Option<usize> {
+    let mut depth = 1usize;
+    for (offset, c) in chars.iter().enumerate().skip(start) {
+        match c {
+            '{' => depth += 1,
+            '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(offset);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
 fn is_var_start(c: char) -> bool {
     c == '_' || c.is_ascii_alphabetic()
 }
@@ -110,37 +153,46 @@ fn is_var_char(c: char) -> bool {
     is_var_start(c) || c.is_ascii_digit()
 }
 
-fn expand_braced(inner: &str, env: &HashMap<String, String>) -> Result<String> {
+fn expand_braced(inner: &str, env: &HashMap<String, String>, depth: usize) -> Result<String> {
     let inner = inner.trim();
     if inner.is_empty() {
         return Ok(String::new());
     }
 
+    let mut name_end = 0;
+    for (index, c) in inner.char_indices() {
+        if (name_end == 0 && is_var_start(c)) || (name_end > 0 && is_var_char(c)) {
+            name_end = index + c.len_utf8();
+        } else {
+            break;
+        }
+    }
+    if name_end == 0 {
+        return Ok(env.get(inner).cloned().unwrap_or_default());
+    }
+
+    let name = &inner[..name_end];
+    let suffix = &inner[name_end..];
     const MODIFIERS: [(&str, Modifier); 6] = [
         (":-", Modifier::DefaultUnsetOrEmpty),
-        ("-", Modifier::DefaultUnset),
         (":+", Modifier::AltIfNonempty),
-        ("+", Modifier::AltIfSet),
         (":?", Modifier::RequiredUnsetOrEmpty),
+        ("-", Modifier::DefaultUnset),
+        ("+", Modifier::AltIfSet),
         ("?", Modifier::RequiredUnset),
     ];
 
-    for (sep, modifier) in MODIFIERS {
-        if let Some(idx) = inner.find(sep) {
-            let name = inner[..idx].trim();
-            if name.is_empty() {
-                bail!(
-                    "invalid compose substitution: empty variable name in '${{{}}}'",
-                    inner
-                );
-            }
-            let operand = inner[idx + sep.len()..].to_string();
-            return apply_modifier(name, operand, modifier, env);
+    for (separator, modifier) in MODIFIERS {
+        if let Some(operand) = suffix.strip_prefix(separator) {
+            return apply_modifier(name, operand, modifier, env, depth);
         }
     }
 
-    let name = inner;
-    Ok(env.get(name).cloned().unwrap_or_default())
+    if suffix.is_empty() {
+        Ok(env.get(name).cloned().unwrap_or_default())
+    } else {
+        Ok(env.get(inner).cloned().unwrap_or_default())
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -155,36 +207,37 @@ enum Modifier {
 
 fn apply_modifier(
     name: &str,
-    operand: String,
+    operand: &str,
     modifier: Modifier,
     env: &HashMap<String, String>,
+    depth: usize,
 ) -> Result<String> {
     let value = env.get(name);
     match modifier {
         Modifier::DefaultUnsetOrEmpty => {
             if value.is_none() || value.is_some_and(|v| v.is_empty()) {
-                Ok(operand)
+                interpolate_inner(operand, env, depth)
             } else {
                 Ok(value.unwrap().clone())
             }
         }
         Modifier::DefaultUnset => {
             if value.is_none() {
-                Ok(operand)
+                interpolate_inner(operand, env, depth)
             } else {
                 Ok(value.unwrap().clone())
             }
         }
         Modifier::AltIfNonempty => {
             if value.is_some_and(|v| !v.is_empty()) {
-                Ok(operand)
+                interpolate_inner(operand, env, depth)
             } else {
                 Ok(String::new())
             }
         }
         Modifier::AltIfSet => {
             if value.is_some() {
-                Ok(operand)
+                interpolate_inner(operand, env, depth)
             } else {
                 Ok(String::new())
             }
@@ -196,7 +249,7 @@ fn apply_modifier(
                     if operand.is_empty() {
                         format!("required variable {} is missing a value", name)
                     } else {
-                        operand
+                        interpolate_inner(operand, env, depth)?
                     }
                 );
             }
@@ -209,7 +262,7 @@ fn apply_modifier(
                     if operand.is_empty() {
                         format!("required variable {} is not set", name)
                     } else {
-                        operand
+                        interpolate_inner(operand, env, depth)?
                     }
                 );
             }
@@ -350,5 +403,44 @@ mod tests {
             interpolate("${SET+yes}", &env_map(&[("SET", "")])).unwrap(),
             "yes"
         );
+    }
+
+    #[test]
+    fn substituted_values_are_not_reexpanded() {
+        let env = env_map(&[("VALUE", "$MISSING ${OTHER}"), ("OTHER", "expanded")]);
+        assert_eq!(interpolate("${VALUE}", &env).unwrap(), "$MISSING ${OTHER}");
+    }
+
+    #[test]
+    fn nested_default_operands_are_interpolated() {
+        let env = env_map(&[("SECONDARY", "selected")]);
+        assert_eq!(
+            interpolate("${PRIMARY:-${SECONDARY:-fallback}}", &env).unwrap(),
+            "selected"
+        );
+        assert_eq!(
+            interpolate("${PRIMARY:-${SECONDARY:-fallback}}", &env_map(&[])).unwrap(),
+            "fallback"
+        );
+    }
+
+    #[test]
+    fn modifier_operand_hyphens_are_not_parsed_as_operators() {
+        let env = env_map(&[("SET", "yes")]);
+        assert_eq!(interpolate("${SET:+my-value}", &env).unwrap(), "my-value");
+        assert_eq!(
+            interpolate("${MISSING:-my-value}", &env_map(&[])).unwrap(),
+            "my-value"
+        );
+    }
+
+    #[test]
+    fn escaped_dollars_in_nested_operands_stay_literal() {
+        let env = env_map(&[("SET", "yes")]);
+        assert_eq!(
+            interpolate("${SET:+$${LITERAL}}", &env).unwrap(),
+            "${LITERAL}"
+        );
+        assert_eq!(interpolate("$${LITERAL}", &env).unwrap(), "${LITERAL}");
     }
 }

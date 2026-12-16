@@ -1,3 +1,4 @@
+use anyhow::{Result, anyhow};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
@@ -289,10 +290,19 @@ pub enum CommandOrList {
 }
 
 impl CommandOrList {
-    pub fn to_vec(&self) -> Vec<String> {
+    pub fn to_vec(&self) -> Result<Vec<String>> {
         match self {
-            CommandOrList::String(s) => s.split_whitespace().map(|w| w.to_string()).collect(),
-            CommandOrList::List(l) => l.clone(),
+            CommandOrList::String(s) => {
+                shlex::split(s).ok_or_else(|| anyhow!("invalid quoting in Compose command string"))
+            }
+            CommandOrList::List(l) => Ok(l.clone()),
+        }
+    }
+
+    pub fn paths(&self) -> Vec<String> {
+        match self {
+            CommandOrList::String(path) => vec![path.clone()],
+            CommandOrList::List(paths) => paths.clone(),
         }
     }
 }
@@ -310,5 +320,33 @@ impl EnvironmentConfig {
             EnvironmentConfig::List(l) => l.clone(),
             EnvironmentConfig::Map(m) => m.iter().map(|(k, v)| format!("{}={}", k, v)).collect(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn command_strings_preserve_quoted_argument_boundaries() {
+        let command = CommandOrList::String(
+            r#"printf "%s" "hello world" 'two words' escaped\ value"#.to_string(),
+        );
+        assert_eq!(
+            command.to_vec().unwrap(),
+            ["printf", "%s", "hello world", "two words", "escaped value"]
+        );
+    }
+
+    #[test]
+    fn command_strings_reject_unmatched_quotes() {
+        let command = CommandOrList::String("echo 'unfinished".to_string());
+        assert!(command.to_vec().is_err());
+    }
+
+    #[test]
+    fn string_paths_are_not_split() {
+        let paths = CommandOrList::String("./config with spaces.env".to_string());
+        assert_eq!(paths.paths(), ["./config with spaces.env"]);
     }
 }
