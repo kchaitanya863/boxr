@@ -1,5 +1,103 @@
 use anyhow::Result;
 use clap::Parser;
+use std::path::Path;
+
+#[cfg(unix)]
+fn trusted_preexec_hooks_dir(path: &Path) -> Option<std::path::PathBuf> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    let metadata = std::fs::symlink_metadata(path).ok()?;
+    if !metadata.file_type().is_dir() {
+        return None;
+    }
+
+    let canonical = path.canonicalize().ok()?;
+    let euid = unsafe { libc::geteuid() };
+    let mut current = canonical.as_path();
+    loop {
+        let metadata = std::fs::symlink_metadata(current).ok()?;
+        let mode = metadata.permissions().mode();
+        if !metadata.file_type().is_dir()
+            || (metadata.uid() != 0 && metadata.uid() != euid)
+            || ((mode & 0o022) != 0 && (mode & 0o1000) == 0)
+        {
+            return None;
+        }
+        let Some(parent) = current.parent() else {
+            break;
+        };
+        if parent == current {
+            break;
+        }
+        current = parent;
+    }
+    Some(canonical)
+}
+
+#[cfg(not(unix))]
+fn trusted_preexec_hooks_dir(_path: &Path) -> Option<std::path::PathBuf> {
+    None
+}
+
+#[cfg(unix)]
+fn trusted_preexec_hook(path: &Path) -> bool {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    let Ok(metadata) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    let mode = metadata.permissions().mode();
+    metadata.file_type().is_file()
+        && (metadata.uid() == 0 || metadata.uid() == unsafe { libc::geteuid() })
+        && (mode & 0o022) == 0
+        && (mode & 0o111) != 0
+        && (mode & 0o6000) == 0
+}
+
+#[cfg(not(unix))]
+fn trusted_preexec_hook(_path: &Path) -> bool {
+    false
+}
+
+#[cfg(all(test, unix))]
+mod preexec_hook_tests {
+    use super::{trusted_preexec_hook, trusted_preexec_hooks_dir};
+    use std::fs;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    #[test]
+    fn accepts_owned_non_writable_hook_paths() {
+        let temp = tempfile::tempdir().unwrap();
+        let hooks_dir = temp.path().join("hooks");
+        fs::create_dir(&hooks_dir).unwrap();
+        fs::set_permissions(&hooks_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        let script = hooks_dir.join("hook");
+        fs::write(&script, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+
+        assert!(trusted_preexec_hooks_dir(&hooks_dir).is_some());
+        assert!(trusted_preexec_hook(&script));
+    }
+
+    #[test]
+    fn rejects_writable_directories_and_symlinked_hooks() {
+        let temp = tempfile::tempdir().unwrap();
+        let hooks_dir = temp.path().join("hooks");
+        fs::create_dir(&hooks_dir).unwrap();
+        fs::set_permissions(&hooks_dir, fs::Permissions::from_mode(0o777)).unwrap();
+        let script = hooks_dir.join("hook");
+        fs::write(&script, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o777)).unwrap();
+
+        assert!(trusted_preexec_hooks_dir(&hooks_dir).is_none());
+        assert!(!trusted_preexec_hook(&script));
+
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+        let link = temp.path().join("linked-hook");
+        symlink(&script, &link).unwrap();
+        assert!(!trusted_preexec_hook(&link));
+    }
+}
 
 fn main() -> Result<()> {
     #[cfg(unix)]
@@ -132,18 +230,21 @@ fn main() -> Result<()> {
         }
         if std::path::Path::new("/etc/containers/podman_preexec_hooks.txt").exists() {
             if let Ok(hooks_dir) = std::env::var("PODMAN_PREEXEC_HOOKS_DIR") {
-                if let Ok(entries) = std::fs::read_dir(&hooks_dir) {
-                    let mut scripts: Vec<std::path::PathBuf> =
-                        entries.flatten().map(|e| e.path()).collect();
-                    scripts.sort();
-                    for script in scripts {
-                        if script.is_file() {
-                            if let Ok(status) = std::process::Command::new(&script)
-                                .args(&args[1..])
-                                .status()
-                            {
-                                if !status.success() {
-                                    std::process::exit(status.code().unwrap_or(1));
+                let hooks_dir = std::path::PathBuf::from(hooks_dir);
+                if let Some(hooks_dir) = trusted_preexec_hooks_dir(&hooks_dir) {
+                    if let Ok(entries) = std::fs::read_dir(&hooks_dir) {
+                        let mut scripts: Vec<std::path::PathBuf> =
+                            entries.flatten().map(|e| e.path()).collect();
+                        scripts.sort();
+                        for script in scripts {
+                            if trusted_preexec_hook(&script) {
+                                if let Ok(status) = std::process::Command::new(&script)
+                                    .args(&args[1..])
+                                    .status()
+                                {
+                                    if !status.success() {
+                                        std::process::exit(status.code().unwrap_or(1));
+                                    }
                                 }
                             }
                         }
