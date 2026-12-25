@@ -12,10 +12,14 @@ pub enum Instruction {
     Run(String),
     Copy {
         from_stage: Option<String>,
+        chown: Option<String>,
+        chmod: Option<String>,
         src: Vec<String>,
         dest: String,
     },
     Add {
+        chown: Option<String>,
+        chmod: Option<String>,
         src: Vec<String>,
         dest: String,
     },
@@ -111,16 +115,8 @@ impl DockerfileParser {
             }
             "RUN" => Ok(vec![Instruction::Run(rest.to_string())]),
             "COPY" => {
-                let (from_stage, remainder) = if let Some(stripped) = rest.strip_prefix("--from=") {
-                    let (stage, rem) = stripped
-                        .split_once(char::is_whitespace)
-                        .ok_or_else(|| anyhow!("Invalid COPY --from syntax"))?;
-                    (Some(stage.to_string()), rem.trim())
-                } else {
-                    (None, rest)
-                };
-
-                let parts = parse_array_or_words(remainder);
+                let flags = parse_copy_flags(rest, true)?;
+                let parts = parse_array_or_words(&flags.remainder);
                 if parts.len() < 2 {
                     return Err(anyhow!(
                         "COPY requires at least one source and a destination"
@@ -129,13 +125,16 @@ impl DockerfileParser {
                 let dest = parts.last().unwrap().clone();
                 let src = parts[..parts.len() - 1].to_vec();
                 Ok(vec![Instruction::Copy {
-                    from_stage,
+                    from_stage: flags.from_stage,
+                    chown: flags.chown,
+                    chmod: flags.chmod,
                     src,
                     dest,
                 }])
             }
             "ADD" => {
-                let parts = parse_array_or_words(rest);
+                let flags = parse_copy_flags(rest, false)?;
+                let parts = parse_array_or_words(&flags.remainder);
                 if parts.len() < 2 {
                     return Err(anyhow!(
                         "ADD requires at least one source and a destination"
@@ -143,7 +142,12 @@ impl DockerfileParser {
                 }
                 let dest = parts.last().unwrap().clone();
                 let src = parts[..parts.len() - 1].to_vec();
-                Ok(vec![Instruction::Add { src, dest }])
+                Ok(vec![Instruction::Add {
+                    chown: flags.chown,
+                    chmod: flags.chmod,
+                    src,
+                    dest,
+                }])
             }
             "WORKDIR" => Ok(vec![Instruction::Workdir(rest.to_string())]),
             "ENV" => {
@@ -314,6 +318,53 @@ impl DockerfileParser {
     }
 }
 
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct CopyFlags {
+    pub from_stage: Option<String>,
+    pub chown: Option<String>,
+    pub chmod: Option<String>,
+    pub remainder: String,
+}
+
+/// Parse leading COPY/ADD flags (`--from=`, `--chown=`, `--chmod=`) in any
+/// order. Unknown flags are an error naming the flag, instead of being
+/// treated as a source file that does not exist.
+pub fn parse_copy_flags(rest: &str, allow_from: bool) -> Result<CopyFlags> {
+    let instruction = if allow_from { "COPY" } else { "ADD" };
+    let mut flags = CopyFlags::default();
+    let mut current = rest.trim();
+    while let Some(stripped) = current.strip_prefix("--") {
+        let (flag, remainder) = match stripped.split_once(char::is_whitespace) {
+            Some((flag, remainder)) => (flag, remainder.trim()),
+            None => (stripped, ""),
+        };
+        let name = flag.split('=').next().unwrap_or(flag);
+        let known = name == "chown" || name == "chmod" || (allow_from && name == "from");
+        if !known {
+            return Err(anyhow!("unknown {} flag: --{}", instruction, name));
+        }
+        let (_, value) = flag
+            .split_once('=')
+            .ok_or_else(|| anyhow!("{} flag --{} requires a value", instruction, flag))?;
+        if value.is_empty() {
+            return Err(anyhow!(
+                "{} flag --{} requires a non-empty value",
+                instruction,
+                name
+            ));
+        }
+        match name {
+            "from" => flags.from_stage = Some(value.to_string()),
+            "chown" => flags.chown = Some(value.to_string()),
+            "chmod" => flags.chmod = Some(value.to_string()),
+            _ => unreachable!(),
+        }
+        current = remainder;
+    }
+    flags.remainder = current.to_string();
+    Ok(flags)
+}
+
 pub fn parse_words(s: &str) -> Vec<String> {
     s.split_whitespace()
         .map(|w| w.trim_matches('"').to_string())
@@ -400,4 +451,74 @@ pub fn parse_key_value_pairs(rest: &str) -> Vec<(String, String)> {
         }
     }
     pairs
+}
+
+#[cfg(test)]
+mod copy_flag_tests {
+    use super::*;
+
+    #[test]
+    fn copy_chown_and_chmod_flags_parse_in_any_order() {
+        let insts = DockerfileParser::parse_str(
+            "FROM alpine\nCOPY --chmod=600 --chown=1000:1000 f.txt /f.txt\n",
+        )
+        .unwrap();
+        assert_eq!(
+            insts[1],
+            Instruction::Copy {
+                from_stage: None,
+                chown: Some("1000:1000".to_string()),
+                chmod: Some("600".to_string()),
+                src: vec!["f.txt".to_string()],
+                dest: "/f.txt".to_string(),
+            }
+        );
+    }
+
+    #[test]
+    fn copy_from_with_chown_and_json_array_form() {
+        let insts = DockerfileParser::parse_str(
+            "FROM alpine AS build\nFROM alpine\nCOPY --from=build --chown=app:app [\"/out/server\", \"/server\"]\n",
+        )
+        .unwrap();
+        assert_eq!(
+            insts[2],
+            Instruction::Copy {
+                from_stage: Some("build".to_string()),
+                chown: Some("app:app".to_string()),
+                chmod: None,
+                src: vec!["/out/server".to_string()],
+                dest: "/server".to_string(),
+            }
+        );
+    }
+
+    #[test]
+    fn add_chown_chmod_flags_parse() {
+        let insts =
+            DockerfileParser::parse_str("FROM alpine\nADD --chown=1000 --chmod=755 a.tar /app/\n")
+                .unwrap();
+        assert_eq!(
+            insts[1],
+            Instruction::Add {
+                chown: Some("1000".to_string()),
+                chmod: Some("755".to_string()),
+                src: vec!["a.tar".to_string()],
+                dest: "/app/".to_string(),
+            }
+        );
+    }
+
+    #[test]
+    fn unknown_copy_flag_errors_as_flag_not_source() {
+        let err =
+            DockerfileParser::parse_str("FROM alpine\nCOPY --link f.txt /f.txt\n").unwrap_err();
+        assert!(
+            err.to_string().contains("unknown COPY flag: --link"),
+            "{err}"
+        );
+        let err =
+            DockerfileParser::parse_str("FROM alpine\nCOPY --chown f.txt /f.txt\n").unwrap_err();
+        assert!(err.to_string().contains("--chown"), "{err}");
+    }
 }

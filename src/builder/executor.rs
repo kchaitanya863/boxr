@@ -433,7 +433,26 @@ impl ImageBuilder {
                     current_config.env = Some(current_env);
                     cache_key = format!("{}_env_{}_{}", cache_key, key, val_expanded);
                 }
-                Instruction::Add { src, dest } => {
+                Instruction::Add {
+                    chown,
+                    chmod,
+                    src,
+                    dest,
+                } => {
+                    let chown_expanded = chown
+                        .as_ref()
+                        .map(|v| expand_build_vars(v, &arg_vars, &current_config.env));
+                    let chmod_expanded = chmod
+                        .as_ref()
+                        .map(|v| expand_build_vars(v, &arg_vars, &current_config.env));
+                    let chown_ids = chown_expanded
+                        .as_deref()
+                        .map(|spec| parse_chown_spec(spec, &current_rootfs))
+                        .transpose()?;
+                    let chmod_mode = chmod_expanded
+                        .as_deref()
+                        .map(parse_chmod_spec)
+                        .transpose()?;
                     if dest.contains("..") {
                         return Err(anyhow!(
                             "Path traversal rejected in ADD destination: '{}'",
@@ -564,6 +583,12 @@ impl ImageBuilder {
                     let mut hasher = Sha256::new();
                     hasher.update(cache_key.as_bytes());
                     hasher.update(b"ADD ");
+                    if let Some(spec) = &chown_expanded {
+                        hasher.update(format!("--chown={} ", spec).as_bytes());
+                    }
+                    if let Some(spec) = &chmod_expanded {
+                        hasher.update(format!("--chmod={} ", spec).as_bytes());
+                    }
                     for s in src {
                         hasher.update(s.as_bytes());
                     }
@@ -696,18 +721,76 @@ impl ImageBuilder {
                                 }
                             }
                         }
+                        if chown_ids.is_some() || chmod_mode.is_some() {
+                            let target_dir = if dest.starts_with('/') {
+                                current_rootfs.join(dest.trim_start_matches('/'))
+                            } else {
+                                let cur = current_config
+                                    .working_dir
+                                    .clone()
+                                    .unwrap_or_else(|| "/".to_string());
+                                current_rootfs.join(cur.trim_start_matches('/')).join(dest)
+                            };
+                            let mut dest_paths = Vec::new();
+                            collect_paths_recursive(&target_dir, &mut dest_paths);
+                            apply_copy_ownership(
+                                &current_rootfs,
+                                &dest_paths,
+                                chown_ids,
+                                chmod_mode,
+                                &mut chown_map,
+                            );
+                        }
                         added_layer_count += 1;
                         if can_write_cache {
                             let _ = BuildCache::put(&step_cache_key, &current_rootfs);
                         }
                         cache_key = step_cache_key;
+                    } else if let Some(ids) = chown_ids {
+                        // Cache hit: ownership still has to be recorded for
+                        // this build so the runtime applies it in the
+                        // container user namespace.
+                        let target_dir = if dest.starts_with('/') {
+                            current_rootfs.join(dest.trim_start_matches('/'))
+                        } else {
+                            let cur = current_config
+                                .working_dir
+                                .clone()
+                                .unwrap_or_else(|| "/".to_string());
+                            current_rootfs.join(cur.trim_start_matches('/')).join(dest)
+                        };
+                        let mut dest_paths = Vec::new();
+                        collect_paths_recursive(&target_dir, &mut dest_paths);
+                        apply_copy_ownership(
+                            &current_rootfs,
+                            &dest_paths,
+                            Some(ids),
+                            None,
+                            &mut chown_map,
+                        );
                     }
                 }
                 Instruction::Copy {
                     from_stage,
+                    chown,
+                    chmod,
                     src,
                     dest,
                 } => {
+                    let chown_expanded = chown
+                        .as_ref()
+                        .map(|v| expand_build_vars(v, &arg_vars, &current_config.env));
+                    let chmod_expanded = chmod
+                        .as_ref()
+                        .map(|v| expand_build_vars(v, &arg_vars, &current_config.env));
+                    let chown_ids = chown_expanded
+                        .as_deref()
+                        .map(|spec| parse_chown_spec(spec, &current_rootfs))
+                        .transpose()?;
+                    let chmod_mode = chmod_expanded
+                        .as_deref()
+                        .map(parse_chmod_spec)
+                        .transpose()?;
                     let dest_expanded = expand_build_vars(dest, &arg_vars, &current_config.env);
                     let dest = &dest_expanded;
                     let src_expanded: Vec<String> = src
@@ -942,6 +1025,12 @@ impl ImageBuilder {
                         hasher.update(fs.as_bytes());
                         hasher.update(b":");
                     }
+                    if let Some(spec) = &chown_expanded {
+                        hasher.update(format!("--chown={} ", spec).as_bytes());
+                    }
+                    if let Some(spec) = &chmod_expanded {
+                        hasher.update(format!("--chmod={} ", spec).as_bytes());
+                    }
                     for s in src {
                         hasher.update(s.as_bytes());
                     }
@@ -949,6 +1038,13 @@ impl ImageBuilder {
                     hasher.update(content_digest.as_bytes());
                     let step_cache_key = hex::encode(hasher.finalize());
 
+                    let dest_rel_paths =
+                        copy_dest_rel_paths(&current_rootfs, &target_dir, dest, &resolved_sources);
+                    if let Some(ids) = chown_ids {
+                        for rel in &dest_rel_paths {
+                            chown_map.insert(rel.to_string_lossy().to_string(), ids);
+                        }
+                    }
                     let mut copy_cache_hit = false;
                     if can_read_cache {
                         if let Some(cached_rootfs) = BuildCache::get(&step_cache_key) {
@@ -1045,6 +1141,19 @@ impl ImageBuilder {
                                 src.join(" "),
                                 dest
                             ));
+                        }
+                        if chmod_mode.is_some() {
+                            let dest_paths: Vec<PathBuf> = dest_rel_paths
+                                .iter()
+                                .map(|rel| current_rootfs.join(rel))
+                                .collect();
+                            apply_copy_ownership(
+                                &current_rootfs,
+                                &dest_paths,
+                                None,
+                                chmod_mode,
+                                &mut chown_map,
+                            );
                         }
                         added_layer_count += 1;
                         if can_write_cache {
@@ -1975,16 +2084,38 @@ fn format_instruction_for_log(
         Instruction::Run(cmd) => format!("RUN {}", cmd),
         Instruction::Copy {
             from_stage,
+            chown,
+            chmod,
             src,
             dest,
         } => {
+            let mut flags = String::new();
             if let Some(fs) = from_stage {
-                format!("COPY --from={} {} {}", fs, src.join(" "), dest)
-            } else {
-                format!("COPY {} {}", src.join(" "), dest)
+                flags.push_str(&format!(" --from={}", fs));
             }
+            if let Some(spec) = chown {
+                flags.push_str(&format!(" --chown={}", spec));
+            }
+            if let Some(spec) = chmod {
+                flags.push_str(&format!(" --chmod={}", spec));
+            }
+            format!("COPY{} {} {}", flags, src.join(" "), dest)
         }
-        Instruction::Add { src, dest } => format!("ADD {} {}", src.join(" "), dest),
+        Instruction::Add {
+            chown,
+            chmod,
+            src,
+            dest,
+        } => {
+            let mut flags = String::new();
+            if let Some(spec) = chown {
+                flags.push_str(&format!(" --chown={}", spec));
+            }
+            if let Some(spec) = chmod {
+                flags.push_str(&format!(" --chmod={}", spec));
+            }
+            format!("ADD{} {} {}", flags, src.join(" "), dest)
+        }
         Instruction::Workdir(d) => format!("WORKDIR {}", d),
         Instruction::Env { key, value } => format!("ENV {}={}", key, value),
         Instruction::Label { key, value } => format!("LABEL {}={}", key, value),
@@ -1999,6 +2130,165 @@ fn format_instruction_for_log(
         Instruction::Shell(s) => format!("SHELL {:?}", s),
         Instruction::Healthcheck(_) => "HEALTHCHECK".to_string(),
         Instruction::OnBuild(b) => format!("ONBUILD {:?}", b),
+    }
+}
+
+/// Resolve a COPY/ADD `--chown` value to container uid/gid. Names are
+/// looked up in the image rootfs `/etc/passwd` and `/etc/group`; a named
+/// user without a group gets that user's primary group.
+fn parse_chown_spec(spec: &str, rootfs: &Path) -> Result<(u32, u32)> {
+    let spec = spec.trim();
+    if spec.is_empty() {
+        return Err(anyhow!("--chown requires a user or uid"));
+    }
+    let (user_part, group_part) = match spec.split_once(':') {
+        Some((user, group)) => (user.trim(), Some(group.trim())),
+        None => (spec, None),
+    };
+    let passwd = fs::read_to_string(rootfs.join("etc/passwd")).unwrap_or_default();
+    let lookup_user = |name: &str| -> Option<(u32, u32)> {
+        passwd.lines().find_map(|line| {
+            let fields: Vec<&str> = line.split(':').collect();
+            if fields.len() >= 4 && fields[0] == name {
+                Some((fields[2].parse().ok()?, fields[3].parse().ok()?))
+            } else {
+                None
+            }
+        })
+    };
+    let (uid, primary_gid) = if let Ok(uid) = user_part.parse::<u32>() {
+        (uid, 0)
+    } else if let Some((uid, gid)) = lookup_user(user_part) {
+        (uid, gid)
+    } else {
+        return Err(anyhow!(
+            "--chown user '{}' not found in the image /etc/passwd",
+            user_part
+        ));
+    };
+    let gid = match group_part {
+        None | Some("") => primary_gid,
+        Some(group) => {
+            if let Ok(gid) = group.parse::<u32>() {
+                gid
+            } else {
+                let group_file = fs::read_to_string(rootfs.join("etc/group")).unwrap_or_default();
+                group_file
+                    .lines()
+                    .find_map(|line| {
+                        let fields: Vec<&str> = line.split(':').collect();
+                        if fields.len() >= 3 && fields[0] == group {
+                            fields[2].parse::<u32>().ok()
+                        } else {
+                            None
+                        }
+                    })
+                    .ok_or_else(|| {
+                        anyhow!(
+                            "--chown group '{}' not found in the image /etc/group",
+                            group
+                        )
+                    })?
+            }
+        }
+    };
+    Ok((uid, gid))
+}
+
+/// Parse a COPY/ADD `--chmod` octal mode such as `600` or `0755`.
+fn parse_chmod_spec(spec: &str) -> Result<u32> {
+    let spec = spec.trim();
+    if spec.is_empty() || spec.len() > 4 || !spec.chars().all(|c| ('0'..='7').contains(&c)) {
+        return Err(anyhow!(
+            "invalid --chmod value '{}', expected an octal mode such as 600 or 755",
+            spec
+        ));
+    }
+    u32::from_str_radix(spec, 8).map_err(|_| anyhow!("invalid --chmod value '{}'", spec))
+}
+
+fn collect_paths_recursive(path: &Path, out: &mut Vec<PathBuf>) {
+    if path.symlink_metadata().is_err() {
+        return;
+    }
+    out.push(path.to_path_buf());
+    if path.is_dir() && !path.is_symlink() {
+        if let Ok(entries) = fs::read_dir(path) {
+            let mut entries: Vec<_> = entries.flatten().collect();
+            entries.sort_by_key(|e| e.file_name());
+            for entry in entries {
+                collect_paths_recursive(&entry.path(), out);
+            }
+        }
+    }
+}
+
+/// Destination paths, relative to the rootfs, that a COPY will create.
+fn copy_dest_rel_paths(
+    rootfs: &Path,
+    target_dir: &Path,
+    dest: &str,
+    resolved_sources: &[PathBuf],
+) -> Vec<PathBuf> {
+    let Ok(dest_rel) = target_dir.strip_prefix(rootfs) else {
+        return Vec::new();
+    };
+    let dest_rel = dest_rel.to_path_buf();
+    let mut out = Vec::new();
+    for source_path in resolved_sources {
+        if source_path.is_dir() {
+            out.push(dest_rel.clone());
+            let mut paths = Vec::new();
+            collect_paths_recursive(source_path, &mut paths);
+            for path in paths {
+                if let Ok(rel) = path.strip_prefix(source_path) {
+                    if !rel.as_os_str().is_empty() {
+                        out.push(dest_rel.join(rel));
+                    }
+                }
+            }
+        } else if target_dir.is_dir() || dest.ends_with('/') || resolved_sources.len() > 1 {
+            if let Some(file_name) = source_path.file_name() {
+                out.push(dest_rel.join(file_name));
+            }
+        } else {
+            out.push(dest_rel.clone());
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// Record ownership for the runtime to apply inside the container user
+/// namespace, and apply the file mode directly in the built rootfs.
+fn apply_copy_ownership(
+    rootfs: &Path,
+    dest_paths: &[PathBuf],
+    chown_ids: Option<(u32, u32)>,
+    chmod_mode: Option<u32>,
+    chown_map: &mut HashMap<String, (u32, u32)>,
+) {
+    for path in dest_paths {
+        if let Some(ids) = chown_ids {
+            if let Ok(rel) = path.strip_prefix(rootfs) {
+                if !rel.as_os_str().is_empty() {
+                    chown_map.insert(rel.to_string_lossy().to_string(), ids);
+                }
+            }
+        }
+        if let Some(mode) = chmod_mode {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                if path
+                    .symlink_metadata()
+                    .is_ok_and(|m| !m.file_type().is_symlink())
+                {
+                    let _ = fs::set_permissions(path, fs::Permissions::from_mode(mode));
+                }
+            }
+        }
     }
 }
 
@@ -2246,6 +2536,75 @@ fn ensure_workdir_exists(rootfs: &Path, workdir: Option<&str>) {
         if !trimmed.is_empty() {
             let dest = rootfs.join(trimmed);
             let _ = fs::create_dir_all(dest);
+        }
+    }
+}
+
+#[cfg(test)]
+mod copy_flag_helper_tests {
+    use super::*;
+
+    fn rootfs_with_users() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("etc")).unwrap();
+        fs::write(
+            dir.path().join("etc/passwd"),
+            "root:x:0:0:root:/root:/bin/sh\napp:x:1001:1002:app:/home/app:/bin/sh\n",
+        )
+        .unwrap();
+        fs::write(dir.path().join("etc/group"), "root:x:0:\napp:x:1002:\n").unwrap();
+        dir
+    }
+
+    #[test]
+    fn chown_numeric_and_named_specs_resolve() {
+        let rootfs = rootfs_with_users();
+        assert_eq!(
+            parse_chown_spec("1000:1000", rootfs.path()).unwrap(),
+            (1000, 1000)
+        );
+        assert_eq!(parse_chown_spec("1000", rootfs.path()).unwrap(), (1000, 0));
+        assert_eq!(
+            parse_chown_spec("app", rootfs.path()).unwrap(),
+            (1001, 1002)
+        );
+        assert_eq!(
+            parse_chown_spec("app:root", rootfs.path()).unwrap(),
+            (1001, 0)
+        );
+        assert!(parse_chown_spec("ghost", rootfs.path()).is_err());
+        assert!(parse_chown_spec("app:ghost", rootfs.path()).is_err());
+    }
+
+    #[test]
+    fn chmod_octal_specs_parse_and_reject_bad_values() {
+        assert_eq!(parse_chmod_spec("600").unwrap(), 0o600);
+        assert_eq!(parse_chmod_spec("0755").unwrap(), 0o755);
+        assert_eq!(parse_chmod_spec("4755").unwrap(), 0o4755);
+        assert!(parse_chmod_spec("999").is_err());
+        assert!(parse_chmod_spec("rwx").is_err());
+        assert!(parse_chmod_spec("").is_err());
+    }
+
+    #[test]
+    fn apply_copy_ownership_records_chown_and_sets_mode() {
+        let rootfs = tempfile::tempdir().unwrap();
+        let file = rootfs.path().join("f.txt");
+        fs::write(&file, "data").unwrap();
+        let mut chown_map = HashMap::new();
+        apply_copy_ownership(
+            rootfs.path(),
+            &[file.clone()],
+            Some((1000, 1000)),
+            Some(0o600),
+            &mut chown_map,
+        );
+        assert_eq!(chown_map.get("f.txt"), Some(&(1000, 1000)));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&file).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
         }
     }
 }

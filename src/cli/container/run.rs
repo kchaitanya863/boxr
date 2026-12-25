@@ -2,6 +2,18 @@ use clap::Args;
 
 use crate::cli::image::RegistryAuthArgs;
 
+/// A file Compose asks to place inside the container (a secret or config).
+/// Content is resolved by Compose at up/run time and written into the
+/// container rootfs during creation, like Podman secret mounts.
+#[derive(Debug, Clone, Default)]
+pub struct ComposeFileMount {
+    pub target: String,
+    pub content: Vec<u8>,
+    pub uid: u32,
+    pub gid: u32,
+    pub mode: u32,
+}
+
 #[derive(Args, Debug, Clone, Default)]
 #[command(help_template = crate::cli::PODMAN_LEAF_HELP)]
 pub struct RunArgs {
@@ -17,6 +29,10 @@ pub struct RunArgs {
     /// Podman-compatible secret mounts (`source=name,type=env`, …)
     #[arg(long = "secret")]
     pub secret: Vec<String>,
+
+    /// Compose secret/config files to write into the rootfs (not a CLI flag).
+    #[arg(skip)]
+    pub compose_files: Vec<ComposeFileMount>,
 
     #[arg(short = 'd', long = "detach")]
     pub detach: bool,

@@ -11,6 +11,204 @@ pub struct ComposeFile {
     pub volumes: HashMap<String, Option<ComposeVolumeConfig>>,
     #[serde(default)]
     pub networks: HashMap<String, Option<ComposeNetworkConfig>>,
+    #[serde(default)]
+    pub secrets: HashMap<String, Option<TopLevelFileConfig>>,
+    #[serde(default)]
+    pub configs: HashMap<String, Option<TopLevelFileConfig>>,
+}
+
+/// Top-level `secrets:` / `configs:` entry. The content comes from a file,
+/// an environment variable, or an external (pre-created) secret.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct TopLevelFileConfig {
+    pub file: Option<String>,
+    pub environment: Option<String>,
+    pub external: Option<ExternalFileConfig>,
+    pub name: Option<String>,
+    pub driver: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum ExternalFileConfig {
+    Bool(bool),
+    Spec { name: Option<String> },
+}
+
+impl ExternalFileConfig {
+    pub fn is_external(&self) -> bool {
+        match self {
+            ExternalFileConfig::Bool(b) => *b,
+            ExternalFileConfig::Spec { .. } => true,
+        }
+    }
+    pub fn external_name(&self) -> Option<&str> {
+        match self {
+            ExternalFileConfig::Spec { name } => name.as_deref(),
+            ExternalFileConfig::Bool(_) => None,
+        }
+    }
+}
+
+/// Service-level `secrets:` / `configs:` entry, short or long syntax.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum ServiceFileConfig {
+    Short(String),
+    Long(ServiceFileLongConfig),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct ServiceFileLongConfig {
+    pub source: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_opt_string",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub uid: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_opt_string",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub gid: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_opt_mode",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub mode: Option<u32>,
+}
+
+impl ServiceFileConfig {
+    pub fn source(&self) -> &str {
+        match self {
+            ServiceFileConfig::Short(s) => s,
+            ServiceFileConfig::Long(l) => &l.source,
+        }
+    }
+    pub fn target(&self) -> Option<&str> {
+        match self {
+            ServiceFileConfig::Short(_) => None,
+            ServiceFileConfig::Long(l) => l.target.as_deref(),
+        }
+    }
+    pub fn uid(&self) -> Option<&str> {
+        match self {
+            ServiceFileConfig::Short(_) => None,
+            ServiceFileConfig::Long(l) => l.uid.as_deref(),
+        }
+    }
+    pub fn gid(&self) -> Option<&str> {
+        match self {
+            ServiceFileConfig::Short(_) => None,
+            ServiceFileConfig::Long(l) => l.gid.as_deref(),
+        }
+    }
+    pub fn mode(&self) -> Option<u32> {
+        match self {
+            ServiceFileConfig::Short(_) => None,
+            ServiceFileConfig::Long(l) => l.mode,
+        }
+    }
+}
+
+/// Normalize a Compose file mode. YAML may already have parsed an octal
+/// literal such as 0400 into 256, while a quoted or plain 644 arrives as
+/// the decimal digits of the octal mode. Values that cannot be a mode
+/// (above 0o7777) are rejected by the caller.
+pub fn normalize_file_mode(mode: u32) -> u32 {
+    if mode > 0o777 {
+        let digits = mode.to_string();
+        if digits.chars().all(|c| ('0'..='7').contains(&c)) {
+            if let Ok(parsed) = u32::from_str_radix(&digits, 8) {
+                return parsed;
+            }
+        }
+    }
+    mode
+}
+
+/// `extra_hosts:` in list form (`host:ip`) or map form (`host: ip`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum ExtraHostsConfig {
+    List(Vec<String>),
+    Map(HashMap<String, serde_yaml::Value>),
+}
+
+impl ExtraHostsConfig {
+    pub fn to_vec(&self) -> Vec<String> {
+        match self {
+            ExtraHostsConfig::List(l) => l.clone(),
+            ExtraHostsConfig::Map(m) => {
+                let mut out = Vec::new();
+                let mut hosts: Vec<_> = m.iter().collect();
+                hosts.sort_by(|a, b| a.0.cmp(b.0));
+                for (host, value) in hosts {
+                    match value {
+                        serde_yaml::Value::Sequence(ips) => {
+                            for ip in ips {
+                                if let Some(ip) = yaml_scalar_string(ip) {
+                                    out.push(format!("{}:{}", host, ip));
+                                }
+                            }
+                        }
+                        other => {
+                            if let Some(ip) = yaml_scalar_string(other) {
+                                out.push(format!("{}:{}", host, ip));
+                            }
+                        }
+                    }
+                }
+                out
+            }
+        }
+    }
+}
+
+pub fn yaml_scalar_string(value: &serde_yaml::Value) -> Option<String> {
+    match value {
+        serde_yaml::Value::String(s) => Some(s.clone()),
+        serde_yaml::Value::Number(n) => Some(n.to_string()),
+        serde_yaml::Value::Bool(b) => Some(b.to_string()),
+        _ => None,
+    }
+}
+
+fn deserialize_opt_mode<'de, D>(deserializer: D) -> std::result::Result<Option<u32>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let opt = Option::<serde_yaml::Value>::deserialize(deserializer)?;
+    match opt {
+        None => Ok(None),
+        Some(serde_yaml::Value::Number(n)) => n
+            .as_u64()
+            .map(|v| Some(v as u32))
+            .ok_or_else(|| serde::de::Error::custom("invalid file mode")),
+        Some(serde_yaml::Value::String(s)) => {
+            let digits = s.trim().trim_start_matches("0o");
+            u32::from_str_radix(digits, 8)
+                .map(Some)
+                .map_err(|_| serde::de::Error::custom(format!("invalid file mode '{}'", s)))
+        }
+        Some(other) => Err(serde::de::Error::custom(format!(
+            "invalid file mode {:?}",
+            other
+        ))),
+    }
+}
+
+fn deserialize_opt_string<'de, D>(deserializer: D) -> std::result::Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let opt = Option::<serde_yaml::Value>::deserialize(deserializer)?;
+    Ok(opt.and_then(|v| yaml_scalar_string(&v)))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -165,29 +363,75 @@ pub struct ComposeDeployResources {
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct ComposeDeploy {
+    pub replicas: Option<u32>,
+    pub mode: Option<String>,
     pub resources: Option<ComposeDeployResources>,
 }
 
-fn deserialize_opt_string_vec<'de, D>(
+/// Convert one `ports:` entry to short syntax. Long syntax maps with
+/// target/published/host_ip/protocol become `host_ip:published:target/proto`
+/// so the existing port parser handles every form the same way.
+pub fn port_value_to_string(value: &serde_yaml::Value) -> std::result::Result<String, String> {
+    match value {
+        serde_yaml::Value::String(s) => Ok(s.clone()),
+        serde_yaml::Value::Number(n) => Ok(n.to_string()),
+        serde_yaml::Value::Mapping(map) => {
+            let get = |key: &str| {
+                map.get(serde_yaml::Value::String(key.to_string()))
+                    .and_then(yaml_scalar_string)
+            };
+            let target = get("target")
+                .ok_or_else(|| "long syntax port is missing the required target".to_string())?;
+            let published = get("published");
+            let host_ip = get("host_ip");
+            let protocol = get("protocol").unwrap_or_else(|| "tcp".to_string());
+            if !matches!(protocol.as_str(), "tcp" | "udp" | "sctp") {
+                return Err(format!("invalid port protocol: {}", protocol));
+            }
+            let mut out = String::new();
+            if let Some(ip) = &host_ip {
+                if ip.contains(':') && !ip.starts_with('[') {
+                    out.push_str(&format!("[{}]:", ip));
+                } else {
+                    out.push_str(&format!("{}:", ip));
+                }
+            }
+            if let Some(published) = &published {
+                if !published.is_empty() {
+                    out.push_str(&format!("{}:", published));
+                }
+            } else if host_ip.is_some() {
+                // host_ip without published: keep an empty published slot so
+                // the parser allocates an ephemeral host port.
+                out.push(':');
+            }
+            out.push_str(&target);
+            if protocol != "tcp" {
+                out.push_str(&format!("/{}", protocol));
+            }
+            Ok(out)
+        }
+        other => Err(format!("invalid port specification: {:?}", other)),
+    }
+}
+
+fn deserialize_opt_ports<'de, D>(
     deserializer: D,
 ) -> std::result::Result<Option<Vec<String>>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
     let opt = Option::<Vec<serde_yaml::Value>>::deserialize(deserializer)?;
-    Ok(opt.map(|vec| {
-        vec.into_iter()
-            .map(|v| match v {
-                serde_yaml::Value::String(s) => s,
-                serde_yaml::Value::Number(n) => n.to_string(),
-                serde_yaml::Value::Bool(b) => b.to_string(),
-                other => serde_yaml::to_string(&other)
-                    .unwrap_or_default()
-                    .trim()
-                    .to_string(),
-            })
-            .collect()
-    }))
+    match opt {
+        None => Ok(None),
+        Some(vec) => {
+            let mut out = Vec::new();
+            for v in &vec {
+                out.push(port_value_to_string(v).map_err(serde::de::Error::custom)?);
+            }
+            Ok(Some(out))
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -274,12 +518,19 @@ pub struct ServiceConfig {
     pub command: Option<CommandOrList>,
     pub entrypoint: Option<CommandOrList>,
     pub environment: Option<EnvironmentConfig>,
-    #[serde(default, deserialize_with = "deserialize_opt_string_vec")]
+    #[serde(default, deserialize_with = "deserialize_opt_ports")]
     pub ports: Option<Vec<String>>,
     pub volumes: Option<Vec<String>>,
     pub depends_on: Option<DependsOnConfig>,
     pub networks: Option<ServiceNetworksConfig>,
     pub restart: Option<String>,
+    pub working_dir: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_opt_string")]
+    pub user: Option<String>,
+    pub extra_hosts: Option<ExtraHostsConfig>,
+    pub secrets: Option<Vec<ServiceFileConfig>>,
+    pub configs: Option<Vec<ServiceFileConfig>>,
+    pub scale: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -342,6 +593,111 @@ mod tests {
     fn command_strings_reject_unmatched_quotes() {
         let command = CommandOrList::String("echo 'unfinished".to_string());
         assert!(command.to_vec().is_err());
+    }
+
+    #[test]
+    fn long_syntax_ports_convert_to_short_syntax() {
+        let yaml = r#"
+services:
+  app:
+    image: alpine:latest
+    ports:
+      - target: 80
+        published: 18098
+        protocol: tcp
+      - target: 53
+        published: "15353"
+        host_ip: 127.0.0.1
+        protocol: udp
+      - target: 443
+      - "8080:80"
+      - 9000
+"#;
+        let compose: ComposeFile = serde_yaml::from_str(yaml).unwrap();
+        let ports = compose.services["app"].ports.as_ref().unwrap();
+        assert_eq!(
+            ports,
+            &vec![
+                "18098:80".to_string(),
+                "127.0.0.1:15353:53/udp".to_string(),
+                "443".to_string(),
+                "8080:80".to_string(),
+                "9000".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn long_syntax_port_without_target_is_rejected() {
+        let yaml = "services:\n  app:\n    image: alpine\n    ports:\n      - published: 8080\n";
+        let err = serde_yaml::from_str::<ComposeFile>(yaml).unwrap_err();
+        assert!(err.to_string().contains("target"), "{err}");
+    }
+
+    #[test]
+    fn service_fields_parse_working_dir_user_extra_hosts_secrets_scale() {
+        let yaml = r#"
+services:
+  app:
+    image: alpine:latest
+    working_dir: /tmp
+    user: "1000:1000"
+    scale: 2
+    deploy:
+      replicas: 3
+    extra_hosts:
+      - "myhost:10.99.88.77"
+    secrets:
+      - mysecret
+      - source: other
+        target: /etc/other
+        mode: 0400
+    configs:
+      - myconfig
+secrets:
+  mysecret:
+    file: ./mysecret.txt
+  other:
+    environment: OTHER_SECRET
+configs:
+  myconfig:
+    file: ./myconfig.txt
+"#;
+        let compose: ComposeFile = serde_yaml::from_str(yaml).unwrap();
+        let svc = &compose.services["app"];
+        assert_eq!(svc.working_dir.as_deref(), Some("/tmp"));
+        assert_eq!(svc.user.as_deref(), Some("1000:1000"));
+        assert_eq!(svc.scale, Some(2));
+        assert_eq!(svc.deploy.as_ref().unwrap().replicas, Some(3));
+        assert_eq!(
+            svc.extra_hosts.as_ref().unwrap().to_vec(),
+            vec!["myhost:10.99.88.77".to_string()]
+        );
+        let secrets = svc.secrets.as_ref().unwrap();
+        assert_eq!(secrets[0].source(), "mysecret");
+        assert_eq!(secrets[1].target(), Some("/etc/other"));
+        assert_eq!(normalize_file_mode(secrets[1].mode().unwrap()), 0o400);
+        assert_eq!(
+            compose.secrets["mysecret"]
+                .as_ref()
+                .unwrap()
+                .file
+                .as_deref(),
+            Some("./mysecret.txt")
+        );
+        assert!(compose.configs.contains_key("myconfig"));
+    }
+
+    #[test]
+    fn extra_hosts_map_form_and_numeric_user_parse() {
+        let yaml = "services:\n  app:\n    image: alpine\n    user: 1000\n    extra_hosts:\n      myhost: 10.0.0.9\n";
+        let compose: ComposeFile = serde_yaml::from_str(yaml).unwrap();
+        let svc = &compose.services["app"];
+        assert_eq!(svc.user.as_deref(), Some("1000"));
+        assert_eq!(
+            svc.extra_hosts.as_ref().unwrap().to_vec(),
+            vec!["myhost:10.0.0.9".to_string()]
+        );
     }
 
     #[test]

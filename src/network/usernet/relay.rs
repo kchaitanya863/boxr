@@ -162,6 +162,7 @@ fn dispatch_client(unix: &mut UnixStream, bundle_path: &Path) -> Result<()> {
     reader.read_line(&mut line)?;
     let line = line.trim();
     if line.starts_with("DNSUDP ") {
+        let internal = !super::engine::read_internal_subnets(bundle_path).is_empty();
         let len_s = line
             .strip_prefix("DNSUDP ")
             .ok_or_else(|| anyhow!("bad DNSUDP"))?;
@@ -172,6 +173,10 @@ fn dispatch_client(unix: &mut UnixStream, bundle_path: &Path) -> Result<()> {
             r
         } else if let Some(synth) = try_answer_dns_from_bundle_hosts(bundle_path, &query) {
             synth
+        } else if internal {
+            // Internal networks resolve peer names only; external DNS
+            // forwarding would leak queries and enable external access.
+            return Err(anyhow!("external DNS is disabled on an internal network"));
         } else {
             forward_dns_on_host(bundle_path, &query)?
         };
@@ -877,6 +882,17 @@ fn serve_tcp_flow(unix: &mut UnixStream, rest: &str, bundle_path: &Path) -> Resu
             peer_stream.try_clone()?,
             move || peer_stream.shutdown(std::net::Shutdown::Write),
         );
+    }
+
+    let internal_subnets = super::engine::read_internal_subnets(bundle_path);
+    if !internal_subnets.is_empty() {
+        // No peer container owns this address and the network is internal,
+        // so there is no external route to fall back to.
+        return Err(anyhow!(
+            "external access is disabled on an internal network: {}:{}",
+            ip,
+            port
+        ));
     }
 
     let addr = std::net::SocketAddr::from((ip, port));

@@ -495,10 +495,11 @@ pub struct BuilderPruneArgs {
 #[derive(Args, Debug)]
 #[command(help_template = crate::cli::PODMAN_GROUP_HELP, subcommand_required = true, arg_required_else_help = false)]
 pub struct ComposeArgs {
-    /// Compose file to use (default: first of compose.yaml, compose.yml,
-    /// docker-compose.yaml, docker-compose.yml in the current directory)
+    /// Compose files to use, merged in order (default: first of compose.yaml,
+    /// compose.yml, docker-compose.yaml, docker-compose.yml in the current
+    /// directory). Repeat -f for override files.
     #[arg(short = 'f', long = "file")]
-    pub file: Option<String>,
+    pub file: Vec<String>,
 
     #[command(subcommand)]
     pub command: ComposeSubcommand,
@@ -713,6 +714,18 @@ pub struct ComposeCpArgs {
 #[derive(Args, Debug, Default)]
 #[command(help_template = crate::cli::PODMAN_LEAF_HELP)]
 pub struct ComposeRunArgs {
+    /// Remove the one-off container after it exits
+    #[arg(long = "rm")]
+    pub rm: bool,
+    /// Do not start linked services (one-off runs never start dependencies)
+    #[arg(long = "no-deps")]
+    pub no_deps: bool,
+    /// Set environment variables for the one-off container
+    #[arg(short = 'e', long = "env")]
+    pub env: Vec<String>,
+    /// Override the entrypoint of the one-off container
+    #[arg(long = "entrypoint")]
+    pub entrypoint: Option<String>,
     pub service: String,
     #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
     pub command: Vec<String>,

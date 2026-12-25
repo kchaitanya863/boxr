@@ -1,8 +1,8 @@
 use super::ComposeProject;
 use super::config::*;
-use crate::cli::RunArgs;
+use crate::cli::{ComposeFileMount, RunArgs};
 use crate::network::NetworkStore;
-use anyhow::Result;
+use anyhow::{Context, Result, anyhow};
 use std::fs;
 use std::path::Path;
 
@@ -61,6 +61,156 @@ pub(crate) fn resolve_cdi_device_mounts(device_id: &str) -> Vec<String> {
 }
 
 impl ComposeProject {
+    /// Resolve service `secrets:` and `configs:` into files to place in the
+    /// container. Missing definitions or files are errors, not silent skips,
+    /// because services would otherwise start without their credentials.
+    fn resolve_service_files(
+        &self,
+        svc_name: &str,
+        svc: &ServiceConfig,
+        root_dir: &Path,
+    ) -> Result<Vec<ComposeFileMount>> {
+        let mut out = Vec::new();
+        for (kind, entries, top_level) in [
+            ("secret", &svc.secrets, &self.compose.secrets),
+            ("config", &svc.configs, &self.compose.configs),
+        ] {
+            let Some(entries) = entries else { continue };
+            for entry in entries {
+                let source = entry.source();
+                let definition = top_level.get(source).ok_or_else(|| {
+                    anyhow!(
+                        "service '{}' references undefined {} '{}'",
+                        svc_name,
+                        kind,
+                        source
+                    )
+                })?;
+                let definition = definition.as_ref().ok_or_else(|| {
+                    anyhow!(
+                        "{} '{}' used by service '{}' has no file, environment, or external definition",
+                        kind,
+                        source,
+                        svc_name
+                    )
+                })?;
+                let content = if let Some(file) = &definition.file {
+                    let path = if Path::new(file).is_absolute() {
+                        Path::new(file).to_path_buf()
+                    } else {
+                        root_dir.join(file)
+                    };
+                    fs::read(&path).with_context(|| {
+                        format!(
+                            "reading {} '{}' for service '{}' from {:?}",
+                            kind, source, svc_name, path
+                        )
+                    })?
+                } else if let Some(env_name) = &definition.environment {
+                    std::env::var(env_name)
+                        .map(|v| v.into_bytes())
+                        .map_err(|_| {
+                            anyhow!(
+                                "{} '{}' for service '{}' needs environment variable '{}', which is not set",
+                                kind,
+                                source,
+                                svc_name,
+                                env_name
+                            )
+                        })?
+                } else if let Some(external) = &definition.external {
+                    if !external.is_external() {
+                        return Err(anyhow!(
+                            "{} '{}' for service '{}' is marked external: false with no file or environment source",
+                            kind,
+                            source,
+                            svc_name
+                        ));
+                    }
+                    if kind != "secret" {
+                        return Err(anyhow!(
+                            "external config '{}' for service '{}' is not supported; use file or environment",
+                            source,
+                            svc_name
+                        ));
+                    }
+                    let store_name = external
+                        .external_name()
+                        .or(definition.name.as_deref())
+                        .unwrap_or(source);
+                    crate::secret::SecretStore::new()
+                        .read_data(store_name)
+                        .with_context(|| {
+                            format!(
+                                "reading external secret '{}' for service '{}'",
+                                store_name, svc_name
+                            )
+                        })?
+                } else {
+                    return Err(anyhow!(
+                        "{} '{}' used by service '{}' has no file, environment, or external definition",
+                        kind,
+                        source,
+                        svc_name
+                    ));
+                };
+                let default_target = if kind == "secret" {
+                    format!("/run/secrets/{}", source)
+                } else {
+                    format!("/{}", source)
+                };
+                let target = match entry.target() {
+                    Some(t) if t.starts_with('/') => t.to_string(),
+                    Some(t) if kind == "secret" => format!("/run/secrets/{}", t),
+                    Some(t) => format!("/{}", t),
+                    None => default_target,
+                };
+                if target.split('/').any(|part| part == "..") {
+                    return Err(anyhow!(
+                        "{} '{}' for service '{}' has an invalid target '{}'",
+                        kind,
+                        source,
+                        svc_name,
+                        target
+                    ));
+                }
+                let parse_id = |value: Option<&str>, label: &str| -> Result<u32> {
+                    match value {
+                        None => Ok(0),
+                        Some(v) => v.parse::<u32>().map_err(|_| {
+                            anyhow!(
+                                "{} '{}' for service '{}' has invalid {} '{}'",
+                                kind,
+                                source,
+                                svc_name,
+                                label,
+                                v
+                            )
+                        }),
+                    }
+                };
+                let mode = normalize_file_mode(entry.mode().unwrap_or(0o444));
+                if mode > 0o7777 {
+                    return Err(anyhow!(
+                        "{} '{}' for service '{}' has invalid mode {:o}",
+                        kind,
+                        source,
+                        svc_name,
+                        mode
+                    ));
+                }
+                out.push(ComposeFileMount {
+                    target,
+                    content,
+                    uid: parse_id(entry.uid(), "uid")?,
+                    gid: parse_id(entry.gid(), "gid")?,
+                    mode,
+                });
+            }
+        }
+        Ok(out)
+    }
+
     pub fn build_service_run_args(
         &self,
         svc_name: &str,
@@ -220,12 +370,42 @@ impl ComposeProject {
             }
             Some(args.join(" "))
         };
+        // Keep the whole entrypoint list. RunArgs carries one string, and
+        // the run path already accepts a JSON array there, so encode lists
+        // with more than one element that way instead of dropping the rest.
         let entrypoint = svc
             .entrypoint
             .as_ref()
             .map(CommandOrList::to_vec)
             .transpose()?
-            .and_then(|args| args.into_iter().next());
+            .and_then(|args| match args.len() {
+                0 => None,
+                1 => args.into_iter().next(),
+                _ => serde_json::to_string(&args).ok(),
+            });
+        if let Some(extra) = &svc.extra_hosts {
+            for host_entry in extra.to_vec() {
+                if !add_host.contains(&host_entry) {
+                    add_host.push(host_entry);
+                }
+            }
+        }
+        let compose_files = self.resolve_service_files(svc_name, svc, root_dir)?;
+        // Replicas beyond the first get their container name as hostname so
+        // they do not all claim the service name; the service alias still
+        // resolves through the network.
+        let replica_suffix = container_name
+            .rsplit('-')
+            .next()
+            .and_then(|suffix| suffix.parse::<u32>().ok())
+            .unwrap_or(1);
+        let hostname = svc.hostname.clone().unwrap_or_else(|| {
+            if replica_suffix > 1 {
+                container_name.to_string()
+            } else {
+                svc_name.to_string()
+            }
+        });
 
         Ok(RunArgs {
             registry_auth: Default::default(),
@@ -272,10 +452,11 @@ impl ComposeProject {
             entrypoint,
             tz: Vec::new(),
             env_file: None,
-            user: None,
+            compose_files,
+            user: svc.user.clone(),
             hostuser: Vec::new(),
             group_entry: Vec::new(),
-            hostname: Some(svc.hostname.clone().unwrap_or_else(|| svc_name.to_string())),
+            hostname: Some(hostname),
             no_hostname: false,
             add_host,
             shm_size: None,
@@ -368,7 +549,7 @@ impl ComposeProject {
             use_api_socket: false,
             volume_driver: None,
             volumes_from: Vec::new(),
-            workdir: None,
+            workdir: svc.working_dir.clone(),
             pod: None,
             rootfs: None,
             default_mounts_file: None,
@@ -384,4 +565,94 @@ impl ComposeProject {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
+
+    fn project_from(yaml: &str, dir: &Path) -> ComposeProject {
+        let mut project = ComposeProject::from_str(yaml, "argtest").unwrap();
+        project.compose_file_path = dir.join("compose.yaml");
+        project
+    }
+
+    #[test]
+    fn entrypoint_list_working_dir_user_extra_hosts_reach_run_args() {
+        let dir = tempfile::tempdir().unwrap();
+        let yaml = r#"
+services:
+  app:
+    image: alpine:latest
+    entrypoint: ["sh", "-c"]
+    command: ["echo hi"]
+    working_dir: /tmp
+    user: "1000"
+    extra_hosts:
+      - "myhost:10.99.88.77"
+"#;
+        let project = project_from(yaml, dir.path());
+        let svc = &project.compose.services["app"];
+        let args = project
+            .build_service_run_args("app", svc, "argtest-app-1", "alpine:latest", true)
+            .unwrap();
+        assert_eq!(args.entrypoint.as_deref(), Some(r#"["sh","-c"]"#));
+        assert_eq!(args.command, vec!["echo hi".to_string()]);
+        assert_eq!(args.workdir.as_deref(), Some("/tmp"));
+        assert_eq!(args.user.as_deref(), Some("1000"));
+        assert!(args.add_host.contains(&"myhost:10.99.88.77".to_string()));
+    }
+
+    #[test]
+    fn secrets_and_configs_resolve_to_files() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("mysecret.txt"), "s3cr3t\n").unwrap();
+        fs::write(dir.path().join("myconfig.txt"), "cfg=1\n").unwrap();
+        let yaml = r#"
+services:
+  app:
+    image: alpine:latest
+    secrets: [mysecret]
+    configs:
+      - source: myconfig
+        target: /etc/app/config.txt
+        mode: 0400
+secrets:
+  mysecret:
+    file: ./mysecret.txt
+configs:
+  myconfig:
+    file: ./myconfig.txt
+"#;
+        let project = project_from(yaml, dir.path());
+        let svc = &project.compose.services["app"];
+        let args = project
+            .build_service_run_args("app", svc, "argtest-app-1", "alpine:latest", true)
+            .unwrap();
+        assert_eq!(args.compose_files.len(), 2);
+        let secret_file = &args.compose_files[0];
+        assert_eq!(secret_file.target, "/run/secrets/mysecret");
+        assert_eq!(secret_file.content, b"s3cr3t\n");
+        let config_file = &args.compose_files[1];
+        assert_eq!(config_file.target, "/etc/app/config.txt");
+        assert_eq!(config_file.content, b"cfg=1\n");
+        assert_eq!(config_file.mode, 0o400);
+        let _ = PathBuf::new();
+    }
+
+    #[test]
+    fn missing_secret_definition_and_file_are_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let yaml = "services:\n  app:\n    image: alpine\n    secrets: [nope]\n";
+        let project = project_from(yaml, dir.path());
+        let svc = &project.compose.services["app"];
+        let err = project
+            .build_service_run_args("app", svc, "argtest-app-1", "alpine:latest", true)
+            .unwrap_err();
+        assert!(err.to_string().contains("undefined secret"), "{err}");
+
+        let yaml = "services:\n  app:\n    image: alpine\n    secrets: [s1]\nsecrets:\n  s1:\n    file: ./missing.txt\n";
+        let project = project_from(yaml, dir.path());
+        let svc = &project.compose.services["app"];
+        let err = project
+            .build_service_run_args("app", svc, "argtest-app-1", "alpine:latest", true)
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("missing.txt"), "{err:#}");
+    }
 }

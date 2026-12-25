@@ -5807,6 +5807,7 @@ pub async fn run_container_with_output(
     }
     apply_run_health_annotations(&args, &mut annotations)?;
     apply_run_secrets(&args, &mut spec, &mut annotations, &cow_bundle.merged_dir)?;
+    apply_compose_files(&args, &cow_bundle.merged_dir)?;
     if let Some(sd) = &args.sdnotify {
         annotations.insert("boxr.sdnotify_mode".to_string(), sd.clone());
     }
@@ -6551,6 +6552,7 @@ pub async fn run_container_with_output(
             let _ = fs::write(bundle_dir.join("network_interfaces_extra.json"), j);
         }
     }
+    write_network_internal_marker(&bundle_dir, &all_net_specs);
     if args.rm {
         let bdir = bundle_dir.clone();
         std::thread::spawn(move || {
@@ -14650,17 +14652,26 @@ pub async fn build_image(args: BuildArgs) -> Result<()> {
 }
 
 pub async fn handle_compose(args: ComposeArgs) -> Result<()> {
-    let path = match &args.file {
-        Some(file) => PathBuf::from(file),
-        None => compose::discover_compose_file()?,
+    let paths: Vec<PathBuf> = if args.file.is_empty() {
+        compose::discover_compose_files()?
+    } else {
+        args.file.iter().map(PathBuf::from).collect()
     };
-    let project = compose::ComposeProject::load(&path)?;
+    let path = paths[0].clone();
+    let project = compose::ComposeProject::load_multiple(&paths)?;
 
     match args.command {
         ComposeSubcommand::Up(opts) => {
             let build = opts.build && !opts.no_build;
+            let scale_overrides = compose::parse_scale_args(&opts.scale)?;
             project
-                .up(opts.detach, build, &opts.services, opts.no_deps)
+                .up(
+                    opts.detach,
+                    build,
+                    &opts.services,
+                    opts.no_deps,
+                    &scale_overrides,
+                )
                 .await?;
         }
         ComposeSubcommand::Down(opts) => {
@@ -14924,9 +14935,18 @@ pub async fn handle_compose(args: ComposeArgs) -> Result<()> {
             project.push_images().await?;
         }
         ComposeSubcommand::Run(opts) => {
-            project
-                .run_one_off(&opts.service, opts.command, true)
+            let code = project
+                .run_one_off(
+                    &opts.service,
+                    opts.command,
+                    opts.rm,
+                    opts.env,
+                    opts.entrypoint,
+                )
                 .await?;
+            if code != 0 {
+                std::process::exit(code);
+            }
         }
         ComposeSubcommand::Top(opts) => {
             for c in project.ps()? {
@@ -19364,6 +19384,7 @@ async fn create_only_container_after_pod_prep(
     }
     apply_run_health_annotations(&args, &mut annotations)?;
     apply_run_secrets(&args, &mut spec, &mut annotations, &cow_bundle.merged_dir)?;
+    apply_compose_files(&args, &cow_bundle.merged_dir)?;
     if let Some(sd) = &args.sdnotify {
         annotations.insert("boxr.sdnotify_mode".to_string(), sd.clone());
     }
@@ -20182,6 +20203,7 @@ async fn create_only_container_after_pod_prep(
                 let _ = fs::write(bundle_dir.join("network_interfaces_extra.json"), j);
             }
         }
+        write_network_internal_marker(&bundle_dir, &all_net_specs);
     }
     if let Some(mac) = &args.mac_address {
         let _ = fs::write(bundle_dir.join("mac_address.txt"), mac.trim());
@@ -23162,6 +23184,80 @@ fn parse_run_secret_spec(entry: &str) -> Result<String> {
         }
     }
     source.ok_or_else(|| anyhow!("invalid --secret: {}", entry))
+}
+
+/// Record whether every bridge network this container attaches to is
+/// internal. The runtime and usernet read the marker to withhold the
+/// default route and block external traffic while keeping peer access.
+/// A container also attached to an external network keeps external access.
+fn write_network_internal_marker(bundle_dir: &Path, net_specs: &[String]) {
+    let store = network::NetworkStore::new();
+    let mut bridge_networks = 0usize;
+    let mut internal_networks = 0usize;
+    let mut internal_subnets: Vec<String> = Vec::new();
+    for spec in net_specs {
+        if let Some(name) = network::resolved_bridge_network_name(spec) {
+            if let Some(record) = store.find(&name) {
+                bridge_networks += 1;
+                if record.internal {
+                    internal_networks += 1;
+                    for (subnet, _) in record.effective_subnets() {
+                        if subnet.contains('.') && !internal_subnets.contains(&subnet) {
+                            internal_subnets.push(subnet);
+                        }
+                    }
+                    if internal_subnets.is_empty() && !record.subnet.is_empty() {
+                        internal_subnets.push(record.subnet.clone());
+                    }
+                }
+            }
+        }
+    }
+    let marker = bundle_dir.join("network_internal");
+    if bridge_networks > 0 && internal_networks == bridge_networks {
+        let _ = fs::write(&marker, internal_subnets.join("\n") + "\n");
+    } else {
+        let _ = fs::remove_file(&marker);
+    }
+}
+
+/// Write Compose secret/config files into the container rootfs with the
+/// requested mode and ownership, mirroring Podman secret mounts.
+fn apply_compose_files(args: &cli::RunArgs, rootfs: &Path) -> Result<()> {
+    for file in &args.compose_files {
+        let rel = file.target.trim_start_matches('/');
+        if rel.is_empty() || rel.split('/').any(|part| part == "..") {
+            return Err(anyhow!("invalid compose file target '{}'", file.target));
+        }
+        let dest = rootfs.join(rel);
+        if let Some(parent) = dest.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        if dest.is_dir() {
+            let _ = fs::remove_dir_all(&dest);
+        }
+        fs::write(&dest, &file.content)
+            .with_context(|| format!("writing compose file {}", file.target))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&dest, fs::Permissions::from_mode(file.mode));
+        }
+        if file.uid != 0 || file.gid != 0 {
+            if let Some(bundle_dir) = rootfs.parent() {
+                let chown_meta_file = bundle_dir.join("chown_meta.json");
+                let mut map: HashMap<String, (u32, u32)> = fs::read_to_string(&chown_meta_file)
+                    .ok()
+                    .and_then(|s| serde_json::from_str(&s).ok())
+                    .unwrap_or_default();
+                map.insert(rel.to_string(), (file.uid, file.gid));
+                if let Ok(encoded) = serde_json::to_string(&map) {
+                    let _ = fs::write(&chown_meta_file, encoded);
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 fn apply_run_secrets(

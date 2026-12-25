@@ -28,6 +28,44 @@ pub struct UserNetEngine {
     bundle_path: Option<PathBuf>,
     host_netns: Option<File>,
     tcp_flows: Mutex<HashMap<TcpFlowKey, TcpFlow>>,
+    /// Subnets of internal networks this container is attached to, when it
+    /// has no external network. Empty means external access is allowed.
+    internal_subnets: Vec<(Ipv4Addr, u8)>,
+}
+
+/// Read the internal-network marker written into the bundle at container
+/// creation. Each line is a subnet in CIDR form.
+pub fn read_internal_subnets(bundle_path: &Path) -> Vec<(Ipv4Addr, u8)> {
+    let Ok(content) = std::fs::read_to_string(bundle_path.join("network_internal")) else {
+        return Vec::new();
+    };
+    content
+        .lines()
+        .filter_map(|line| {
+            let line = line.trim();
+            if line.is_empty() {
+                return None;
+            }
+            match line.split_once('/') {
+                Some((ip, prefix)) => Some((ip.parse().ok()?, prefix.parse().ok()?)),
+                None => Some((line.parse().ok()?, 24)),
+            }
+        })
+        .collect()
+}
+
+pub fn ip_in_subnets(ip: Ipv4Addr, subnets: &[(Ipv4Addr, u8)]) -> bool {
+    subnets.iter().any(|(network, prefix)| {
+        if *prefix > 32 {
+            return false;
+        }
+        let mask = if *prefix == 0 {
+            0
+        } else {
+            u32::MAX << (32 - prefix)
+        };
+        u32::from(ip) & mask == u32::from(*network) & mask
+    })
 }
 
 impl UserNetEngine {
@@ -45,7 +83,22 @@ impl UserNetEngine {
             bundle_path: bundle_path.map(Path::to_path_buf),
             host_netns,
             tcp_flows: Mutex::new(HashMap::new()),
+            internal_subnets: bundle_path.map(read_internal_subnets).unwrap_or_default(),
         }
+    }
+
+    fn is_internal(&self) -> bool {
+        !self.internal_subnets.is_empty()
+    }
+
+    /// On an internal network only destinations inside the network (peer
+    /// containers, the gateway, and the DNS address) are reachable.
+    fn internal_allows(&self, dst: Ipv4Addr) -> bool {
+        !self.is_internal()
+            || dst == self.gateway_ip
+            || dst == self.dns_ip
+            || dst == self.container_ip
+            || ip_in_subnets(dst, &self.internal_subnets)
     }
 
     fn tcp_debug(msg: &str) {
@@ -144,7 +197,9 @@ impl UserNetEngine {
         // If target IP is gateway, DNS, or any virtual subnet gateway, respond with our virtual gateway MAC
         if arp.target_ip == self.gateway_ip
             || arp.target_ip == self.dns_ip
-            || (self.bundle_path.is_some() && arp.target_ip != arp.sender_ip)
+            || (self.bundle_path.is_some()
+                && arp.target_ip != arp.sender_ip
+                && self.internal_allows(arp.target_ip))
         {
             let mut reply = Vec::with_capacity(42);
             let reply_eth = EthernetHeader {
@@ -180,6 +235,17 @@ impl UserNetEngine {
             return None;
         }
         if tcp.flags & (SYN | ACK) == SYN && tcp_data.is_empty() {
+            if self.is_outbound_ipv4(ip) && !self.internal_allows(ip.dst_ip) {
+                return Some(Self::tcp_reply(
+                    eth,
+                    ip,
+                    key,
+                    1000,
+                    tcp.seq_num.wrapping_add(1),
+                    RST | ACK,
+                    &[],
+                ));
+            }
             if self.is_outbound_ipv4(ip) {
                 if !flows.get(&key).is_some_and(|flow| flow.syn == tcp.seq_num) {
                     let bundle = self.bundle_path.as_deref()?;
@@ -326,6 +392,9 @@ impl UserNetEngine {
         if ip.dst_ip != self.gateway_ip && self.bundle_path.is_none() {
             return None;
         }
+        if !self.internal_allows(ip.dst_ip) {
+            return None;
+        }
 
         // Reply to ICMP Echo Request (type 8, code 0) with Echo Reply (type 0, code 0)
         {
@@ -375,14 +444,23 @@ impl UserNetEngine {
                     super::relay::try_resolve_aardvark_dns(udp_payload, b)
                         .or_else(|| super::relay::dns_via_relay(b, udp_payload).ok())
                 })
-                .or_else(|| forward_dns_query(self.host_netns.as_ref(), udp_payload).ok());
+                .or_else(|| {
+                    if self.is_internal() {
+                        None
+                    } else {
+                        forward_dns_query(self.host_netns.as_ref(), udp_payload).ok()
+                    }
+                });
             if let Some(dns_reply) = dns_reply {
                 return self.build_udp_reply(eth, ip, &udp, &dns_reply);
             }
         }
 
         // Generic UDP outbound forwarding to host network
-        if ip.dst_ip != self.gateway_ip && ip.dst_ip != self.container_ip {
+        if ip.dst_ip != self.gateway_ip
+            && ip.dst_ip != self.container_ip
+            && self.internal_allows(ip.dst_ip)
+        {
             if let Ok(socket) = std::net::UdpSocket::bind("0.0.0.0:0") {
                 let _ = socket.set_read_timeout(Some(std::time::Duration::from_millis(500)));
                 let target =
@@ -742,5 +820,45 @@ pub mod platform {
         });
 
         running
+    }
+}
+
+#[cfg(test)]
+mod internal_network_tests {
+    use super::*;
+
+    #[test]
+    fn internal_subnets_parse_and_match() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("network_internal"),
+            "172.31.0.0/24\n10.99.0.0/16\n",
+        )
+        .unwrap();
+        let subnets = read_internal_subnets(dir.path());
+        assert_eq!(subnets.len(), 2);
+        assert!(ip_in_subnets(Ipv4Addr::new(172, 31, 0, 5), &subnets));
+        assert!(ip_in_subnets(Ipv4Addr::new(10, 99, 3, 4), &subnets));
+        assert!(!ip_in_subnets(Ipv4Addr::new(93, 184, 216, 34), &subnets));
+        assert!(!ip_in_subnets(Ipv4Addr::new(172, 32, 0, 5), &subnets));
+    }
+
+    #[test]
+    fn missing_marker_means_external_access_allowed() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(read_internal_subnets(dir.path()).is_empty());
+        let engine = UserNetEngine::new(Some(dir.path()), &[], None);
+        assert!(engine.internal_allows(Ipv4Addr::new(93, 184, 216, 34)));
+    }
+
+    #[test]
+    fn internal_engine_blocks_outside_destinations() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("network_internal"), "172.31.0.0/24\n").unwrap();
+        let engine = UserNetEngine::new(Some(dir.path()), &[], None);
+        assert!(engine.internal_allows(Ipv4Addr::new(172, 31, 0, 2)));
+        assert!(engine.internal_allows(engine.gateway_ip));
+        assert!(!engine.internal_allows(Ipv4Addr::new(93, 184, 216, 34)));
+        assert!(!engine.internal_allows(Ipv4Addr::new(1, 1, 1, 1)));
     }
 }
