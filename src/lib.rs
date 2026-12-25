@@ -4554,6 +4554,45 @@ fn validate_run_create_option_conflicts(args: &RunArgs) -> Result<()> {
             cli::usage_errors::bail_usage!(format!("{:?} is not an ip address", ip_str));
         }
     }
+    if let Some(ip6_str) = &args.ip6 {
+        if ip6_str.trim().parse::<std::net::IpAddr>().is_err() {
+            cli::usage_errors::bail_usage!(format!("{:?} is not an ip address", ip6_str));
+        }
+    }
+    // A static address must belong to the target network. The endpoint
+    // registration later in container creation is best-effort, so check
+    // here where the error can still stop the run with a clear message
+    // instead of silently assigning a different address.
+    let requested_static_ips: Vec<String> = [&args.ip, &args.ip6]
+        .into_iter()
+        .flatten()
+        .map(|ip| ip.trim().to_string())
+        .filter(|ip| !ip.is_empty())
+        .collect();
+    if !requested_static_ips.is_empty() {
+        if let Some(net_name) = network::resolved_bridge_network_name(&args.network) {
+            if let Some(net_rec) = network::NetworkStore::new().find(&net_name) {
+                if let Err(err) = network::NetworkStore::validate_static_ips(
+                    &net_rec,
+                    &requested_static_ips,
+                    "",
+                    args.name.as_deref().unwrap_or(""),
+                ) {
+                    cli::usage_errors::bail_usage!(err.to_string());
+                }
+            }
+        }
+    }
+    // An existing cidfile must not be overwritten: scripts use it to track
+    // the container it names, and Docker/Podman refuse to reuse one.
+    if let Some(cidfile) = &args.cidfile {
+        if Path::new(cidfile).exists() {
+            cli::usage_errors::bail_usage!(format!(
+                "container ID file exists. Ensure another container is not using it or delete {}",
+                cidfile
+            ));
+        }
+    }
     if (args.ip.is_some() || args.mac_address.is_some()) && args.pod.is_none() {
         #[cfg(unix)]
         let is_rootless = unsafe { libc::getuid() != 0 };
@@ -12169,6 +12208,12 @@ fn write_prebuilt_resolv_and_hosts(
             }
         } else {
             resolv_lines.push(format!("nameserver {}", net_rec.gateway));
+            for s in &dns_servers {
+                let line = format!("nameserver {}", s);
+                if s != "none" && !resolv_lines.contains(&line) {
+                    resolv_lines.push(line);
+                }
+            }
         }
     } else if !dns_servers.is_empty() {
         for s in &dns_servers {
@@ -20639,11 +20684,17 @@ fn append_clean_dir_all<W: std::io::Write>(
                 {
                     use std::os::unix::fs::MetadataExt;
                     let mode = child_meta.mode();
-                    let entry_type = match mode & libc::S_IFMT {
-                        libc::S_IFCHR => Some(tar::EntryType::Char),
-                        libc::S_IFBLK => Some(tar::EntryType::Block),
-                        libc::S_IFIFO => Some(tar::EntryType::Fifo),
-                        _ => None,
+                    // libc file type constants are u32 on Linux and u16
+                    // on macOS, so compare in u32 on both.
+                    let file_type = mode & (libc::S_IFMT as u32);
+                    let entry_type = if file_type == libc::S_IFCHR as u32 {
+                        Some(tar::EntryType::Char)
+                    } else if file_type == libc::S_IFBLK as u32 {
+                        Some(tar::EntryType::Block)
+                    } else if file_type == libc::S_IFIFO as u32 {
+                        Some(tar::EntryType::Fifo)
+                    } else {
+                        None
                     };
                     if let Some(entry_type) = entry_type {
                         let mut header = tar::Header::new_gnu();
@@ -20653,8 +20704,8 @@ fn append_clean_dir_all<W: std::io::Write>(
                         header.set_uid(cont_uid as u64);
                         header.set_gid(cont_gid as u64);
                         let rdev = child_meta.rdev();
-                        let _ = header.set_device_major(libc::major(rdev) as u32);
-                        let _ = header.set_device_minor(libc::minor(rdev) as u32);
+                        let _ = header.set_device_major(libc::major(rdev as libc::dev_t) as u32);
+                        let _ = header.set_device_minor(libc::minor(rdev as libc::dev_t) as u32);
                         header.set_cksum();
                         builder.append_data(&mut header, &child_rel, std::io::empty())?;
                     }

@@ -427,7 +427,7 @@ impl ComposeProject {
             memory: None,
             kernel_memory: None,
             labels: labels_vec,
-            dns: Vec::new(),
+            dns: svc.dns.as_ref().map(|d| d.paths()).unwrap_or_default(),
             cidfile: None,
             conmon_pidfile: None,
             cpus: None,
@@ -445,7 +445,7 @@ impl ComposeProject {
             health_max_log_size: None,
             health_log_destination: None,
             platform: None,
-            privileged: false,
+            privileged: svc.privileged.unwrap_or(false),
             network: svc_net,
             disable_content_trust: false,
             gpus: None,
@@ -460,9 +460,9 @@ impl ComposeProject {
             no_hostname: false,
             add_host,
             shm_size: None,
-            cap_add: Vec::new(),
-            cap_drop: Vec::new(),
-            read_only: false,
+            cap_add: svc.cap_add.clone().unwrap_or_default(),
+            cap_drop: svc.cap_drop.clone().unwrap_or_default(),
+            read_only: svc.read_only.unwrap_or(false),
             http_proxy: false,
             read_only_tmpfs: None,
             init: false,
@@ -474,9 +474,13 @@ impl ComposeProject {
             cpuset_cpus: None,
             memory_swap: None,
             memory_reservation: None,
-            dns_search: Vec::new(),
-            dns_option: Vec::new(),
-            expose: Vec::new(),
+            dns_search: svc
+                .dns_search
+                .as_ref()
+                .map(|d| d.paths())
+                .unwrap_or_default(),
+            dns_option: svc.dns_opt.clone().unwrap_or_default(),
+            expose: svc.expose.clone().unwrap_or_default(),
             sysctl: Vec::new(),
             stop_timeout: None,
             stop_signal: svc.stop_signal.clone(),
@@ -600,6 +604,32 @@ services:
         assert_eq!(args.workdir.as_deref(), Some("/tmp"));
         assert_eq!(args.user.as_deref(), Some("1000"));
         assert!(args.add_host.contains(&"myhost:10.99.88.77".to_string()));
+    }
+
+    #[test]
+    fn read_only_dns_expose_caps_reach_run_args() {
+        let dir = tempfile::tempdir().unwrap();
+        let yaml = r#"
+services:
+  app:
+    image: alpine:latest
+    read_only: true
+    dns: 8.8.8.8
+    expose:
+      - "9090"
+    cap_add: [NET_ADMIN]
+    cap_drop: [MKNOD]
+"#;
+        let project = project_from(yaml, dir.path());
+        let svc = &project.compose.services["app"];
+        let args = project
+            .build_service_run_args("app", svc, "argtest-app-1", "alpine:latest", true)
+            .unwrap();
+        assert!(args.read_only);
+        assert_eq!(args.dns, vec!["8.8.8.8".to_string()]);
+        assert_eq!(args.expose, vec!["9090".to_string()]);
+        assert_eq!(args.cap_add, vec!["NET_ADMIN".to_string()]);
+        assert_eq!(args.cap_drop, vec!["MKNOD".to_string()]);
     }
 
     #[test]

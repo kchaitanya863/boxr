@@ -300,6 +300,22 @@ impl ServiceNetworksConfig {
     }
 }
 
+/// `expose:` entries may be numbers (`9090`) or strings (`"9090/udp"`).
+fn deserialize_opt_scalar_list<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<Vec<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let opt = Option::<Vec<serde_yaml::Value>>::deserialize(deserializer)?;
+    Ok(opt.map(|values| {
+        values
+            .iter()
+            .filter_map(yaml_scalar_string)
+            .collect::<Vec<_>>()
+    }))
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum LabelsConfig {
@@ -557,6 +573,15 @@ pub struct ServiceConfig {
     pub secrets: Option<Vec<ServiceFileConfig>>,
     pub configs: Option<Vec<ServiceFileConfig>>,
     pub scale: Option<u32>,
+    pub read_only: Option<bool>,
+    pub privileged: Option<bool>,
+    pub dns: Option<CommandOrList>,
+    pub dns_search: Option<CommandOrList>,
+    pub dns_opt: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "deserialize_opt_scalar_list")]
+    pub expose: Option<Vec<String>>,
+    pub cap_add: Option<Vec<String>>,
+    pub cap_drop: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -724,6 +749,50 @@ configs:
             svc.extra_hosts.as_ref().unwrap().to_vec(),
             vec!["myhost:10.0.0.9".to_string()]
         );
+    }
+
+    #[test]
+    fn service_fields_parse_read_only_dns_expose_caps() {
+        let yaml = r#"
+services:
+  app:
+    image: alpine:latest
+    read_only: true
+    privileged: true
+    dns:
+      - 8.8.8.8
+      - 1.1.1.1
+    dns_search: example.com
+    dns_opt:
+      - ndots:2
+    expose:
+      - "9090"
+      - 5353
+      - "53/udp"
+    cap_add:
+      - NET_ADMIN
+    cap_drop:
+      - MKNOD
+"#;
+        let compose: ComposeFile = serde_yaml::from_str(yaml).unwrap();
+        let svc = &compose.services["app"];
+        assert_eq!(svc.read_only, Some(true));
+        assert_eq!(svc.privileged, Some(true));
+        assert_eq!(
+            svc.dns.as_ref().unwrap().paths(),
+            vec!["8.8.8.8", "1.1.1.1"]
+        );
+        assert_eq!(
+            svc.dns_search.as_ref().unwrap().paths(),
+            vec!["example.com"]
+        );
+        assert_eq!(svc.dns_opt.as_deref(), Some(&["ndots:2".to_string()][..]));
+        assert_eq!(
+            svc.expose.as_deref(),
+            Some(&["9090".to_string(), "5353".to_string(), "53/udp".to_string()][..])
+        );
+        assert_eq!(svc.cap_add.as_deref(), Some(&["NET_ADMIN".to_string()][..]));
+        assert_eq!(svc.cap_drop.as_deref(), Some(&["MKNOD".to_string()][..]));
     }
 
     #[test]

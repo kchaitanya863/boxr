@@ -587,3 +587,43 @@ services:
         vec![("db".to_string(), "service_started".to_string())]
     );
 }
+
+#[test]
+fn test_service_config_hash_changes_with_environment() {
+    let dir = tempdir().unwrap();
+    let make_args = |marker: &str| {
+        let yaml = format!(
+            "services:\n  app:\n    image: alpine:latest\n    environment:\n      - MARKER={}\n",
+            marker
+        );
+        let mut project = ComposeProject::from_str(&yaml, "hashtest").unwrap();
+        project.compose_file_path = dir.path().join("compose.yaml");
+        let svc = &project.compose.services["app"];
+        project
+            .build_service_run_args("app", svc, "hashtest-app-1", "alpine:latest", true)
+            .unwrap()
+    };
+    let first = make_args("first");
+    let same = make_args("first");
+    let changed = make_args("second");
+    assert_eq!(service_config_hash(&first), service_config_hash(&same));
+    assert_ne!(service_config_hash(&first), service_config_hash(&changed));
+
+    // The recorded hash round trips through bundle labels.json.
+    let bundle = tempdir().unwrap();
+    let hash = service_config_hash(&first);
+    fs::write(
+        bundle.path().join("labels.json"),
+        serde_json::to_string(&vec![
+            "team=boxr".to_string(),
+            format!("boxr.compose.config-hash={}", hash),
+        ])
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        existing_config_hash(&bundle.path().to_string_lossy()).as_deref(),
+        Some(hash.as_str())
+    );
+    assert_eq!(existing_config_hash("/nonexistent-bundle"), None);
+}

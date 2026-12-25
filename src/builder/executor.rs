@@ -158,7 +158,7 @@ impl ImageBuilder {
         let mut build_shell = vec!["/bin/sh".to_string(), "-c".to_string()];
 
         let mut step_count = 1;
-        let total_steps = instructions.len();
+        let mut instructions = instructions;
         let mut cache_key = String::from("initial");
         let mut current_from_image = String::from("scratch");
         let mut current_parent_id: Option<String> = None;
@@ -173,8 +173,9 @@ impl ImageBuilder {
             .get("__BOXR_FORCE_RM")
             .is_some_and(|v| v == "true");
 
-        for (inst_idx, inst) in instructions.iter().enumerate() {
-            let mut effective_inst = inst.clone();
+        let mut inst_idx = 0usize;
+        while inst_idx < instructions.len() {
+            let mut effective_inst = instructions[inst_idx].clone();
             if inst_idx == 0 {
                 if let (Instruction::From { as_stage, .. }, Some(ov)) =
                     (&effective_inst, &from_override)
@@ -188,7 +189,7 @@ impl ImageBuilder {
             let inst = &effective_inst;
             let step_text = format_instruction_for_log(inst, &arg_vars, &current_config.env);
             if !opts.quiet {
-                let line = format!("STEP {}/{}: {}", step_count, total_steps, step_text);
+                let line = format!("STEP {}/{}: {}", step_count, instructions.len(), step_text);
                 println!("{}", line);
                 log_buf.push_str(&line);
                 log_buf.push('\n');
@@ -377,6 +378,34 @@ impl ImageBuilder {
                         added_layer_count = 0;
                         if let Some(base_cfg) = base_record.config.config.clone() {
                             current_config = base_cfg;
+                        }
+                        let triggers = take_onbuild_triggers(&mut current_config);
+                        if !triggers.is_empty() {
+                            let mut trigger_insts = Vec::new();
+                            for trigger in &triggers {
+                                let parsed = DockerfileParser::parse_str(&format!(
+                                    "FROM scratch\n{}\n",
+                                    trigger
+                                ))
+                                .map_err(|err| {
+                                    anyhow!(
+                                        "invalid ONBUILD trigger {:?} from base image {}: {}",
+                                        trigger,
+                                        image,
+                                        err
+                                    )
+                                })?;
+                                trigger_insts.extend(parsed.into_iter().skip(1));
+                            }
+                            if !opts.quiet {
+                                for trigger in &triggers {
+                                    println!("# Executing ONBUILD trigger: {}", trigger);
+                                }
+                            }
+                            let insert_at = inst_idx + 1;
+                            for (offset, trigger_inst) in trigger_insts.into_iter().enumerate() {
+                                instructions.insert(insert_at + offset, trigger_inst);
+                            }
                         }
                         current_from_image = image.clone();
                         from_scratch = false;
@@ -1651,13 +1680,12 @@ impl ImageBuilder {
                     cache_key = format!("{}_shell_{:?}", cache_key, shell);
                 }
                 Instruction::OnBuild(inner) => {
-                    let mut labels = current_config.labels.take().unwrap_or_default();
-                    labels.insert(
-                        format!("boxr.onbuild.{}", cache_key.len()),
-                        format!("{:?}", inner),
-                    );
-                    current_config.labels = Some(labels);
-                    cache_key = format!("{}_onbuild", cache_key);
+                    let trigger = format_instruction_for_onbuild(inner);
+                    current_config
+                        .on_build
+                        .get_or_insert_with(Vec::new)
+                        .push(trigger.clone());
+                    cache_key = format!("{}_onbuild_{}", cache_key, trigger);
                 }
             }
 
@@ -1722,6 +1750,7 @@ impl ImageBuilder {
                     current_parent_id = Some(inter_id);
                 }
             }
+            inst_idx += 1;
         }
 
         let cli_labels: Vec<String> = opts
@@ -2075,6 +2104,73 @@ fn expand_build_vars(
     out
 }
 
+/// Take ONBUILD triggers off a base image config so they run once, in the
+/// child build, and are not inherited by grandchildren. Images built by
+/// older boxr versions stored triggers as `boxr.onbuild.*` labels holding
+/// the Debug form of the instruction; recover the common RUN form.
+fn take_onbuild_triggers(config: &mut ExecutionConfig) -> Vec<String> {
+    let mut triggers = config.on_build.take().unwrap_or_default();
+    if let Some(labels) = &mut config.labels {
+        let legacy_keys: Vec<String> = labels
+            .keys()
+            .filter(|k| k.starts_with("boxr.onbuild."))
+            .cloned()
+            .collect();
+        for key in legacy_keys {
+            if let Some(value) = labels.remove(&key) {
+                if let Some(rest) = value
+                    .strip_prefix("Run(\"")
+                    .and_then(|v| v.strip_suffix("\")"))
+                {
+                    if let Ok(cmd) = serde_json::from_str::<String>(&format!("\"{}\"", rest)) {
+                        triggers.push(format!("RUN {}", cmd));
+                    }
+                }
+            }
+        }
+        if labels.is_empty() {
+            config.labels = None;
+        }
+    }
+    triggers
+}
+
+/// Render an instruction back to Dockerfile text for ONBUILD storage.
+/// Values are not expanded here; expansion happens in the child build.
+fn format_instruction_for_onbuild(inst: &Instruction) -> String {
+    match inst {
+        Instruction::Env { key, value } => {
+            if value.chars().any(char::is_whitespace) {
+                format!("ENV {}={:?}", key, value)
+            } else {
+                format!("ENV {}={}", key, value)
+            }
+        }
+        Instruction::Label { key, value } => {
+            if value.chars().any(char::is_whitespace) {
+                format!("LABEL {}={:?}", key, value)
+            } else {
+                format!("LABEL {}={}", key, value)
+            }
+        }
+        Instruction::Healthcheck(hc) => {
+            if hc.test.is_empty() {
+                "HEALTHCHECK NONE".to_string()
+            } else if hc.test.first().is_some_and(|t| t == "CMD-SHELL") {
+                format!("HEALTHCHECK CMD {}", hc.test[1..].join(" "))
+            } else if hc.test.first().is_some_and(|t| t == "CMD") {
+                format!("HEALTHCHECK CMD {:?}", &hc.test[1..])
+            } else {
+                format!("HEALTHCHECK CMD {:?}", hc.test)
+            }
+        }
+        Instruction::OnBuild(inner) => {
+            format!("ONBUILD {}", format_instruction_for_onbuild(inner))
+        }
+        other => format_instruction_for_log(other, &HashMap::new(), &None),
+    }
+}
+
 fn format_instruction_for_log(
     inst: &Instruction,
     arg_vars: &HashMap<String, String>,
@@ -2137,7 +2233,7 @@ fn format_instruction_for_log(
         Instruction::StopSignal(s) => format!("STOPSIGNAL {}", s),
         Instruction::Shell(s) => format!("SHELL {:?}", s),
         Instruction::Healthcheck(_) => "HEALTHCHECK".to_string(),
-        Instruction::OnBuild(b) => format!("ONBUILD {:?}", b),
+        Instruction::OnBuild(b) => format!("ONBUILD {}", format_instruction_for_onbuild(b)),
     }
 }
 
@@ -2676,5 +2772,64 @@ mod no_cache_tests {
             no_cache_image_id("same-key", a.path()),
             no_cache_image_id("same-key", b.path())
         );
+    }
+}
+
+#[cfg(test)]
+mod onbuild_tests {
+    use super::*;
+
+    #[test]
+    fn onbuild_trigger_text_round_trips_through_parser() {
+        for dockerfile in [
+            "FROM alpine\nONBUILD RUN echo hello > /marker.txt\n",
+            "FROM alpine\nONBUILD COPY app.txt /app.txt\n",
+            "FROM alpine\nONBUILD ENV GREETING=\"hello world\"\n",
+            "FROM alpine\nONBUILD CMD [\"cat\", \"/marker.txt\"]\n",
+        ] {
+            let insts = DockerfileParser::parse_str(dockerfile).unwrap();
+            let Instruction::OnBuild(inner) = &insts[1] else {
+                panic!("expected ONBUILD in {dockerfile}");
+            };
+            let trigger = format_instruction_for_onbuild(inner);
+            let reparsed =
+                DockerfileParser::parse_str(&format!("FROM scratch\n{}\n", trigger)).unwrap();
+            assert_eq!(&reparsed[1], inner.as_ref(), "trigger: {trigger}");
+        }
+    }
+
+    #[test]
+    fn onbuild_triggers_are_taken_once_and_legacy_labels_recovered() {
+        let mut config = ExecutionConfig {
+            on_build: Some(vec!["RUN echo one".to_string()]),
+            labels: Some(HashMap::from([
+                (
+                    "boxr.onbuild.90".to_string(),
+                    "Run(\"echo legacy\")".to_string(),
+                ),
+                ("team".to_string(), "boxr".to_string()),
+            ])),
+            ..Default::default()
+        };
+        let triggers = take_onbuild_triggers(&mut config);
+        assert_eq!(triggers, vec!["RUN echo one", "RUN echo legacy"]);
+        // Cleared, so grandchildren do not re-run them; other labels stay.
+        assert!(config.on_build.is_none());
+        assert_eq!(
+            config
+                .labels
+                .as_ref()
+                .unwrap()
+                .get("team")
+                .map(String::as_str),
+            Some("boxr")
+        );
+        assert!(take_onbuild_triggers(&mut config).is_empty());
+    }
+
+    #[test]
+    fn onbuild_from_and_nested_onbuild_are_rejected() {
+        assert!(DockerfileParser::parse_str("FROM alpine\nONBUILD FROM alpine\n").is_err());
+        assert!(DockerfileParser::parse_str("FROM alpine\nONBUILD ONBUILD RUN true\n").is_err());
     }
 }

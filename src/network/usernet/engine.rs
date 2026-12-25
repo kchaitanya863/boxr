@@ -456,11 +456,28 @@ impl UserNetEngine {
             }
         }
 
-        // Generic UDP outbound forwarding to host network
+        // Generic UDP forwarding. Peer container addresses only exist
+        // inside the peer network namespace, so datagrams go through the
+        // host relay, which reaches peers via their in-netns helper and
+        // external addresses directly. A direct send from here can only
+        // reach external addresses, and is kept as a fallback for when
+        // the relay socket is absent.
         if ip.dst_ip != self.gateway_ip
             && ip.dst_ip != self.container_ip
             && self.internal_allows(ip.dst_ip)
         {
+            if let Some(bundle) = self.bundle_path.as_deref() {
+                if super::relay::relay_socket_path(bundle).exists() {
+                    return super::relay::udp_via_relay(
+                        bundle,
+                        ip.dst_ip,
+                        udp.dst_port,
+                        udp_payload,
+                    )
+                    .ok()
+                    .and_then(|reply| self.build_udp_reply(eth, ip, &udp, &reply));
+                }
+            }
             if let Ok(socket) = std::net::UdpSocket::bind("0.0.0.0:0") {
                 let _ = socket.set_read_timeout(Some(std::time::Duration::from_millis(500)));
                 let target =

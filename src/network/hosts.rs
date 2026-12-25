@@ -427,6 +427,16 @@ pub fn refresh_container_resolv_conf(container_query: &str, home: Option<&Path>)
     for gw in &gateways {
         lines.push(format!("nameserver {}", gw));
     }
+    if let Ok(raw) = fs::read_to_string(bundle.join("dns.json")) {
+        if let Ok(servers) = serde_json::from_str::<Vec<String>>(&raw) {
+            for srv in servers {
+                let line = format!("nameserver {}", srv);
+                if srv != "none" && !lines.contains(&line) {
+                    lines.push(line);
+                }
+            }
+        }
+    }
     if lines.is_empty() {
         lines.push("nameserver 8.8.8.8".to_string());
     }

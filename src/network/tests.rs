@@ -174,3 +174,103 @@ fn test_issue_420_cleanup_container_endpoints() {
     assert!(store.remove("test-proj_default").is_ok());
     assert!(store.find("test-proj_default").is_none());
 }
+
+#[test]
+fn test_static_ip_validation_rejects_outside_gateway_and_in_use() {
+    let dir = tempdir().unwrap();
+    let store = NetworkStore::with_home(dir.path().to_path_buf());
+    store
+        .create("static-net", Some("172.32.0.0/24"), Some("172.32.0.1"))
+        .unwrap();
+
+    // A valid in-subnet address is accepted and assigned as requested.
+    let ep = store
+        .connect_container_with_details(
+            "static-net",
+            "aaa111",
+            "alpha",
+            Some("172.32.0.50"),
+            None,
+            None,
+            Vec::new(),
+        )
+        .unwrap();
+    assert_eq!(ep.ipv4_address, "172.32.0.50");
+
+    // Outside the subnet: error, not a silent auto-assignment.
+    let err = store
+        .connect_container_with_details(
+            "static-net",
+            "bbb222",
+            "beta",
+            Some("10.99.0.5"),
+            None,
+            None,
+            Vec::new(),
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("not in network"), "{err}");
+
+    // The gateway address itself is rejected.
+    let err = store
+        .connect_container_with_details(
+            "static-net",
+            "ccc333",
+            "gamma",
+            Some("172.32.0.1"),
+            None,
+            None,
+            Vec::new(),
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("gateway"), "{err}");
+
+    // Network and broadcast addresses are rejected.
+    for bad in ["172.32.0.0", "172.32.0.255"] {
+        assert!(
+            store
+                .connect_container_with_details(
+                    "static-net",
+                    "ddd444",
+                    "delta",
+                    Some(bad),
+                    None,
+                    None,
+                    Vec::new(),
+                )
+                .is_err(),
+            "{bad} should be rejected"
+        );
+    }
+
+    // An address held by another container is rejected, but the holder
+    // itself may reconnect with it.
+    let err = store
+        .connect_container_with_details(
+            "static-net",
+            "eee555",
+            "epsilon",
+            Some("172.32.0.50"),
+            None,
+            None,
+            Vec::new(),
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("already in use"), "{err}");
+    assert!(
+        store
+            .connect_container_with_details(
+                "static-net",
+                "aaa111",
+                "alpha",
+                Some("172.32.0.50"),
+                None,
+                None,
+                Vec::new(),
+            )
+            .is_ok()
+    );
+}

@@ -293,10 +293,7 @@ impl RootlessUdpPortForwarder {
                                             tokio::net::UnixStream::connect(&target_sock).await
                                         {
                                             use tokio::io::{AsyncReadExt, AsyncWriteExt};
-                                            let peer_ip = match peer.ip() {
-                                                std::net::IpAddr::V4(v4) => v4.octets(),
-                                                _ => return,
-                                            };
+                                            let peer_ip = peer_ipv4_octets(peer.ip());
                                             let peer_port = peer.port();
                                             let mut frame = Vec::with_capacity(8 + n);
                                             frame.extend_from_slice(&peer_ip);
@@ -363,6 +360,21 @@ impl RootlessUdpPortForwarder {
 
     pub fn is_running(&self) -> bool {
         !self.is_stopped.load(Ordering::SeqCst)
+    }
+}
+
+/// IPv4 octets for the UDP relay frame header. The host forwarder binds
+/// the IPv6 wildcard, so IPv4 clients arrive as IPv4-mapped IPv6
+/// addresses; those must be unwrapped, not dropped. Genuine IPv6 peers
+/// have no IPv4 form and are recorded as 0.0.0.0 (the header is
+/// informational; replies go back over the same socket).
+pub fn peer_ipv4_octets(ip: std::net::IpAddr) -> [u8; 4] {
+    match ip {
+        std::net::IpAddr::V4(v4) => v4.octets(),
+        std::net::IpAddr::V6(v6) => v6
+            .to_ipv4_mapped()
+            .map(|v4| v4.octets())
+            .unwrap_or([0, 0, 0, 0]),
     }
 }
 
@@ -530,6 +542,40 @@ pub fn forward_udp_sock_path(bundle_path: &Path, container_port: u16) -> PathBuf
     bundle_forward_sock_path(bundle_path, &forward_udp_sock_name(container_port))
 }
 
+/// Send one UDP datagram to a port inside this network namespace and wait
+/// briefly for a reply. Tries the container primary IP first, then
+/// loopback, matching the TCP forward helper: services bound to the
+/// container address do not answer on 127.0.0.1 and vice versa.
+#[cfg(unix)]
+fn udp_exchange_in_netns(bundle_path: &Path, port: u16, payload: &[u8]) -> Option<Vec<u8>> {
+    use std::net::UdpSocket as StdUdpSocket;
+    let primary_ip = std::fs::read_to_string(bundle_path.join("primary_ip.txt"))
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let mut targets: Vec<std::net::SocketAddr> = Vec::new();
+    if let Some(ip) = &primary_ip {
+        if let Ok(addr) = format!("{}:{}", ip, port).parse() {
+            targets.push(addr);
+        }
+    }
+    targets.push(std::net::SocketAddr::from(([127, 0, 0, 1], port)));
+    for target in targets {
+        let Ok(udp) = StdUdpSocket::bind("0.0.0.0:0") else {
+            continue;
+        };
+        let _ = udp.set_read_timeout(Some(std::time::Duration::from_millis(500)));
+        if udp.connect(target).is_err() || udp.send(payload).is_err() {
+            continue;
+        }
+        let mut resp = [0u8; 65507];
+        if let Ok(resp_n) = udp.recv(&mut resp) {
+            return Some(resp[..resp_n].to_vec());
+        }
+    }
+    None
+}
+
 /// Runs INSIDE the container's network namespace (call after unsharing
 /// CLONE_NEWNET). For each published port, listens on a Unix socket in the
 /// bundle dir and bridges connections to the container's localhost.
@@ -542,7 +588,6 @@ pub fn run_forward_helper(bundle_path: &Path, ports: &[crate::network::PortMappi
         libc::signal(libc::SIGPIPE, libc::SIG_IGN);
     }
     use std::io::{Read, Write};
-    use std::net::{SocketAddr, UdpSocket as StdUdpSocket};
     use std::os::unix::net::UnixListener;
 
     let mut tcp_listeners = Vec::new();
@@ -586,8 +631,15 @@ pub fn run_forward_helper(bundle_path: &Path, ports: &[crate::network::PortMappi
     let peer_sock_path = bundle_forward_sock_path(bundle_path, "peer-tcp.sock");
     let _ = std::fs::remove_file(&peer_sock_path);
     let peer_listener = UnixListener::bind(&peer_sock_path).ok();
+    let peer_udp_sock_path = bundle_forward_sock_path(bundle_path, "peer-udp.sock");
+    let _ = std::fs::remove_file(&peer_udp_sock_path);
+    let peer_udp_listener = UnixListener::bind(&peer_udp_sock_path).ok();
 
-    if tcp_listeners.is_empty() && udp_listeners.is_empty() && peer_listener.is_none() {
+    if tcp_listeners.is_empty()
+        && udp_listeners.is_empty()
+        && peer_listener.is_none()
+        && peer_udp_listener.is_none()
+    {
         return Ok(());
     }
 
@@ -634,6 +686,47 @@ pub fn run_forward_helper(bundle_path: &Path, ports: &[crate::network::PortMappi
                         let _ = std::io::copy(&mut tcp, &mut unix_stream);
                         let _ = unix_stream.shutdown(std::net::Shutdown::Write);
                         let _ = h.join();
+                    }
+                });
+            }
+        }));
+    }
+    if let Some(pl) = peer_udp_listener {
+        let bundle_dir = bundle_path.to_path_buf();
+        handles.push(std::thread::spawn(move || {
+            for conn in pl.incoming() {
+                let mut unix_stream = match conn {
+                    Ok(s) => s,
+                    Err(_) => break,
+                };
+                let bundle_dir = bundle_dir.clone();
+                std::thread::spawn(move || {
+                    // Frame: target port (2 bytes), payload length
+                    // (2 bytes), payload. Reply: length + payload, with
+                    // length 0 when the container does not answer.
+                    let mut header = [0u8; 4];
+                    if unix_stream.read_exact(&mut header).is_err() {
+                        return;
+                    }
+                    let target_port = u16::from_be_bytes([header[0], header[1]]);
+                    let payload_len = u16::from_be_bytes([header[2], header[3]]) as usize;
+                    let mut payload = vec![0u8; payload_len];
+                    if unix_stream.read_exact(&mut payload).is_err() {
+                        return;
+                    }
+                    if bundle_dir.join("network_disconnected").exists() {
+                        let _ = unix_stream.write_all(&0u16.to_be_bytes());
+                        return;
+                    }
+                    let reply = udp_exchange_in_netns(&bundle_dir, target_port, &payload);
+                    match reply {
+                        Some(resp) => {
+                            let _ = unix_stream.write_all(&(resp.len() as u16).to_be_bytes());
+                            let _ = unix_stream.write_all(&resp);
+                        }
+                        None => {
+                            let _ = unix_stream.write_all(&0u16.to_be_bytes());
+                        }
                     }
                 });
             }
@@ -689,46 +782,39 @@ pub fn run_forward_helper(bundle_path: &Path, ports: &[crate::network::PortMappi
     }
 
     for (container_port, listener) in udp_listeners {
+        let bundle_dir = bundle_path.to_path_buf();
         handles.push(std::thread::spawn(move || {
-            let target: SocketAddr = format!("127.0.0.1:{}", container_port)
-                .parse()
-                .unwrap_or_else(|_| SocketAddr::from(([127, 0, 0, 1], container_port)));
             for conn in listener.incoming() {
                 let mut unix_stream = match conn {
                     Ok(s) => s,
                     Err(_) => break,
                 };
+                let bundle_dir = bundle_dir.clone();
                 std::thread::spawn(move || {
                     let mut frame = [0u8; 8 + 65507];
                     let n = match unix_stream.read(&mut frame) {
                         Ok(n) if n >= 8 => n,
                         _ => return,
                     };
-                    let _peer_ip = std::net::Ipv4Addr::new(frame[0], frame[1], frame[2], frame[3]);
-                    let _peer_port = u16::from_be_bytes([frame[4], frame[5]]);
                     let payload_len = u16::from_be_bytes([frame[6], frame[7]]) as usize;
                     if 8 + payload_len > n {
                         return;
                     }
-                    let udp = match StdUdpSocket::bind("0.0.0.0:0") {
-                        Ok(s) => s,
-                        Err(_) => return,
-                    };
-                    let _ = udp.set_read_timeout(Some(std::time::Duration::from_millis(500)));
-                    let _ = udp.connect(target);
-                    if udp.send(&frame[8..8 + payload_len]).is_err() {
+                    if bundle_dir.join("network_disconnected").exists() {
                         return;
                     }
-                    let mut resp = [0u8; 65507];
-                    let resp_n = match udp.recv(&mut resp) {
-                        Ok(n) => n,
-                        Err(_) => return,
+                    let Some(resp) = udp_exchange_in_netns(
+                        &bundle_dir,
+                        container_port,
+                        &frame[8..8 + payload_len],
+                    ) else {
+                        return;
                     };
-                    let len_bytes = (resp_n as u16).to_be_bytes();
+                    let len_bytes = (resp.len() as u16).to_be_bytes();
                     if unix_stream.write_all(&len_bytes).is_err() {
                         return;
                     }
-                    let _ = unix_stream.write_all(&resp[..resp_n]);
+                    let _ = unix_stream.write_all(&resp);
                 });
             }
         }));
@@ -831,6 +917,39 @@ mod tests {
         assert!(forwarder.is_running());
         forwarder.stop();
         assert!(!forwarder.is_running());
+    }
+
+    #[test]
+    fn test_peer_ipv4_octets_unwraps_ipv4_mapped_ipv6() {
+        use std::net::IpAddr;
+        // The forwarder binds the IPv6 wildcard, so IPv4 clients arrive
+        // mapped; dropping them broke all published UDP forwarding.
+        let mapped: IpAddr = "::ffff:127.0.0.1".parse().unwrap();
+        assert_eq!(peer_ipv4_octets(mapped), [127, 0, 0, 1]);
+        let v4: IpAddr = "192.168.1.20".parse().unwrap();
+        assert_eq!(peer_ipv4_octets(v4), [192, 168, 1, 20]);
+        let v6: IpAddr = "2001:db8::1".parse().unwrap();
+        assert_eq!(peer_ipv4_octets(v6), [0, 0, 0, 0]);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn test_udp_exchange_in_netns_round_trip() {
+        let server = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let port = server.local_addr().unwrap().port();
+        let handle = std::thread::spawn(move || {
+            let mut buf = [0u8; 64];
+            let (n, peer) = server.recv_from(&mut buf).unwrap();
+            let mut reply = b"echo:".to_vec();
+            reply.extend_from_slice(&buf[..n]);
+            server.send_to(&reply, peer).unwrap();
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let reply = udp_exchange_in_netns(dir.path(), port, b"ping").unwrap();
+        assert_eq!(reply, b"echo:ping");
+        handle.join().unwrap();
+        // No listener: no reply, not a hang.
+        assert!(udp_exchange_in_netns(dir.path(), port, b"ping").is_none());
     }
 
     #[tokio::test]
