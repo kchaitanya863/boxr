@@ -62,6 +62,8 @@ CMD ["/app/server"]
             instructions[6],
             Instruction::Copy {
                 from_stage: Some("builder".to_string()),
+                chown: None,
+                chmod: None,
                 src: vec!["/app/server".to_string()],
                 dest: ".".to_string(),
             }

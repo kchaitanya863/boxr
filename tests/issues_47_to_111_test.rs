@@ -186,7 +186,7 @@ fn test_issue_53_add_tar_extraction_and_url() {
     let instructions = DockerfileParser::parse_str(content).unwrap();
     assert_eq!(instructions.len(), 3);
     match &instructions[1] {
-        Instruction::Add { src, dest } => {
+        Instruction::Add { src, dest, .. } => {
             assert_eq!(src[0], "https://example.com/test.tar.gz");
             assert_eq!(dest, "/app/");
         }

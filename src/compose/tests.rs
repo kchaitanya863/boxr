@@ -296,6 +296,167 @@ services:
 }
 
 #[test]
+fn test_compose_multiple_files_merge_override_wins() {
+    let dir = tempdir().unwrap();
+    fs::write(
+        dir.path().join("compose.yaml"),
+        r#"
+services:
+  app:
+    image: alpine:latest
+    command: ["echo", "base"]
+    environment:
+      - A=1
+      - B=base
+    ports:
+      - "8080:80"
+    volumes:
+      - data:/data
+  db:
+    image: alpine:latest
+volumes:
+  data:
+"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("override.yaml"),
+        r#"
+services:
+  app:
+    command: ["echo", "override"]
+    working_dir: /tmp
+    environment:
+      - B=override
+      - C=3
+    ports:
+      - target: 80
+        published: 18098
+      - "9090:90"
+    volumes:
+      - other:/data
+volumes:
+  other:
+"#,
+    )
+    .unwrap();
+    let project = ComposeProject::load_multiple(&[
+        dir.path().join("compose.yaml"),
+        dir.path().join("override.yaml"),
+    ])
+    .unwrap();
+    let app = &project.compose.services["app"];
+    assert_eq!(
+        app.command.as_ref().unwrap().to_vec().unwrap(),
+        vec!["echo".to_string(), "override".to_string()]
+    );
+    assert_eq!(app.working_dir.as_deref(), Some("/tmp"));
+    let env = app.environment.as_ref().unwrap().to_vec();
+    assert!(env.contains(&"A=1".to_string()));
+    assert!(env.contains(&"B=override".to_string()));
+    assert!(!env.contains(&"B=base".to_string()));
+    assert!(env.contains(&"C=3".to_string()));
+    let ports = app.ports.as_ref().unwrap();
+    assert!(ports.contains(&"18098:80".to_string()), "{ports:?}");
+    assert!(ports.contains(&"9090:90".to_string()), "{ports:?}");
+    assert!(!ports.contains(&"8080:80".to_string()), "{ports:?}");
+    assert_eq!(
+        app.volumes.as_ref().unwrap(),
+        &vec!["other:/data".to_string()]
+    );
+    assert!(project.compose.services.contains_key("db"));
+    assert!(project.compose.volumes.contains_key("data"));
+    assert!(project.compose.volumes.contains_key("other"));
+}
+
+#[test]
+fn test_compose_load_long_syntax_ports_from_file() {
+    let dir = tempdir().unwrap();
+    fs::write(
+        dir.path().join("compose.yaml"),
+        r#"
+services:
+  app:
+    image: alpine:latest
+    ports:
+      - target: 80
+        published: 18098
+        protocol: tcp
+"#,
+    )
+    .unwrap();
+    let project = ComposeProject::load(&dir.path().join("compose.yaml")).unwrap();
+    assert_eq!(
+        project.compose.services["app"].ports.as_ref().unwrap(),
+        &vec!["18098:80".to_string()]
+    );
+}
+
+#[test]
+fn test_compose_scale_parsing_and_replica_count_precedence() {
+    let overrides = parse_scale_args(&["web=3".to_string(), "api=0".to_string()]).unwrap();
+    assert_eq!(overrides["web"], 3);
+    assert_eq!(overrides["api"], 0);
+    assert!(parse_scale_args(&["web".to_string()]).is_err());
+    assert!(parse_scale_args(&["web=many".to_string()]).is_err());
+
+    let yaml = r#"
+services:
+  web:
+    image: alpine:latest
+    scale: 2
+    deploy:
+      replicas: 4
+  api:
+    image: alpine:latest
+    deploy:
+      replicas: 4
+  db:
+    image: alpine:latest
+"#;
+    let project = ComposeProject::from_str(yaml, "scaletest").unwrap();
+    assert_eq!(
+        service_replica_count(&project.compose.services["web"], None),
+        2
+    );
+    assert_eq!(
+        service_replica_count(&project.compose.services["web"], Some(5)),
+        5
+    );
+    assert_eq!(
+        service_replica_count(&project.compose.services["api"], None),
+        4
+    );
+    assert_eq!(
+        service_replica_count(&project.compose.services["db"], None),
+        1
+    );
+}
+
+#[test]
+fn test_compose_scale_validation_rejects_fixed_identity() {
+    let yaml = r#"
+services:
+  named:
+    image: alpine:latest
+    container_name: fixed
+  published:
+    image: alpine:latest
+    ports: ["8080:80"]
+  plain:
+    image: alpine:latest
+    ports: ["80"]
+"#;
+    let project = ComposeProject::from_str(yaml, "scaletest").unwrap();
+    assert!(validate_service_scale("named", &project.compose.services["named"], 2).is_err());
+    assert!(
+        validate_service_scale("published", &project.compose.services["published"], 2).is_err()
+    );
+    assert!(validate_service_scale("plain", &project.compose.services["plain"], 3).is_ok());
+    assert!(validate_service_scale("named", &project.compose.services["named"], 1).is_ok());
+}
+
+#[test]
 fn test_discover_compose_file_standard_names() {
     for name in COMPOSE_FILE_NAMES {
         let dir = tempdir().unwrap();

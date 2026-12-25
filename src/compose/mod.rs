@@ -13,7 +13,7 @@ use crate::network::NetworkStore;
 use crate::storage::{ContainerRecord, ContainerStore};
 use crate::volume::VolumeStore;
 use anyhow::{Context, Result, anyhow};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -25,25 +25,32 @@ pub const COMPOSE_FILE_NAMES: [&str; 4] = [
     "docker-compose.yml",
 ];
 
-/// Find the first standard Compose file in `dir`, honouring `COMPOSE_FILE`.
-pub fn discover_compose_file_in(dir: &Path) -> Result<PathBuf> {
+/// Find the standard Compose files in `dir`, honouring `COMPOSE_FILE`,
+/// which may list several files separated by `COMPOSE_PATH_SEPARATOR`
+/// (":" by default). They are returned in order for merging.
+pub fn discover_compose_files_in(dir: &Path) -> Result<Vec<PathBuf>> {
     if let Ok(env_file) = std::env::var("COMPOSE_FILE") {
         let env_file = env_file.trim();
         if !env_file.is_empty() {
-            // COMPOSE_FILE may list several files separated by COMPOSE_PATH_SEPARATOR
-            // (":" by default); boxr loads a single file, so use the first entry.
             let sep = std::env::var("COMPOSE_PATH_SEPARATOR").unwrap_or_else(|_| ":".to_string());
-            let first = env_file.split(&sep).next().unwrap_or(env_file).trim();
-            if !first.is_empty() {
-                let p = PathBuf::from(first);
-                return Ok(if p.is_absolute() { p } else { dir.join(p) });
+            let files: Vec<PathBuf> = env_file
+                .split(&sep)
+                .map(|entry| entry.trim())
+                .filter(|entry| !entry.is_empty())
+                .map(|entry| {
+                    let p = PathBuf::from(entry);
+                    if p.is_absolute() { p } else { dir.join(p) }
+                })
+                .collect();
+            if !files.is_empty() {
+                return Ok(files);
             }
         }
     }
     for name in COMPOSE_FILE_NAMES {
         let candidate = dir.join(name);
         if candidate.is_file() {
-            return Ok(candidate);
+            return Ok(vec![candidate]);
         }
     }
     Err(anyhow!(
@@ -53,11 +60,250 @@ pub fn discover_compose_file_in(dir: &Path) -> Result<PathBuf> {
     ))
 }
 
+/// Find the first standard Compose file in `dir`, honouring `COMPOSE_FILE`.
+pub fn discover_compose_file_in(dir: &Path) -> Result<PathBuf> {
+    Ok(discover_compose_files_in(dir)?.into_iter().next().unwrap())
+}
+
+/// Find the standard Compose files in the current directory.
+pub fn discover_compose_files() -> Result<Vec<PathBuf>> {
+    let dir = std::env::current_dir()
+        .with_context(|| "Failed to determine current directory for compose file")?;
+    discover_compose_files_in(&dir)
+}
+
 /// Find the first standard Compose file in the current directory.
 pub fn discover_compose_file() -> Result<PathBuf> {
     let dir = std::env::current_dir()
         .with_context(|| "Failed to determine current directory for compose file")?;
     discover_compose_file_in(&dir)
+}
+
+/// Merge an override Compose document into a base document, following the
+/// Compose merge rules that matter in practice: mappings merge key by key,
+/// scalars and command/entrypoint lists are replaced by the later file,
+/// multi-value lists combine, and environment/labels/ports/volumes/
+/// secrets/configs merge by their identifying key with the later file
+/// winning for the same key.
+pub fn merge_compose_yaml(base: &mut serde_yaml::Value, overlay: serde_yaml::Value) {
+    merge_yaml_value(base, overlay, None);
+}
+
+fn merge_yaml_value(base: &mut serde_yaml::Value, overlay: serde_yaml::Value, key: Option<&str>) {
+    use serde_yaml::Value;
+    match (&mut *base, overlay) {
+        (Value::Mapping(base_map), Value::Mapping(overlay_map)) => {
+            for (k, v) in overlay_map {
+                let key_name = k.as_str().map(|s| s.to_string());
+                match base_map.get_mut(&k) {
+                    Some(existing) => {
+                        merge_yaml_value(existing, v, key_name.as_deref());
+                    }
+                    None => {
+                        base_map.insert(k, v);
+                    }
+                }
+            }
+        }
+        (Value::Sequence(base_seq), Value::Sequence(overlay_seq)) => {
+            match key {
+                // These replace rather than combine.
+                Some("command") | Some("entrypoint") | Some("test") => {
+                    *base_seq = overlay_seq;
+                }
+                Some("environment") | Some("labels") => {
+                    merge_keyed_strings(base_seq, overlay_seq);
+                }
+                Some("ports") => merge_keyed_values(base_seq, overlay_seq, port_merge_key),
+                Some("volumes") => merge_keyed_values(base_seq, overlay_seq, volume_merge_key),
+                Some("secrets") | Some("configs") => {
+                    merge_keyed_values(base_seq, overlay_seq, source_merge_key)
+                }
+                _ => {
+                    for item in overlay_seq {
+                        if !base_seq.contains(&item) {
+                            base_seq.push(item);
+                        }
+                    }
+                }
+            }
+        }
+        (slot, overlay) => {
+            *slot = overlay;
+        }
+    }
+}
+
+fn merge_keyed_strings(base: &mut Vec<serde_yaml::Value>, overlay: Vec<serde_yaml::Value>) {
+    let key_of = |v: &serde_yaml::Value| -> Option<String> {
+        v.as_str()
+            .map(|s| s.split('=').next().unwrap_or(s).to_string())
+    };
+    for item in overlay {
+        if let Some(k) = key_of(&item) {
+            base.retain(|existing| key_of(existing).as_deref() != Some(k.as_str()));
+        }
+        base.push(item);
+    }
+}
+
+fn merge_keyed_values(
+    base: &mut Vec<serde_yaml::Value>,
+    overlay: Vec<serde_yaml::Value>,
+    key_fn: fn(&serde_yaml::Value) -> Option<String>,
+) {
+    for item in overlay {
+        if let Some(k) = key_fn(&item) {
+            base.retain(|existing| key_fn(existing).as_deref() != Some(k.as_str()));
+        }
+        base.push(item);
+    }
+}
+
+fn port_merge_key(value: &serde_yaml::Value) -> Option<String> {
+    use serde_yaml::Value;
+    match value {
+        Value::Mapping(map) => {
+            let target = map
+                .get(Value::String("target".to_string()))
+                .and_then(yaml_scalar_string)?;
+            let protocol = map
+                .get(Value::String("protocol".to_string()))
+                .and_then(yaml_scalar_string)
+                .unwrap_or_else(|| "tcp".to_string());
+            Some(format!("{}/{}", target, protocol))
+        }
+        Value::String(s) => {
+            let (spec, protocol) = match s.rsplit_once('/') {
+                Some((spec, proto)) if matches!(proto, "tcp" | "udp" | "sctp") => (spec, proto),
+                _ => (s.as_str(), "tcp"),
+            };
+            let target = spec.rsplit(':').next().unwrap_or(spec);
+            Some(format!("{}/{}", target, protocol))
+        }
+        Value::Number(n) => Some(format!("{}/tcp", n)),
+        _ => None,
+    }
+}
+
+fn volume_merge_key(value: &serde_yaml::Value) -> Option<String> {
+    use serde_yaml::Value;
+    match value {
+        Value::Mapping(map) => map
+            .get(Value::String("target".to_string()))
+            .and_then(yaml_scalar_string),
+        Value::String(s) => {
+            let parts: Vec<&str> = s.split(':').collect();
+            if parts.len() >= 2 {
+                Some(parts[1].to_string())
+            } else {
+                Some(s.clone())
+            }
+        }
+        _ => None,
+    }
+}
+
+fn source_merge_key(value: &serde_yaml::Value) -> Option<String> {
+    use serde_yaml::Value;
+    match value {
+        Value::Mapping(map) => map
+            .get(Value::String("source".to_string()))
+            .and_then(yaml_scalar_string),
+        Value::String(s) => Some(s.clone()),
+        _ => None,
+    }
+}
+
+/// Parse `--scale service=count` arguments.
+pub fn parse_scale_args(args: &[String]) -> Result<HashMap<String, u32>> {
+    let mut out = HashMap::new();
+    for arg in args {
+        let (service, count) = arg
+            .split_once('=')
+            .ok_or_else(|| anyhow!("invalid --scale value '{}', expected service=count", arg))?;
+        let count: u32 = count
+            .trim()
+            .parse()
+            .map_err(|_| anyhow!("invalid --scale count in '{}'", arg))?;
+        if service.trim().is_empty() {
+            return Err(anyhow!("invalid --scale value '{}'", arg));
+        }
+        out.insert(service.trim().to_string(), count);
+    }
+    Ok(out)
+}
+
+/// How many containers a service should run: `--scale` wins over the
+/// service `scale:` key, which wins over `deploy.replicas`.
+pub fn service_replica_count(svc: &ServiceConfig, scale_override: Option<u32>) -> u32 {
+    scale_override
+        .or(svc.scale)
+        .or_else(|| svc.deploy.as_ref().and_then(|d| d.replicas))
+        .unwrap_or(1)
+}
+
+fn port_has_published_host_port(spec: &str) -> bool {
+    let spec = spec.split('/').next().unwrap_or(spec);
+    let rest = if let Some(stripped) = spec.strip_prefix('[') {
+        match stripped.split_once("]:") {
+            Some((_, rest)) => rest,
+            None => return false,
+        }
+    } else {
+        spec
+    };
+    let parts: Vec<&str> = rest.split(':').collect();
+    parts.len() >= 2 && !parts[parts.len() - 2].is_empty()
+}
+
+/// Reject scaling combinations that cannot work instead of starting one
+/// container and silently ignoring the requested count.
+pub fn validate_service_scale(svc_name: &str, svc: &ServiceConfig, count: u32) -> Result<()> {
+    if count <= 1 {
+        return Ok(());
+    }
+    if svc.container_name.is_some() {
+        return Err(anyhow!(
+            "service '{}' sets container_name and cannot be scaled to {} replicas",
+            svc_name,
+            count
+        ));
+    }
+    if svc.mac_address.is_some() {
+        return Err(anyhow!(
+            "service '{}' sets mac_address and cannot be scaled to {} replicas",
+            svc_name,
+            count
+        ));
+    }
+    if let Some(ports) = &svc.ports {
+        if ports.iter().any(|p| port_has_published_host_port(p)) {
+            return Err(anyhow!(
+                "service '{}' publishes a fixed host port and cannot be scaled to {} replicas",
+                svc_name,
+                count
+            ));
+        }
+    }
+    if let Some(nets) = &svc.networks {
+        for net_name in nets.network_names() {
+            if let Some(ep) = nets.endpoint_config(&net_name) {
+                if ep.ipv4_address.is_some()
+                    || ep.ipv6_address.is_some()
+                    || ep.mac_address.is_some()
+                {
+                    return Err(anyhow!(
+                        "service '{}' sets a fixed address on network '{}' and cannot be scaled to {} replicas",
+                        svc_name,
+                        net_name,
+                        count
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 pub struct ComposeProject {
@@ -79,28 +325,53 @@ impl ComposeProject {
     }
 
     pub fn load(path: &Path) -> Result<Self> {
-        let compose_path = if path.is_relative() {
-            std::env::current_dir()
-                .with_context(|| "Failed to determine current directory for compose file")?
-                .join(path)
-        } else {
-            path.to_path_buf()
+        Self::load_multiple(&[path.to_path_buf()])
+    }
+
+    /// Load one or more Compose files in order, merging later files over
+    /// earlier ones (the base plus override pattern).
+    pub fn load_multiple(paths: &[PathBuf]) -> Result<Self> {
+        if paths.is_empty() {
+            return Err(anyhow!("no compose file given"));
+        }
+        let absolutize = |path: &Path| -> Result<PathBuf> {
+            Ok(if path.is_relative() {
+                std::env::current_dir()
+                    .with_context(|| "Failed to determine current directory for compose file")?
+                    .join(path)
+            } else {
+                path.to_path_buf()
+            })
         };
-
-        let content = fs::read_to_string(&compose_path)
-            .with_context(|| format!("Failed to read compose file at {:?}", compose_path))?;
-
+        let compose_path = absolutize(&paths[0])?;
         let project_dir = compose_path
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        let env = interpolate::project_env(project_dir);
+            .unwrap_or_else(|| Path::new("."))
+            .to_path_buf();
+        let env = interpolate::project_env(&project_dir);
 
-        let mut root: serde_yaml::Value =
-            serde_yaml::from_str(&content).context("Failed to parse YAML compose file")?;
-        interpolate::interpolate_yaml(&mut root, &env)?;
-        let compose: ComposeFile =
-            serde_yaml::from_value(root).context("Failed to parse YAML compose file")?;
+        let mut root: Option<serde_yaml::Value> = None;
+        for path in paths {
+            let path = absolutize(path)?;
+            let content = fs::read_to_string(&path)
+                .with_context(|| format!("Failed to read compose file at {:?}", path))?;
+            let mut doc: serde_yaml::Value = serde_yaml::from_str(&content)
+                .map_err(|e| anyhow!("Failed to parse YAML compose file: {}", e))?;
+            interpolate::interpolate_yaml(&mut doc, &env)?;
+            match &mut root {
+                None => root = Some(doc),
+                Some(base) => merge_compose_yaml(base, doc),
+            }
+        }
+        let root = root.unwrap();
+        // Round trip through YAML text: custom deserializers that read
+        // serde_yaml::Value (long syntax ports, file modes, extra_hosts)
+        // do not work through from_value.
+        let merged = serde_yaml::to_string(&root)
+            .map_err(|e| anyhow!("Failed to parse YAML compose file: {}", e))?;
+        let compose: ComposeFile = serde_yaml::from_str(&merged)
+            .map_err(|e| anyhow!("Failed to parse YAML compose file: {}", e))?;
 
         let project_name = std::env::var("COMPOSE_PROJECT_NAME")
             .ok()
@@ -337,19 +608,40 @@ impl ComposeProject {
         build: bool,
         services: &[String],
         no_deps: bool,
+        scale_overrides: &HashMap<String, u32>,
     ) -> Result<()> {
+        for svc_name in scale_overrides.keys() {
+            if !self.compose.services.contains_key(svc_name) {
+                return Err(anyhow!("no such service: {}", svc_name));
+            }
+        }
         let order = self.services_for_up(services, no_deps)?;
+        let replica_counts: HashMap<String, u32> = order
+            .iter()
+            .map(|svc_name| {
+                let svc = self.compose.services.get(svc_name).unwrap();
+                let count = service_replica_count(svc, scale_overrides.get(svc_name).copied());
+                (svc_name.clone(), count)
+            })
+            .collect();
+        for svc_name in &order {
+            let svc = self.compose.services.get(svc_name).unwrap();
+            validate_service_scale(svc_name, svc, replica_counts[svc_name])?;
+        }
         let c_store = ContainerStore::new();
         let is_reup = order.iter().any(|svc_name| {
             let svc = self.compose.services.get(svc_name).unwrap();
-            let cname = svc
-                .container_name
-                .clone()
-                .unwrap_or_else(|| format!("{}-{}-1", self.name, svc_name));
-            c_store.find(&cname).is_some()
-                || c_store
-                    .find(&format!("{}_{}_1", self.name, svc_name))
+            if let Some(cname) = &svc.container_name {
+                return c_store.find(cname).is_some();
+            }
+            (1..=replica_counts[svc_name].max(1)).any(|replica| {
+                c_store
+                    .find(&format!("{}-{}-{}", self.name, svc_name, replica))
                     .is_some()
+                    || c_store
+                        .find(&format!("{}_{}_{}", self.name, svc_name, replica))
+                        .is_some()
+            })
         });
 
         if !is_reup {
@@ -380,66 +672,68 @@ impl ComposeProject {
             if svc.network_mode.is_some() {
                 continue;
             }
-            let container_name = svc
-                .container_name
-                .clone()
-                .unwrap_or_else(|| format!("{}-{}-1", self.name, svc_name));
-            let primary_net = service_primary_network(svc);
-            let mut aliases = vec![svc_name.clone()];
-            let mut ip_ov = None;
-            let mut ip6_ov = None;
-            let mut mac_ov = svc.mac_address.clone();
-            if let Some(nets) = &svc.networks {
-                for net_name in nets.network_names() {
-                    let scoped_net = format!("{}_{}", self.name, net_name);
-                    let mut net_aliases = vec![svc_name.clone()];
-                    let mut net_ip = None;
-                    let mut net_ip6 = None;
-                    let mut net_mac = svc.mac_address.clone();
-                    if let Some(ep_cfg) = nets.endpoint_config(&net_name) {
-                        for a in &ep_cfg.aliases {
-                            if !net_aliases.contains(a) {
-                                net_aliases.push(a.clone());
+            for replica in 1..=replica_counts[svc_name] {
+                let container_name = svc
+                    .container_name
+                    .clone()
+                    .unwrap_or_else(|| format!("{}-{}-{}", self.name, svc_name, replica));
+                let primary_net = service_primary_network(svc);
+                let mut aliases = vec![svc_name.clone()];
+                let mut ip_ov = None;
+                let mut ip6_ov = None;
+                let mut mac_ov = svc.mac_address.clone();
+                if let Some(nets) = &svc.networks {
+                    for net_name in nets.network_names() {
+                        let scoped_net = format!("{}_{}", self.name, net_name);
+                        let mut net_aliases = vec![svc_name.clone()];
+                        let mut net_ip = None;
+                        let mut net_ip6 = None;
+                        let mut net_mac = svc.mac_address.clone();
+                        if let Some(ep_cfg) = nets.endpoint_config(&net_name) {
+                            for a in &ep_cfg.aliases {
+                                if !net_aliases.contains(a) {
+                                    net_aliases.push(a.clone());
+                                }
+                                if !aliases.contains(a) {
+                                    aliases.push(a.clone());
+                                }
                             }
-                            if !aliases.contains(a) {
-                                aliases.push(a.clone());
+                            net_ip = ep_cfg.ipv4_address.clone();
+                            net_ip6 = ep_cfg.ipv6_address.clone();
+                            if ep_cfg.mac_address.is_some() {
+                                net_mac = ep_cfg.mac_address.clone();
+                            }
+                            if ip_ov.is_none() {
+                                ip_ov = net_ip.clone();
+                            }
+                            if ip6_ov.is_none() {
+                                ip6_ov = net_ip6.clone();
+                            }
+                            if mac_ov.is_none() {
+                                mac_ov = net_mac.clone();
                             }
                         }
-                        net_ip = ep_cfg.ipv4_address.clone();
-                        net_ip6 = ep_cfg.ipv6_address.clone();
-                        if ep_cfg.mac_address.is_some() {
-                            net_mac = ep_cfg.mac_address.clone();
-                        }
-                        if ip_ov.is_none() {
-                            ip_ov = net_ip.clone();
-                        }
-                        if ip6_ov.is_none() {
-                            ip6_ov = net_ip6.clone();
-                        }
-                        if mac_ov.is_none() {
-                            mac_ov = net_mac.clone();
-                        }
+                        let _ = net_store.connect_container_with_details(
+                            &scoped_net,
+                            &container_name,
+                            &container_name,
+                            net_ip.as_deref(),
+                            net_ip6.as_deref(),
+                            net_mac.as_deref(),
+                            net_aliases,
+                        );
                     }
+                } else {
                     let _ = net_store.connect_container_with_details(
-                        &scoped_net,
+                        &primary_net,
                         &container_name,
                         &container_name,
-                        net_ip.as_deref(),
-                        net_ip6.as_deref(),
-                        net_mac.as_deref(),
-                        net_aliases,
+                        ip_ov.as_deref(),
+                        ip6_ov.as_deref(),
+                        mac_ov.as_deref(),
+                        aliases,
                     );
                 }
-            } else {
-                let _ = net_store.connect_container_with_details(
-                    &primary_net,
-                    &container_name,
-                    &container_name,
-                    ip_ov.as_deref(),
-                    ip6_ov.as_deref(),
-                    mac_ov.as_deref(),
-                    aliases,
-                );
             }
         }
 
@@ -464,163 +758,177 @@ impl ComposeProject {
 
         for svc_name in order {
             let svc = self.compose.services.get(&svc_name).unwrap();
-            let container_name = svc
-                .container_name
-                .clone()
-                .unwrap_or_else(|| format!("{}-{}-1", self.name, svc_name));
-
-            let existing = ContainerStore::new()
-                .find(&container_name)
-                .or_else(|| ContainerStore::new().find(&format!("{}_{}_1", self.name, svc_name)));
-
             let image_name = self
                 .resolve_service_image(root_dir, &svc_name, svc, build, is_reup)
                 .await?;
+            for replica in 1..=replica_counts[&svc_name] {
+                let container_name = svc
+                    .container_name
+                    .clone()
+                    .unwrap_or_else(|| format!("{}-{}-{}", self.name, svc_name, replica));
 
-            let mut run_args =
-                self.build_service_run_args(&svc_name, svc, &container_name, &image_name, detach)?;
-
-            if let Some(ex) = existing {
-                let want_cmd = svc
-                    .command
-                    .as_ref()
-                    .map(CommandOrList::to_vec)
-                    .transpose()?
-                    .unwrap_or_default();
-                let same_cmd = want_cmd.is_empty() || ex.command == want_cmd;
-                if same_cmd && matches!(ex.status, crate::storage::ContainerStatus::Running) {
-                    println!(" Container {}  Running", container_name);
-                    continue;
-                }
-                println!(" Container {}  Recreate", container_name);
-                let _ = crate::stop_container_with_home_and_timeout(
-                    &ex.id,
-                    None,
-                    Some(0),
-                    None,
-                    true,
-                    None,
-                );
-                let _ = crate::remove_container_quiet(&ex.id, true, false);
-                println!(" Container {}  Recreated", container_name);
-                println!(" Container {}  Starting", container_name);
-            } else if !is_reup {
-                println!(
-                    "Creating and starting service '{}' ({})",
-                    svc_name, container_name
-                );
-            }
-
-            let svc_net = service_primary_network(svc);
-
-            #[cfg(target_os = "macos")]
-            for (peer_svc, relay_port) in &mesh_ports {
-                if *peer_svc != *svc_name {
-                    run_args.env.push(format!(
-                        "BOXR_MESH_{}={}:{}",
-                        peer_svc.to_uppercase(),
-                        "192.168.64.1",
-                        relay_port
-                    ));
-                }
-            }
-
-            let run_res = if is_reup {
-                crate::run_container_with_output(
-                    run_args,
-                    crate::CliOutputPolicy {
-                        noout: true,
-                        out: None,
-                    },
-                )
-                .await
-            } else {
-                crate::run_container(run_args).await
-            };
-
-            match run_res {
-                Ok(code) if code != 0 => {
-                    return Err(anyhow!(
-                        "Service '{}' in compose project '{}' exited with error code {}",
-                        svc_name,
-                        self.name,
-                        code
-                    ));
-                }
-                Err(err) => {
-                    return Err(anyhow!(
-                        "Failed to start service '{}' in compose project '{}': {:?}",
-                        svc_name,
-                        self.name,
-                        err
-                    ));
-                }
-                _ => {}
-            }
-
-            if svc.network_mode.is_none() {
-                if let Some(created_c) = ContainerStore::new().find(&container_name) {
-                    if let Some(nets) = &svc.networks {
-                        for net_name in nets.network_names() {
-                            let scoped_net = format!("{}_{}", self.name, net_name);
-                            let mut net_aliases = vec![svc_name.clone()];
-                            let mut net_ip = None;
-                            let mut net_ip6 = None;
-                            let mut net_mac = svc.mac_address.clone();
-                            if let Some(ep_cfg) = nets.endpoint_config(&net_name) {
-                                for a in &ep_cfg.aliases {
-                                    if !net_aliases.contains(a) {
-                                        net_aliases.push(a.clone());
-                                    }
-                                }
-                                net_ip = ep_cfg.ipv4_address.clone();
-                                net_ip6 = ep_cfg.ipv6_address.clone();
-                                if ep_cfg.mac_address.is_some() {
-                                    net_mac = ep_cfg.mac_address.clone();
-                                }
-                            }
-                            if let Some(pre_ep) = net_store
-                                .find(&scoped_net)
-                                .and_then(|n| n.containers.get(&container_name).cloned())
-                            {
-                                if net_ip.is_none() && !pre_ep.ipv4_address.is_empty() {
-                                    net_ip = Some(pre_ep.ipv4_address);
-                                }
-                                if net_mac.is_none() && !pre_ep.mac_address.is_empty() {
-                                    net_mac = Some(pre_ep.mac_address);
-                                }
-                            }
-                            let _ = net_store.disconnect_container(&scoped_net, &container_name);
-                            let _ = net_store.connect_container_with_details(
-                                &scoped_net,
-                                &created_c.id,
-                                &container_name,
-                                net_ip.as_deref(),
-                                net_ip6.as_deref(),
-                                net_mac.as_deref(),
-                                net_aliases,
-                            );
-                            let _ =
-                                crate::network::refresh_bridge_hosts_for_network(&scoped_net, None);
-                        }
+                let existing = ContainerStore::new().find(&container_name).or_else(|| {
+                    if replica == 1 {
+                        ContainerStore::new().find(&format!("{}_{}_1", self.name, svc_name))
                     } else {
-                        let _ = net_store.disconnect_container(&svc_net, &container_name);
-                        let _ = net_store.connect_container_with_details(
-                            &svc_net,
-                            &created_c.id,
-                            &container_name,
-                            None,
-                            None,
-                            svc.mac_address.as_deref(),
-                            vec![svc_name.clone()],
-                        );
-                        let _ = crate::network::refresh_bridge_hosts_for_network(&svc_net, None);
+                        None
+                    }
+                });
+
+                let mut run_args = self.build_service_run_args(
+                    &svc_name,
+                    svc,
+                    &container_name,
+                    &image_name,
+                    detach,
+                )?;
+
+                if let Some(ex) = existing {
+                    let want_cmd = svc
+                        .command
+                        .as_ref()
+                        .map(CommandOrList::to_vec)
+                        .transpose()?
+                        .unwrap_or_default();
+                    let same_cmd = want_cmd.is_empty() || ex.command == want_cmd;
+                    if same_cmd && matches!(ex.status, crate::storage::ContainerStatus::Running) {
+                        println!(" Container {}  Running", container_name);
+                        continue;
+                    }
+                    println!(" Container {}  Recreate", container_name);
+                    let _ = crate::stop_container_with_home_and_timeout(
+                        &ex.id,
+                        None,
+                        Some(0),
+                        None,
+                        true,
+                        None,
+                    );
+                    let _ = crate::remove_container_quiet(&ex.id, true, false);
+                    println!(" Container {}  Recreated", container_name);
+                    println!(" Container {}  Starting", container_name);
+                } else if !is_reup {
+                    println!(
+                        "Creating and starting service '{}' ({})",
+                        svc_name, container_name
+                    );
+                }
+
+                let svc_net = service_primary_network(svc);
+
+                #[cfg(target_os = "macos")]
+                for (peer_svc, relay_port) in &mesh_ports {
+                    if *peer_svc != *svc_name {
+                        run_args.env.push(format!(
+                            "BOXR_MESH_{}={}:{}",
+                            peer_svc.to_uppercase(),
+                            "192.168.64.1",
+                            relay_port
+                        ));
                     }
                 }
-            }
 
-            if is_reup {
-                println!(" Container {}  Started", container_name);
+                let run_res = if is_reup {
+                    crate::run_container_with_output(
+                        run_args,
+                        crate::CliOutputPolicy {
+                            noout: true,
+                            out: None,
+                        },
+                    )
+                    .await
+                } else {
+                    crate::run_container(run_args).await
+                };
+
+                match run_res {
+                    Ok(code) if code != 0 => {
+                        return Err(anyhow!(
+                            "Service '{}' in compose project '{}' exited with error code {}",
+                            svc_name,
+                            self.name,
+                            code
+                        ));
+                    }
+                    Err(err) => {
+                        return Err(anyhow!(
+                            "Failed to start service '{}' in compose project '{}': {:?}",
+                            svc_name,
+                            self.name,
+                            err
+                        ));
+                    }
+                    _ => {}
+                }
+
+                if svc.network_mode.is_none() {
+                    if let Some(created_c) = ContainerStore::new().find(&container_name) {
+                        if let Some(nets) = &svc.networks {
+                            for net_name in nets.network_names() {
+                                let scoped_net = format!("{}_{}", self.name, net_name);
+                                let mut net_aliases = vec![svc_name.clone()];
+                                let mut net_ip = None;
+                                let mut net_ip6 = None;
+                                let mut net_mac = svc.mac_address.clone();
+                                if let Some(ep_cfg) = nets.endpoint_config(&net_name) {
+                                    for a in &ep_cfg.aliases {
+                                        if !net_aliases.contains(a) {
+                                            net_aliases.push(a.clone());
+                                        }
+                                    }
+                                    net_ip = ep_cfg.ipv4_address.clone();
+                                    net_ip6 = ep_cfg.ipv6_address.clone();
+                                    if ep_cfg.mac_address.is_some() {
+                                        net_mac = ep_cfg.mac_address.clone();
+                                    }
+                                }
+                                if let Some(pre_ep) = net_store
+                                    .find(&scoped_net)
+                                    .and_then(|n| n.containers.get(&container_name).cloned())
+                                {
+                                    if net_ip.is_none() && !pre_ep.ipv4_address.is_empty() {
+                                        net_ip = Some(pre_ep.ipv4_address);
+                                    }
+                                    if net_mac.is_none() && !pre_ep.mac_address.is_empty() {
+                                        net_mac = Some(pre_ep.mac_address);
+                                    }
+                                }
+                                let _ =
+                                    net_store.disconnect_container(&scoped_net, &container_name);
+                                let _ = net_store.connect_container_with_details(
+                                    &scoped_net,
+                                    &created_c.id,
+                                    &container_name,
+                                    net_ip.as_deref(),
+                                    net_ip6.as_deref(),
+                                    net_mac.as_deref(),
+                                    net_aliases,
+                                );
+                                let _ = crate::network::refresh_bridge_hosts_for_network(
+                                    &scoped_net,
+                                    None,
+                                );
+                            }
+                        } else {
+                            let _ = net_store.disconnect_container(&svc_net, &container_name);
+                            let _ = net_store.connect_container_with_details(
+                                &svc_net,
+                                &created_c.id,
+                                &container_name,
+                                None,
+                                None,
+                                svc.mac_address.as_deref(),
+                                vec![svc_name.clone()],
+                            );
+                            let _ =
+                                crate::network::refresh_bridge_hosts_for_network(&svc_net, None);
+                        }
+                    }
+                }
+
+                if is_reup {
+                    println!(" Container {}  Started", container_name);
+                }
             }
         }
 
@@ -797,22 +1105,34 @@ impl ComposeProject {
 
     pub async fn create_containers(&self) -> Result<()> {
         let order = self.dependency_order()?;
+        let _ = self.ensure_networks()?;
         for svc_name in order {
             let svc = self.compose.services.get(&svc_name).unwrap();
-            let container_name = svc
-                .container_name
-                .clone()
-                .unwrap_or_else(|| format!("{}_{}_1", self.name, svc_name));
+            let count = service_replica_count(svc, None);
+            validate_service_scale(&svc_name, svc, count)?;
             if let Some(img) = &svc.image {
-                let run_args =
-                    self.build_service_run_args(&svc_name, svc, &container_name, img, false)?;
-                let _ = crate::create_only_container(run_args).await?;
+                for replica in 1..=count {
+                    let container_name = svc
+                        .container_name
+                        .clone()
+                        .unwrap_or_else(|| format!("{}-{}-{}", self.name, svc_name, replica));
+                    let run_args =
+                        self.build_service_run_args(&svc_name, svc, &container_name, img, false)?;
+                    let _ = crate::create_only_container(run_args).await?;
+                }
             }
         }
         Ok(())
     }
 
-    pub async fn run_one_off(&self, service: &str, command: Vec<String>, rm: bool) -> Result<()> {
+    pub async fn run_one_off(
+        &self,
+        service: &str,
+        command: Vec<String>,
+        rm: bool,
+        env: Vec<String>,
+        entrypoint: Option<String>,
+    ) -> Result<i32> {
         let svc = self
             .compose
             .services
@@ -824,20 +1144,26 @@ impl ComposeProject {
             service,
             hex::encode(crate::storage::container_store::rand_id())
         );
-        let image_name = svc
-            .image
-            .clone()
-            .ok_or_else(|| anyhow!("Service '{}' has no image", service))?;
+        let _ = self.ensure_networks()?;
+        let root_dir = self.compose_file_path.parent().unwrap_or(Path::new("."));
+        let image_name = self
+            .resolve_service_image(root_dir, service, svc, false, false)
+            .await?;
         let mut run_args =
             self.build_service_run_args(service, svc, &container_name, &image_name, true)?;
         run_args.rm = rm;
         run_args.detach = false;
         run_args.interactive = true;
         run_args.tty = true;
+        // One-off containers do not publish the service ports.
+        run_args.ports.clear();
+        run_args.env.extend(env);
+        if let Some(entrypoint) = entrypoint {
+            run_args.entrypoint = Some(entrypoint);
+        }
         if !command.is_empty() {
             run_args.command = command;
         }
-        let _ = crate::run_container(run_args).await?;
-        Ok(())
+        crate::run_container(run_args).await
     }
 }

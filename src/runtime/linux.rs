@@ -3172,15 +3172,19 @@ pub fn run_trampoline(args: &[String]) -> Result<i32> {
                                         .iter()
                                         .find(|(ip, _, gw)| !ip.contains(':') && !gw.is_empty())
                                     {
-                                        run_ip_userns(&[
-                                            "route",
-                                            "add",
-                                            "default",
-                                            "via",
-                                            gw,
-                                            "dev",
-                                            primary_ifname,
-                                        ]);
+                                        // Internal networks get no default
+                                        // route to the outside.
+                                        if !bundle_path.join("network_internal").exists() {
+                                            run_ip_userns(&[
+                                                "route",
+                                                "add",
+                                                "default",
+                                                "via",
+                                                gw,
+                                                "dev",
+                                                primary_ifname,
+                                            ]);
+                                        }
                                     }
                                 } else {
                                     let _ = platform::configure_container_netns(
@@ -3208,7 +3212,9 @@ pub fn run_trampoline(args: &[String]) -> Result<i32> {
                                     ]);
                                 }
                                 run_ip_userns(&["link", "set", primary_ifname, "up"]);
-                                if gw_str.contains(':') {
+                                if bundle_path.join("network_internal").exists() {
+                                    // Internal network: no default route.
+                                } else if gw_str.contains(':') {
                                     run_ip_userns(&[
                                         "-6",
                                         "route",
@@ -3620,6 +3626,7 @@ pub fn run_trampoline(args: &[String]) -> Result<i32> {
                             if let Some((_, _, gw)) = ips
                                 .iter()
                                 .find(|(ip, _, gw)| !ip.contains(':') && !gw.is_empty())
+                                .filter(|_| !bundle_path.join("network_internal").exists())
                             {
                                 let _ = std::process::Command::new("ip")
                                     .args([
@@ -6049,6 +6056,77 @@ fn idmapped_bind_mount(source: &Path, target: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Make an existing mount read-only with mount_setattr(2). A plain
+/// remount asks the kernel to clear locked flags inherited from the
+/// parent mount (nosuid, nodev, and friends on WSL /tmp), which fails
+/// with EPERM in a user namespace; mount_setattr only adds RDONLY and
+/// preserves the rest. Falls back to a remount that preserves the
+/// current flags read from mountinfo, for older kernels.
+#[cfg(target_os = "linux")]
+fn make_mount_readonly(path: &Path) -> Result<()> {
+    const MOUNT_ATTR_RDONLY: u64 = 0x0000_0001;
+    #[repr(C)]
+    struct MountAttrVer0 {
+        attr_set: u64,
+        attr_clr: u64,
+        propagation: u64,
+        userns_fd: u64,
+    }
+    let attr = MountAttrVer0 {
+        attr_set: MOUNT_ATTR_RDONLY,
+        attr_clr: 0,
+        propagation: 0,
+        userns_fd: 0,
+    };
+    let path_c = CString::new(path.to_string_lossy().as_ref())
+        .with_context(|| format!("read-only mount path {:?}", path))?;
+    let rc = unsafe {
+        libc::syscall(
+            libc::SYS_mount_setattr,
+            libc::AT_FDCWD,
+            path_c.as_ptr(),
+            0 as libc::c_ulong,
+            &attr as *const MountAttrVer0,
+            std::mem::size_of::<MountAttrVer0>(),
+        )
+    };
+    if rc == 0 {
+        return Ok(());
+    }
+    let setattr_err = std::io::Error::last_os_error();
+    // Fallback: remount preserving flags already on the mount.
+    let mut flags = MsFlags::MS_REMOUNT | MsFlags::MS_BIND | MsFlags::MS_RDONLY;
+    if let Ok(mountinfo) = fs::read_to_string("/proc/self/mountinfo") {
+        let want = path.to_string_lossy().to_string();
+        for line in mountinfo.lines() {
+            let fields: Vec<&str> = line.split_whitespace().collect();
+            if fields.len() > 5 && fields[4] == want {
+                for opt in fields[5].split(',') {
+                    match opt {
+                        "nosuid" => flags |= MsFlags::MS_NOSUID,
+                        "nodev" => flags |= MsFlags::MS_NODEV,
+                        "noexec" => flags |= MsFlags::MS_NOEXEC,
+                        "noatime" => flags |= MsFlags::MS_NOATIME,
+                        "nodiratime" => flags |= MsFlags::MS_NODIRATIME,
+                        "relatime" => flags |= MsFlags::MS_RELATIME,
+                        "strictatime" => flags |= MsFlags::MS_STRICTATIME,
+                        _ => {}
+                    }
+                }
+                break;
+            }
+        }
+    }
+    mount(None::<&str>, path, None::<&str>, flags, None::<&str>).map_err(|e| {
+        anyhow!(
+            "making {:?} read-only failed (mount_setattr: {}; remount: {})",
+            path,
+            setattr_err,
+            e
+        )
+    })
+}
+
 fn run_container_child(
     rootfs: &Path,
     bundle_path: &Path,
@@ -8062,13 +8140,10 @@ fn run_container_child(
     let _ = host_term;
 
     if spec.root.readonly {
-        let _ = mount(
-            None::<&str>,
-            "/",
-            None::<&str>,
-            MsFlags::MS_REMOUNT | MsFlags::MS_RDONLY | MsFlags::MS_BIND,
-            None::<&str>,
-        );
+        // Fail closed: a requested read-only rootfs that stays writable is
+        // a silent security downgrade, so surface the error instead.
+        make_mount_readonly(Path::new("/"))
+            .context("mounting container root filesystem read-only")?;
         let read_only_tmpfs = spec
             .annotations
             .as_ref()
