@@ -1491,6 +1491,64 @@ impl RegistryClient {
         Ok(manifest_digest)
     }
 
+    /// Turn a failed manifest fetch into a plain message naming the image.
+    /// Registries answer 401 for both missing repositories and private ones
+    /// (Docker Hub does this to avoid leaking existence), so without
+    /// credentials the honest message is "not found or access denied";
+    /// with credentials supplied it is an authentication/access failure.
+    fn manifest_fetch_error(
+        &self,
+        reference: &ImageReference,
+        tag_or_digest: &str,
+        status: reqwest::StatusCode,
+        body: &str,
+    ) -> anyhow::Error {
+        let image = format!(
+            "{}/{}:{}",
+            reference.registry, reference.repository, tag_or_digest
+        );
+        let code = serde_json::from_str::<serde_json::Value>(body)
+            .ok()
+            .and_then(|v| {
+                v.get("errors")?
+                    .as_array()?
+                    .first()?
+                    .get("code")?
+                    .as_str()
+                    .map(str::to_string)
+            })
+            .unwrap_or_default();
+        let has_credentials = self.basic_auth.is_some()
+            || self
+                .request_credentials
+                .as_ref()
+                .is_some_and(|c| c.is_some())
+            || self.explicit_registry_token;
+        if status == reqwest::StatusCode::NOT_FOUND
+            || code == "MANIFEST_UNKNOWN"
+            || code == "NAME_UNKNOWN"
+            || code == "TAG_INVALID"
+        {
+            anyhow!("manifest unknown: {image} not found")
+        } else if status == reqwest::StatusCode::UNAUTHORIZED
+            || status == reqwest::StatusCode::FORBIDDEN
+            || code == "DENIED"
+            || code == "UNAUTHORIZED"
+        {
+            if has_credentials {
+                anyhow!(
+                    "authentication required or access denied for {image}: check your registry credentials and permissions"
+                )
+            } else {
+                anyhow!(
+                    "manifest unknown: {image} not found or access denied; check the image name and tag, or log in if it is private"
+                )
+            }
+        } else {
+            anyhow!("failed to fetch manifest for {image}: registry returned {status}")
+        }
+    }
+
     pub async fn fetch_raw_manifest(
         &mut self,
         reference: &ImageReference,
@@ -1514,23 +1572,10 @@ impl RegistryClient {
         .join(", ");
         headers.insert(ACCEPT, HeaderValue::from_str(&accept_header)?);
         let resp = self.client.get(&url).headers(headers).send().await?;
-        if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
-            return Err(anyhow!(
-                "reading manifest {} in {}/{}: authentication required",
-                tag_or_digest,
-                reference.registry,
-                reference.repository
-            ));
-        }
         if !resp.status().is_success() {
             let status = resp.status();
             let err_body = resp.text().await.unwrap_or_default();
-            return Err(anyhow!(
-                "Failed to fetch manifest from {}: status {} - {}",
-                url,
-                status,
-                err_body
-            ));
+            return Err(self.manifest_fetch_error(reference, tag_or_digest, status, &err_body));
         }
         let body_bytes = resp.bytes().await?.to_vec();
         let digest = format!("sha256:{}", hex::encode(Sha256::digest(&body_bytes)));
@@ -1625,12 +1670,7 @@ impl RegistryClient {
         if !resp.status().is_success() {
             let status = resp.status();
             let err_body = resp.text().await.unwrap_or_default();
-            return Err(anyhow!(
-                "Failed to fetch manifest from {}: status {} - {}",
-                url,
-                status,
-                err_body
-            ));
+            return Err(self.manifest_fetch_error(reference, tag_or_digest, status, &err_body));
         }
 
         let content_type = resp

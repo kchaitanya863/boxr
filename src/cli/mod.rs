@@ -290,7 +290,7 @@ pub fn preprocess_argv(argv: Vec<String>) -> Vec<String> {
             .any(|a| a.starts_with("--url") || a.starts_with("--connection"));
     crate::cli::usage_errors::set_hide_remote_help(hide_remote);
 
-    if argv.len() == 2 && argv[1] == "-v" {
+    if argv.len() == 2 && (argv[1] == "-v" || argv[1] == "-V") {
         let _ = VERSION_SHORT_OUTPUT.set(true);
         return vec![argv[0].clone(), "version".to_string()];
     }

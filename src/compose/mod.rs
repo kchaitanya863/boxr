@@ -17,6 +17,49 @@ use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+/// Standard Compose file names, in the order Docker Compose prefers them.
+pub const COMPOSE_FILE_NAMES: [&str; 4] = [
+    "compose.yaml",
+    "compose.yml",
+    "docker-compose.yaml",
+    "docker-compose.yml",
+];
+
+/// Find the first standard Compose file in `dir`, honouring `COMPOSE_FILE`.
+pub fn discover_compose_file_in(dir: &Path) -> Result<PathBuf> {
+    if let Ok(env_file) = std::env::var("COMPOSE_FILE") {
+        let env_file = env_file.trim();
+        if !env_file.is_empty() {
+            // COMPOSE_FILE may list several files separated by COMPOSE_PATH_SEPARATOR
+            // (":" by default); boxr loads a single file, so use the first entry.
+            let sep = std::env::var("COMPOSE_PATH_SEPARATOR").unwrap_or_else(|_| ":".to_string());
+            let first = env_file.split(&sep).next().unwrap_or(env_file).trim();
+            if !first.is_empty() {
+                let p = PathBuf::from(first);
+                return Ok(if p.is_absolute() { p } else { dir.join(p) });
+            }
+        }
+    }
+    for name in COMPOSE_FILE_NAMES {
+        let candidate = dir.join(name);
+        if candidate.is_file() {
+            return Ok(candidate);
+        }
+    }
+    Err(anyhow!(
+        "no compose file found in {}: looked for {}",
+        dir.display(),
+        COMPOSE_FILE_NAMES.join(", ")
+    ))
+}
+
+/// Find the first standard Compose file in the current directory.
+pub fn discover_compose_file() -> Result<PathBuf> {
+    let dir = std::env::current_dir()
+        .with_context(|| "Failed to determine current directory for compose file")?;
+    discover_compose_file_in(&dir)
+}
+
 pub struct ComposeProject {
     pub name: String,
     pub compose_file_path: PathBuf,

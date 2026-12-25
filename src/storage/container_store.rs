@@ -295,7 +295,25 @@ impl ContainerStore {
                 {
                     return Ok(());
                 }
+                let bundle_path = PathBuf::from(&c.bundle_path);
                 c.status = status;
+                // Keep bundle start/finish markers in step with the status so
+                // `ps` can measure Up/Exited from the transition, not creation.
+                match &c.status {
+                    ContainerStatus::Running => {
+                        let now = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
+                        let _ = fs::write(bundle_path.join("started_at"), &now);
+                        let _ = fs::write(bundle_path.join("started_at.txt"), &now);
+                        let _ = fs::remove_file(bundle_path.join("finished_at"));
+                        let _ = fs::remove_file(bundle_path.join("finished_at.txt"));
+                    }
+                    ContainerStatus::Exited(_) => {
+                        let now = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
+                        let _ = fs::write(bundle_path.join("finished_at"), &now);
+                        let _ = fs::write(bundle_path.join("finished_at.txt"), &now);
+                    }
+                    _ => {}
+                }
                 self.save_unlocked(&data)?;
                 Ok(())
             } else {

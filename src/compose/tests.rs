@@ -294,3 +294,29 @@ services:
         .unwrap();
     assert_eq!(order, vec!["backend", "frontend"]);
 }
+
+#[test]
+fn test_discover_compose_file_standard_names() {
+    for name in COMPOSE_FILE_NAMES {
+        let dir = tempdir().unwrap();
+        fs::write(dir.path().join(name), "services: {}\n").unwrap();
+        let found = discover_compose_file_in(dir.path()).unwrap();
+        assert_eq!(found, dir.path().join(name), "discovering {name}");
+    }
+    // compose.yaml wins over the legacy name when both exist.
+    let dir = tempdir().unwrap();
+    fs::write(dir.path().join("docker-compose.yml"), "services: {}\n").unwrap();
+    fs::write(dir.path().join("compose.yaml"), "services: {}\n").unwrap();
+    assert_eq!(
+        discover_compose_file_in(dir.path()).unwrap(),
+        dir.path().join("compose.yaml")
+    );
+    // Missing file error names what was looked for.
+    let dir = tempdir().unwrap();
+    let err = discover_compose_file_in(dir.path())
+        .unwrap_err()
+        .to_string();
+    for name in COMPOSE_FILE_NAMES {
+        assert!(err.contains(name), "error should mention {name}: {err}");
+    }
+}
