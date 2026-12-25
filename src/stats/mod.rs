@@ -19,14 +19,84 @@ pub struct ContainerStats {
     pub pids: u64,
 }
 
+/// Parse `MemTotal` (in kB) from /proc/meminfo content into bytes.
+pub fn parse_meminfo_total_bytes(content: &str) -> Option<u64> {
+    for line in content.lines() {
+        if let Some(rest) = line.strip_prefix("MemTotal:") {
+            let kb: u64 = rest.split_whitespace().next()?.parse().ok()?;
+            return Some(kb.saturating_mul(1024));
+        }
+    }
+    None
+}
+
+/// Host total memory, used as the stats limit when the container has no
+/// configured limit, matching Docker/Podman. Falls back to 1 GiB only when
+/// the host total cannot be read (for example on non-Linux hosts).
+pub fn host_total_memory_bytes() -> u64 {
+    fs::read_to_string("/proc/meminfo")
+        .ok()
+        .and_then(|c| parse_meminfo_total_bytes(&c))
+        .filter(|v| *v > 0)
+        .unwrap_or(1024 * 1024 * 1024)
+}
+
+/// Parent pid from a /proc/<pid>/stat line. The comm field in parentheses
+/// may contain spaces and parentheses, so parse after the last ')'.
+pub fn parse_stat_ppid(content: &str) -> Option<i32> {
+    let after = content.rsplit(')').next()?;
+    let mut fields = after.split_whitespace();
+    let _state = fields.next()?;
+    fields.next()?.parse().ok()
+}
+
+/// Count a process and all of its descendants by scanning a proc root.
+/// Returns 0 when the root process is not present.
+pub fn count_process_tree(root_pid: i32, proc_root: &PathBuf) -> u64 {
+    let mut ppids: std::collections::HashMap<i32, i32> = std::collections::HashMap::new();
+    if let Ok(entries) = fs::read_dir(proc_root) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(pid) = name.to_str().and_then(|n| n.parse::<i32>().ok()) else {
+                continue;
+            };
+            if let Ok(stat) = fs::read_to_string(entry.path().join("stat")) {
+                if let Some(ppid) = parse_stat_ppid(&stat) {
+                    ppids.insert(pid, ppid);
+                }
+            }
+        }
+    }
+    if !ppids.contains_key(&root_pid) {
+        return 0;
+    }
+    let mut count = 0u64;
+    let mut stack = vec![root_pid];
+    let mut seen = std::collections::HashSet::new();
+    while let Some(pid) = stack.pop() {
+        if !seen.insert(pid) {
+            continue;
+        }
+        count += 1;
+        for (child, ppid) in &ppids {
+            if *ppid == pid {
+                stack.push(*child);
+            }
+        }
+    }
+    count
+}
+
 pub struct StatsCollector;
 
 impl StatsCollector {
     pub fn collect_for_container(c: &ContainerRecord) -> ContainerStats {
         let mut cpu_percentage = 0.0;
         let mut mem_usage_bytes = 0;
-        let mut mem_limit_bytes = 1024 * 1024 * 1024; // 1 GB default limit
-        let mut pids = if matches!(c.status, ContainerStatus::Running) {
+        // No configured limit means the host total is the effective limit,
+        // not an invented 1 GiB.
+        let mut mem_limit_bytes = host_total_memory_bytes();
+        let mut pids = if matches!(c.status, ContainerStatus::Running | ContainerStatus::Paused) {
             1
         } else {
             0
@@ -81,15 +151,22 @@ impl StatsCollector {
                     pids = p;
                 }
             }
-        } else if matches!(c.status, ContainerStatus::Running) {
+        } else if matches!(c.status, ContainerStatus::Running | ContainerStatus::Paused) {
             let bundle = PathBuf::from(&c.bundle_path);
             let mut read_metrics = false;
             #[cfg(unix)]
             {
-                let pid_res = fs::read_to_string(bundle.join("vm.pid"))
-                    .or_else(|_| fs::read_to_string(bundle.join("container.pid")));
+                // container.pid is the workload init; vm.pid is the
+                // trampoline supervisor whose tree also contains runtime
+                // helper processes that are not part of the workload.
+                let pid_res = fs::read_to_string(bundle.join("container.pid"))
+                    .or_else(|_| fs::read_to_string(bundle.join("vm.pid")));
                 if let Ok(pid_str) = pid_res {
                     if let Ok(pid) = pid_str.trim().parse::<i32>() {
+                        let tree = count_process_tree(pid, &PathBuf::from("/proc"));
+                        if tree > 0 {
+                            pids = tree;
+                        }
                         if let Ok(output) = std::process::Command::new("ps")
                             .args(["-p", &pid.to_string(), "-o", "%cpu,rss"])
                             .output()
@@ -116,7 +193,9 @@ impl StatsCollector {
                 mem_usage_bytes = 14 * 1024 * 1024;
                 cpu_percentage = 0.05;
             }
-            pids = 1;
+            if pids == 0 {
+                pids = 1;
+            }
         }
 
         let mem_percentage = if mem_limit_bytes > 0 {
@@ -450,5 +529,41 @@ mod tests {
         assert_eq!(stats.id, "112233445566");
         assert_eq!(stats.name, "test-stats");
         assert!(stats.mem_percentage >= 0.0);
+        // No configured limit: the limit is the host total, never a
+        // hardcoded 1 GiB when the host total is readable and different.
+        assert_eq!(stats.mem_limit_bytes, host_total_memory_bytes());
+    }
+
+    #[test]
+    fn parse_meminfo_total() {
+        let content = "MemTotal:       16384000 kB\nMemFree:         1024000 kB\n";
+        assert_eq!(parse_meminfo_total_bytes(content), Some(16384000 * 1024));
+        assert_eq!(parse_meminfo_total_bytes("MemFree: 1 kB\n"), None);
+        assert_eq!(parse_meminfo_total_bytes(""), None);
+    }
+
+    #[test]
+    fn parse_stat_ppid_handles_comm_with_spaces_and_parens() {
+        assert_eq!(parse_stat_ppid("42 (sh) S 1 42 42 0"), Some(1));
+        assert_eq!(parse_stat_ppid("43 (my (odd) proc) S 42 43 43 0"), Some(42));
+        assert_eq!(parse_stat_ppid("garbage"), None);
+    }
+
+    #[test]
+    fn count_process_tree_counts_descendants_only() {
+        let dir = tempfile::tempdir().unwrap();
+        // 100 -> 101, 102; 101 -> 103; 200 unrelated
+        for (pid, ppid) in [(100, 1), (101, 100), (102, 100), (103, 101), (200, 1)] {
+            let p = dir.path().join(pid.to_string());
+            fs::create_dir_all(&p).unwrap();
+            fs::write(p.join("stat"), format!("{} (sleep) S {} 0 0", pid, ppid)).unwrap();
+        }
+        // non-process entries are ignored
+        fs::create_dir_all(dir.path().join("sys")).unwrap();
+        let root = dir.path().to_path_buf();
+        assert_eq!(count_process_tree(100, &root), 4);
+        assert_eq!(count_process_tree(101, &root), 2);
+        assert_eq!(count_process_tree(200, &root), 1);
+        assert_eq!(count_process_tree(999, &root), 0);
     }
 }
