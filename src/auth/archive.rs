@@ -28,8 +28,56 @@ pub struct BoxrImageMeta {
     pub manifest_digest: String,
     pub config_digest: String,
     pub size_bytes: i64,
+    /// Original image created time, so a save/load round trip does not
+    /// reset CREATED to the epoch or to load time. Absent in archives
+    /// written by older versions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<chrono::DateTime<chrono::Utc>>,
     #[serde(default)]
     pub cached_rootfs_path: Option<String>,
+}
+
+/// Pick the created time for a loaded image: the value saved in boxr
+/// metadata first, then the config `created` field, then the last
+/// history entry, and only then load time. Never the epoch.
+pub fn loaded_created_at(
+    meta_created_at: Option<chrono::DateTime<chrono::Utc>>,
+    config_created: Option<&str>,
+    config: &crate::oci::image::ImageConfig,
+) -> chrono::DateTime<chrono::Utc> {
+    if let Some(created) = meta_created_at {
+        return created;
+    }
+    let parse = |s: &str| {
+        chrono::DateTime::parse_from_rfc3339(s)
+            .map(|dt| dt.with_timezone(&chrono::Utc))
+            .ok()
+    };
+    if let Some(created) = config_created.and_then(parse) {
+        return created;
+    }
+    if let Some(created) = config
+        .history
+        .last()
+        .and_then(|h| h.created.as_deref())
+        .and_then(parse)
+    {
+        return created;
+    }
+    chrono::Utc::now()
+}
+
+/// Pick the size for a loaded image. A size saved in boxr metadata is
+/// the size the image had before saving and wins; the layer tar size
+/// is only a fallback for archives without boxr metadata. Taking the
+/// max of the two made loaded images report a larger size than the
+/// same image ID under another tag.
+pub fn loaded_size_bytes(meta_size_bytes: Option<i64>, layer_tar_bytes: i64) -> i64 {
+    match meta_size_bytes {
+        Some(size) if size > 0 => size,
+        _ if layer_tar_bytes > 0 => layer_tar_bytes,
+        _ => 1024 * 1024,
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -262,6 +310,14 @@ impl ArchiveManager {
             let ref_name = format!("{}:{}", image.display_reference(), image.tag);
             annotations.insert("org.opencontainers.image.ref.name".to_string(), ref_name);
             annotations.insert("io.boxr.image.id".to_string(), image.id.clone());
+            annotations.insert(
+                "io.boxr.image.created_at".to_string(),
+                image.created_at.to_rfc3339(),
+            );
+            annotations.insert(
+                "io.boxr.image.size_bytes".to_string(),
+                image.size_bytes.to_string(),
+            );
             if is_cached {
                 annotations.insert(
                     "io.boxr.cached.rootfs".to_string(),
@@ -377,6 +433,7 @@ impl ArchiveManager {
                 manifest_digest: image.manifest_digest.clone(),
                 config_digest: image.config_digest.clone(),
                 size_bytes: image.size_bytes,
+                created_at: Some(image.created_at),
                 cached_rootfs_path: if is_cached {
                     Some(image.rootfs_path.clone())
                 } else {
@@ -487,6 +544,14 @@ impl ArchiveManager {
             let ref_name = format!("{}:{}", image.display_reference(), image.tag);
             annotations.insert("org.opencontainers.image.ref.name".to_string(), ref_name);
             annotations.insert("io.boxr.image.id".to_string(), image.id.clone());
+            annotations.insert(
+                "io.boxr.image.created_at".to_string(),
+                image.created_at.to_rfc3339(),
+            );
+            annotations.insert(
+                "io.boxr.image.size_bytes".to_string(),
+                image.size_bytes.to_string(),
+            );
             if is_cached {
                 annotations.insert(
                     "io.boxr.cached.rootfs".to_string(),
@@ -730,15 +795,16 @@ impl ArchiveManager {
 
         for (idx, item) in manifest_items.iter().enumerate() {
             let config_path = temp_dir.path().join(&item.config);
-            let mut has_created_field = true;
+            let mut config_created: Option<String> = None;
             let config: crate::oci::image::ImageConfig = if config_path.exists() {
                 let content = fs::read_to_string(&config_path)?;
                 if let Ok(raw_val) = serde_json::from_str::<serde_json::Value>(&content) {
-                    has_created_field = raw_val
+                    config_created = raw_val
                         .get("created")
                         .or_else(|| raw_val.get("Created"))
                         .and_then(|v| v.as_str())
-                        .is_some_and(|s| !s.is_empty());
+                        .filter(|s| !s.is_empty())
+                        .map(|s| s.to_string());
                 }
                 serde_json::from_str(&content)?
             } else {
@@ -765,21 +831,26 @@ impl ArchiveManager {
                 None
             };
 
-            let (short_id, manifest_digest, config_digest, size_bytes) = match boxr_meta {
+            let (short_id, manifest_digest, config_digest, meta_size_bytes) = match boxr_meta {
                 Some(ref m) => (
                     m.id.clone(),
                     m.manifest_digest.clone(),
                     m.config_digest.clone(),
-                    m.size_bytes,
+                    Some(m.size_bytes),
                 ),
                 None => {
                     let config_id = item.config.strip_suffix(".json").unwrap_or(&item.config);
                     let clean_id = config_id.strip_prefix("sha256:").unwrap_or(config_id);
                     let sid = clean_id[..12.min(clean_id.len())].to_string();
                     let fid = format!("sha256:{}", clean_id);
-                    (sid, fid.clone(), fid, 1024 * 1024)
+                    (sid, fid.clone(), fid, None)
                 }
             };
+            let created_at = loaded_created_at(
+                boxr_meta.as_ref().and_then(|m| m.created_at),
+                config_created.as_deref(),
+                &config,
+            );
 
             let cached_rootfs = boxr_meta
                 .as_ref()
@@ -832,7 +903,7 @@ impl ArchiveManager {
                     }
                 }
             }
-            let size_bytes = size_bytes.max(unpacked_layers_size);
+            let size_bytes = loaded_size_bytes(meta_size_bytes, unpacked_layers_size);
             let mut final_rootfs = dest_rootfs.to_string_lossy().to_string();
             if !dest_rootfs.join("bin").exists() && !dest_rootfs.join("usr/bin").exists() {
                 let cache_store =
@@ -875,12 +946,7 @@ impl ArchiveManager {
                     manifest_digest: manifest_digest.clone(),
                     config_digest: config_digest.clone(),
                     size_bytes,
-                    created_at: if has_created_field {
-                        chrono::Utc::now()
-                    } else {
-                        chrono::DateTime::<chrono::Utc>::from_timestamp(0, 0)
-                            .unwrap_or_else(chrono::Utc::now)
-                    },
+                    created_at,
                     rootfs_path: final_rootfs.clone(),
                     config: config.clone(),
                 };
@@ -941,8 +1007,17 @@ impl ArchiveManager {
                 .strip_prefix("sha256:")
                 .unwrap_or(&manifest.config.digest);
             let config_path = dir.join("blobs/sha256").join(config_hash);
+            let mut config_created: Option<String> = None;
             let config: crate::oci::image::ImageConfig = if config_path.exists() {
                 let content = fs::read_to_string(&config_path)?;
+                if let Ok(raw_val) = serde_json::from_str::<serde_json::Value>(&content) {
+                    config_created = raw_val
+                        .get("created")
+                        .or_else(|| raw_val.get("Created"))
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty())
+                        .map(|s| s.to_string());
+                }
                 serde_json::from_str(&content).unwrap_or_else(|_| crate::oci::image::ImageConfig {
                     architecture: std::env::consts::ARCH.to_string(),
                     os: "linux".to_string(),
@@ -1033,8 +1108,27 @@ impl ArchiveManager {
                 registry: reg,
                 manifest_digest: format!("sha256:{}:oci", manifest_hash),
                 config_digest: format!("sha256:{}", config_hash),
-                size_bytes: descriptor.size as i64,
-                created_at: chrono::Utc::now(),
+                // descriptor.size is the manifest size, not the image
+                // size. Prefer the saved size, then the layer sizes.
+                size_bytes: loaded_size_bytes(
+                    descriptor
+                        .annotations
+                        .get("io.boxr.image.size_bytes")
+                        .and_then(|v| v.parse::<i64>().ok()),
+                    manifest.layers.iter().map(|l| l.size as i64).sum(),
+                ),
+                created_at: loaded_created_at(
+                    descriptor
+                        .annotations
+                        .get("io.boxr.image.created_at")
+                        .and_then(|v| {
+                            chrono::DateTime::parse_from_rfc3339(v)
+                                .map(|dt| dt.with_timezone(&chrono::Utc))
+                                .ok()
+                        }),
+                    config_created.as_deref(),
+                    &config,
+                ),
                 rootfs_path: dest_rootfs.to_string_lossy().to_string(),
                 config,
             };
@@ -1055,5 +1149,89 @@ impl ArchiveManager {
         }
 
         Ok(loaded)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::oci::image::{HistoryEntry, ImageConfig};
+
+    fn config_with_history(created: Option<&str>) -> ImageConfig {
+        ImageConfig {
+            architecture: "amd64".to_string(),
+            os: "linux".to_string(),
+            config: None,
+            rootfs: None,
+            history: vec![HistoryEntry {
+                created: created.map(|s| s.to_string()),
+                created_by: Some("CMD [\"cat\"]".to_string()),
+                empty_layer: Some(true),
+                comment: None,
+                size: None,
+            }],
+        }
+    }
+
+    #[test]
+    fn loaded_created_at_prefers_saved_metadata() {
+        let saved = chrono::DateTime::parse_from_rfc3339("2026-12-25T07:01:01Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let config = config_with_history(Some("2020-01-01T00:00:00Z"));
+        assert_eq!(
+            loaded_created_at(Some(saved), Some("2021-01-01T00:00:00Z"), &config),
+            saved
+        );
+    }
+
+    #[test]
+    fn loaded_created_at_uses_config_created_field() {
+        // Regression: this used to become load time (now) when the field
+        // was present and the epoch when it was absent.
+        let config = config_with_history(None);
+        let created = loaded_created_at(None, Some("2026-12-16T01:13:48Z"), &config);
+        assert_eq!(created.to_rfc3339(), "2026-12-16T01:13:48+00:00");
+    }
+
+    #[test]
+    fn loaded_created_at_falls_back_to_last_history_entry() {
+        // Built images have no top level created field, only history.
+        let config = config_with_history(Some("2026-12-25T07:01:01.042834679+00:00"));
+        let created = loaded_created_at(None, None, &config);
+        assert_eq!(created.timestamp(), 1798182061);
+    }
+
+    #[test]
+    fn loaded_created_at_never_returns_epoch() {
+        let config = config_with_history(None);
+        let created = loaded_created_at(None, None, &config);
+        assert!(created.timestamp() > 1_700_000_000);
+        let bad = loaded_created_at(None, Some("not-a-date"), &config);
+        assert!(bad.timestamp() > 1_700_000_000);
+    }
+
+    #[test]
+    fn loaded_size_bytes_prefers_saved_size_over_layer_tar() {
+        // Regression: max(saved, layer tar) inflated the loaded size.
+        assert_eq!(loaded_size_bytes(Some(8_459_588), 8_752_640), 8_459_588);
+    }
+
+    #[test]
+    fn loaded_size_bytes_falls_back_to_layer_tar() {
+        assert_eq!(loaded_size_bytes(None, 8_752_640), 8_752_640);
+        assert_eq!(loaded_size_bytes(Some(0), 8_752_640), 8_752_640);
+        assert_eq!(loaded_size_bytes(None, 0), 1024 * 1024);
+    }
+
+    #[test]
+    fn boxr_meta_without_created_at_still_parses() {
+        // Archives written before created_at was saved.
+        let meta: BoxrImageMeta = serde_json::from_str(
+            r#"{"id":"abc","reference":"cachetest","tag":"v2","registry":"localhost","manifest_digest":"sha256:x","config_digest":"sha256:y","size_bytes":123}"#,
+        )
+        .unwrap();
+        assert_eq!(meta.created_at, None);
+        assert_eq!(meta.size_bytes, 123);
     }
 }

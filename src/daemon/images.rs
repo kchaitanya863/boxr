@@ -139,7 +139,7 @@ pub async fn tag_image_endpoint(
         manifest_digest: src.manifest_digest.clone(),
         config_digest: src.config_digest.clone(),
         size_bytes: src.size_bytes,
-        created_at: Utc::now(),
+        created_at: src.created_at,
         rootfs_path: src.rootfs_path.clone(),
         config: src.config.clone(),
     };

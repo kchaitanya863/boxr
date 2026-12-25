@@ -5947,6 +5947,166 @@ fn bind_mount_path(source: &Path, target: &Path, idmap: bool) -> Result<()> {
     Ok(())
 }
 
+/// Compute bind remount flags that preserve the mount flags already in
+/// effect on `target`, as reported by statvfs `f_flag`.
+///
+/// In a user namespace a bind mount inherits locked flags from its parent
+/// mount (nosuid, nodev, noexec, relatime, and friends). A remount that
+/// does not repeat those flags asks the kernel to clear them, which is
+/// rejected with EPERM. That made every read-only bind mount fail to
+/// start. Preserve what is there and only add the requested restrictions.
+#[cfg(target_os = "linux")]
+fn preserved_remount_flags(vfs_flags: u64, read_only: bool, noexec: bool) -> MsFlags {
+    // statvfs ST_* values (see statvfs(2)); they match the MS_* bit
+    // positions for the flags below, but spell the mapping out so the
+    // unit tests pin it down.
+    const ST_RDONLY: u64 = 0x0001;
+    const ST_NOSUID: u64 = 0x0002;
+    const ST_NODEV: u64 = 0x0004;
+    const ST_NOEXEC: u64 = 0x0008;
+    const ST_SYNCHRONOUS: u64 = 0x0010;
+    const ST_MANDLOCK: u64 = 0x0040;
+    const ST_NOATIME: u64 = 0x0400;
+    const ST_NODIRATIME: u64 = 0x0800;
+    const ST_RELATIME: u64 = 0x1000;
+
+    let mut flags = MsFlags::MS_REMOUNT | MsFlags::MS_BIND;
+    for (st, ms) in [
+        (ST_RDONLY, MsFlags::MS_RDONLY),
+        (ST_NOSUID, MsFlags::MS_NOSUID),
+        (ST_NODEV, MsFlags::MS_NODEV),
+        (ST_NOEXEC, MsFlags::MS_NOEXEC),
+        (ST_SYNCHRONOUS, MsFlags::MS_SYNCHRONOUS),
+        (ST_MANDLOCK, MsFlags::MS_MANDLOCK),
+        (ST_NOATIME, MsFlags::MS_NOATIME),
+        (ST_NODIRATIME, MsFlags::MS_NODIRATIME),
+        (ST_RELATIME, MsFlags::MS_RELATIME),
+    ] {
+        if vfs_flags & st != 0 {
+            flags |= ms;
+        }
+    }
+    if read_only {
+        flags |= MsFlags::MS_RDONLY;
+    }
+    if noexec {
+        flags |= MsFlags::MS_NOEXEC;
+    }
+    flags
+}
+
+#[cfg(target_os = "linux")]
+fn statvfs_flags(target: &Path) -> u64 {
+    let Ok(c_target) = CString::new(target.as_os_str().as_encoded_bytes()) else {
+        return 0;
+    };
+    let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+    let ret = unsafe { libc::statvfs(c_target.as_ptr(), &mut stat) };
+    if ret == 0 { stat.f_flag as u64 } else { 0 }
+}
+
+/// Try mount_setattr(2) to add read-only / noexec to an existing mount.
+/// Unlike a remount this never asks to clear locked flags, so it works
+/// in a user namespace regardless of what the parent mount locked in.
+#[cfg(target_os = "linux")]
+fn mount_setattr_restrict(
+    target: &Path,
+    read_only: bool,
+    noexec: bool,
+    extra: MsFlags,
+) -> Result<()> {
+    const MOUNT_ATTR_RDONLY: u64 = 0x0000_0001;
+    const MOUNT_ATTR_NOSUID: u64 = 0x0000_0002;
+    const MOUNT_ATTR_NODEV: u64 = 0x0000_0004;
+    const MOUNT_ATTR_NOEXEC: u64 = 0x0000_0008;
+
+    #[repr(C)]
+    struct MountAttr {
+        attr_set: u64,
+        attr_clr: u64,
+        propagation: u64,
+        userns_fd: u64,
+    }
+
+    let mut attr_set = 0u64;
+    if read_only {
+        attr_set |= MOUNT_ATTR_RDONLY;
+    }
+    if noexec {
+        attr_set |= MOUNT_ATTR_NOEXEC;
+    }
+    if extra.contains(MsFlags::MS_NOSUID) {
+        attr_set |= MOUNT_ATTR_NOSUID;
+    }
+    if extra.contains(MsFlags::MS_NODEV) {
+        attr_set |= MOUNT_ATTR_NODEV;
+    }
+    if attr_set == 0 {
+        return Ok(());
+    }
+    let attr = MountAttr {
+        attr_set,
+        attr_clr: 0,
+        propagation: 0,
+        userns_fd: 0,
+    };
+    let c_target = CString::new(target.as_os_str().as_encoded_bytes())
+        .map_err(|_| anyhow!("mount target {:?} contains a NUL byte", target))?;
+    #[cfg(target_arch = "x86_64")]
+    const SYS_MOUNT_SETATTR: libc::c_long = 442;
+    #[cfg(target_arch = "aarch64")]
+    const SYS_MOUNT_SETATTR: libc::c_long = 442;
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    const SYS_MOUNT_SETATTR: libc::c_long = libc::SYS_mount_setattr;
+    let ret = unsafe {
+        libc::syscall(
+            SYS_MOUNT_SETATTR,
+            libc::AT_FDCWD,
+            c_target.as_ptr(),
+            0u32,
+            &attr as *const MountAttr,
+            std::mem::size_of::<MountAttr>(),
+        )
+    };
+    if ret == 0 {
+        Ok(())
+    } else {
+        Err(anyhow!(
+            "mount_setattr {:?}: {}",
+            target,
+            std::io::Error::last_os_error()
+        ))
+    }
+}
+
+/// Restrict a bind mount that is already in place at `target` to
+/// read-only and/or noexec, plus any `extra` flags. Fails rather than
+/// leaving the mount writable when the restriction cannot be applied.
+#[cfg(target_os = "linux")]
+fn remount_bind_restricted(
+    target: &Path,
+    read_only: bool,
+    noexec: bool,
+    extra: MsFlags,
+) -> Result<()> {
+    let setattr_extra = MsFlags::MS_NOSUID | MsFlags::MS_NODEV;
+    if (extra - setattr_extra).is_empty()
+        && mount_setattr_restrict(target, read_only, noexec, extra).is_ok()
+    {
+        return Ok(());
+    }
+    let flags = preserved_remount_flags(statvfs_flags(target), read_only, noexec) | extra;
+    mount(None::<&str>, target, None::<&str>, flags, None::<&str>).map_err(|e| {
+        anyhow!(
+            "remount bind mount {:?} read_only={} noexec={}: {}",
+            target,
+            read_only,
+            noexec,
+            e
+        )
+    })
+}
+
 #[cfg(target_os = "linux")]
 fn idmapped_bind_mount(source: &Path, target: &Path) -> Result<()> {
     use std::os::unix::io::AsRawFd;
@@ -6466,11 +6626,14 @@ fn run_container_child(
                     .map(|p| p.trim().trim_start_matches('/').to_string())
             })
             .unwrap_or_default();
-        let self_cg_host_path = if self_cg_rel.is_empty() {
+        // A delegated systemd scope puts the process in a payload
+        // subcgroup with no controller files. Mount the scope itself so
+        // memory.max and cpu.max are visible inside the container.
+        let self_cg_host_path = crate::cgroups::effective_cgroup_dir(&if self_cg_rel.is_empty() {
             PathBuf::from("/sys/fs/cgroup")
         } else {
             PathBuf::from("/sys/fs/cgroup").join(&self_cg_rel)
-        };
+        });
         let _cgroup_mounted = match cgroupns {
             Some("host") => {
                 if mount(
@@ -6483,27 +6646,12 @@ fn run_container_child(
                 .is_ok()
                 {
                     if !unmask_cgroup && !is_privileged {
-                        let _ = mount(
-                            None::<&str>,
+                        let _ = remount_bind_restricted(
                             &cg_path,
-                            None::<&str>,
-                            MsFlags::MS_REMOUNT
-                                | MsFlags::MS_BIND
-                                | MsFlags::MS_RDONLY
-                                | MsFlags::MS_NOSUID
-                                | MsFlags::MS_NODEV
-                                | MsFlags::MS_NOEXEC,
-                            None::<&str>,
-                        )
-                        .or_else(|_| {
-                            mount(
-                                None::<&str>,
-                                &cg_path,
-                                None::<&str>,
-                                MsFlags::MS_REMOUNT | MsFlags::MS_BIND | MsFlags::MS_RDONLY,
-                                None::<&str>,
-                            )
-                        });
+                            true,
+                            true,
+                            MsFlags::MS_NOSUID | MsFlags::MS_NODEV,
+                        );
                     }
                     true
                 } else {
@@ -6533,27 +6681,12 @@ fn run_container_child(
                 .is_ok()
                 {
                     if !unmask_cgroup && !is_privileged {
-                        let _ = mount(
-                            None::<&str>,
+                        let _ = remount_bind_restricted(
                             &cg_path,
-                            None::<&str>,
-                            MsFlags::MS_REMOUNT
-                                | MsFlags::MS_BIND
-                                | MsFlags::MS_RDONLY
-                                | MsFlags::MS_NOSUID
-                                | MsFlags::MS_NODEV
-                                | MsFlags::MS_NOEXEC,
-                            None::<&str>,
-                        )
-                        .or_else(|_| {
-                            mount(
-                                None::<&str>,
-                                &cg_path,
-                                None::<&str>,
-                                MsFlags::MS_REMOUNT | MsFlags::MS_BIND | MsFlags::MS_RDONLY,
-                                None::<&str>,
-                            )
-                        });
+                            true,
+                            true,
+                            MsFlags::MS_NOSUID | MsFlags::MS_NODEV,
+                        );
                     }
                     true
                 } else {
@@ -6588,27 +6721,12 @@ fn run_container_child(
                 .is_ok()
                 {
                     if !unmask_cgroup && !is_privileged {
-                        let _ = mount(
-                            None::<&str>,
+                        let _ = remount_bind_restricted(
                             &cg_path,
-                            None::<&str>,
-                            MsFlags::MS_REMOUNT
-                                | MsFlags::MS_BIND
-                                | MsFlags::MS_RDONLY
-                                | MsFlags::MS_NOSUID
-                                | MsFlags::MS_NODEV
-                                | MsFlags::MS_NOEXEC,
-                            None::<&str>,
-                        )
-                        .or_else(|_| {
-                            mount(
-                                None::<&str>,
-                                &cg_path,
-                                None::<&str>,
-                                MsFlags::MS_REMOUNT | MsFlags::MS_BIND | MsFlags::MS_RDONLY,
-                                None::<&str>,
-                            )
-                        });
+                            true,
+                            true,
+                            MsFlags::MS_NOSUID | MsFlags::MS_NODEV,
+                        );
                     }
                     true
                 } else {
@@ -6673,18 +6791,7 @@ fn run_container_child(
         }
     }
     if !is_privileged {
-        if sysfs_mounted {
-            let ro = MsFlags::MS_REMOUNT | MsFlags::MS_BIND | MsFlags::MS_RDONLY;
-            let _ = mount(None::<&str>, &sys_path, None::<&str>, ro, None::<&str>);
-        } else {
-            let _ = mount(
-                None::<&str>,
-                &sys_path,
-                None::<&str>,
-                MsFlags::MS_REMOUNT | MsFlags::MS_BIND | MsFlags::MS_RDONLY,
-                None::<&str>,
-            );
-        }
+        let _ = remount_bind_restricted(&sys_path, true, false, MsFlags::empty());
     }
 
     if spec.process.terminal {
@@ -7288,21 +7395,8 @@ fn run_container_child(
                 }
             }
         }
-        let mut remount_flags = MsFlags::MS_REMOUNT | MsFlags::MS_BIND;
-        if m.read_only {
-            remount_flags |= MsFlags::MS_RDONLY;
-        }
-        if m.noexec {
-            remount_flags |= MsFlags::MS_NOEXEC;
-        }
         if m.read_only || m.noexec {
-            mount(
-                None::<&str>,
-                &target,
-                None::<&str>,
-                remount_flags,
-                None::<&str>,
-            )?;
+            remount_bind_restricted(&target, m.read_only, m.noexec, MsFlags::empty())?;
         }
         if let Some(prop) = m.propagation.as_deref() {
             let prop_flag = match prop {
@@ -7331,20 +7425,25 @@ fn run_container_child(
                     ));
                 }
             }
-            let ro = m
-                .options
-                .as_ref()
-                .map(|opts| opts.iter().any(|o| o == "ro"))
-                .unwrap_or(false);
+            let has_opt = |name: &str| {
+                m.options
+                    .as_ref()
+                    .is_some_and(|opts| opts.iter().any(|o| o == name))
+            };
+            let ro = has_opt("ro");
+            let noexec = has_opt("noexec");
+            let mut extra = MsFlags::empty();
+            if has_opt("nosuid") {
+                extra |= MsFlags::MS_NOSUID;
+            }
+            if has_opt("nodev") {
+                extra |= MsFlags::MS_NODEV;
+            }
             bind_mount_path(Path::new(&m.source), &target, false)?;
-            if ro {
-                let _ = mount(
-                    None::<&str>,
-                    &target,
-                    None::<&str>,
-                    MsFlags::MS_REMOUNT | MsFlags::MS_BIND | MsFlags::MS_RDONLY,
-                    None::<&str>,
-                );
+            if ro || noexec || !extra.is_empty() {
+                // Fail the start instead of silently leaving a mount
+                // writable that the spec asked to restrict.
+                remount_bind_restricted(&target, ro, noexec, extra)?;
             }
             if let Some(opts) = &m.options {
                 for opt in opts {
@@ -8452,4 +8551,60 @@ fn run_container_child(
         container_exec_failure(binary, err);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod remount_flag_tests {
+    use super::*;
+
+    // statvfs f_flag values for a typical WSL2 parent mount:
+    // nosuid, nodev, noexec, relatime.
+    const WSL_PARENT: u64 = 0x0002 | 0x0004 | 0x0008 | 0x1000;
+
+    #[test]
+    fn read_only_remount_preserves_locked_flags() {
+        let flags = preserved_remount_flags(WSL_PARENT, true, false);
+        assert!(flags.contains(MsFlags::MS_REMOUNT));
+        assert!(flags.contains(MsFlags::MS_BIND));
+        assert!(flags.contains(MsFlags::MS_RDONLY));
+        // Dropping any of these is what made the kernel return EPERM.
+        assert!(flags.contains(MsFlags::MS_NOSUID));
+        assert!(flags.contains(MsFlags::MS_NODEV));
+        assert!(flags.contains(MsFlags::MS_NOEXEC));
+        assert!(flags.contains(MsFlags::MS_RELATIME));
+    }
+
+    #[test]
+    fn noexec_remount_does_not_add_read_only() {
+        let flags = preserved_remount_flags(0x1000, false, true);
+        assert!(flags.contains(MsFlags::MS_NOEXEC));
+        assert!(flags.contains(MsFlags::MS_RELATIME));
+        assert!(!flags.contains(MsFlags::MS_RDONLY));
+    }
+
+    #[test]
+    fn plain_mount_only_gets_requested_restrictions() {
+        let flags = preserved_remount_flags(0, true, false);
+        assert_eq!(
+            flags,
+            MsFlags::MS_REMOUNT | MsFlags::MS_BIND | MsFlags::MS_RDONLY
+        );
+    }
+
+    #[test]
+    fn already_read_only_mount_stays_read_only() {
+        // ST_RDONLY | ST_RELATIME, restricting only exec.
+        let flags = preserved_remount_flags(0x0001 | 0x1000, false, true);
+        assert!(flags.contains(MsFlags::MS_RDONLY));
+        assert!(flags.contains(MsFlags::MS_NOEXEC));
+    }
+
+    #[test]
+    fn atime_variants_are_preserved() {
+        // ST_NOATIME | ST_NODIRATIME
+        let flags = preserved_remount_flags(0x0400 | 0x0800, true, false);
+        assert!(flags.contains(MsFlags::MS_NOATIME));
+        assert!(flags.contains(MsFlags::MS_NODIRATIME));
+        assert!(!flags.contains(MsFlags::MS_RELATIME));
+    }
 }
