@@ -5,6 +5,8 @@ use std::collections::HashMap;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ComposeFile {
     #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
     pub version: Option<String>,
     pub services: HashMap<String, ServiceConfig>,
     #[serde(default)]
@@ -496,6 +498,28 @@ impl DependsOnConfig {
             DependsOnConfig::Map(map) => map.keys().cloned().collect(),
         }
     }
+
+    /// Long syntax conditions: service_started (default),
+    /// service_healthy, or service_completed_successfully.
+    pub fn conditions(&self) -> Vec<(String, String)> {
+        match self {
+            DependsOnConfig::List(names) => names
+                .iter()
+                .map(|n| (n.clone(), "service_started".to_string()))
+                .collect(),
+            DependsOnConfig::Map(map) => map
+                .iter()
+                .map(|(name, value)| {
+                    let condition = value
+                        .get("condition")
+                        .and_then(|c| c.as_str())
+                        .unwrap_or("service_started")
+                        .to_string();
+                    (name.clone(), condition)
+                })
+                .collect(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -522,6 +546,8 @@ pub struct ServiceConfig {
     pub ports: Option<Vec<String>>,
     pub volumes: Option<Vec<String>>,
     pub depends_on: Option<DependsOnConfig>,
+    #[serde(default)]
+    pub profiles: Vec<String>,
     pub networks: Option<ServiceNetworksConfig>,
     pub restart: Option<String>,
     pub working_dir: Option<String>,

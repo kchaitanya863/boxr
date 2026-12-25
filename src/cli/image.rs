@@ -501,6 +501,14 @@ pub struct ComposeArgs {
     #[arg(short = 'f', long = "file")]
     pub file: Vec<String>,
 
+    /// Project name (overrides COMPOSE_PROJECT_NAME and the top-level name)
+    #[arg(short = 'p', long = "project-name")]
+    pub project_name: Option<String>,
+
+    /// Activate a service profile (repeatable)
+    #[arg(long = "profile")]
+    pub profile: Vec<String>,
+
     #[command(subcommand)]
     pub command: ComposeSubcommand,
 }

@@ -481,3 +481,109 @@ fn test_discover_compose_file_standard_names() {
         assert!(err.contains(name), "error should mention {name}: {err}");
     }
 }
+
+#[test]
+fn test_compose_profiles_gate_services() {
+    let yaml = r#"
+services:
+  main:
+    image: alpine:latest
+    depends_on:
+      - helper
+  helper:
+    image: alpine:latest
+    profiles: ["tools"]
+  debug:
+    image: alpine:latest
+    profiles: ["debug"]
+"#;
+    let project = ComposeProject::from_str(yaml, "prof").unwrap();
+    // No profile active: debug stays off, helper starts as a dependency.
+    let order = project
+        .services_for_up_with_profiles(&[], false, &[])
+        .unwrap();
+    assert!(order.contains(&"main".to_string()));
+    assert!(order.contains(&"helper".to_string()));
+    assert!(!order.contains(&"debug".to_string()));
+    // Activating the profile includes debug.
+    let order = project
+        .services_for_up_with_profiles(&[], false, &["debug".to_string()])
+        .unwrap();
+    assert!(order.contains(&"debug".to_string()));
+    // Naming a profiled service explicitly enables it.
+    let order = project
+        .services_for_up_with_profiles(&["debug".to_string()], false, &[])
+        .unwrap();
+    assert_eq!(order, vec!["debug".to_string()]);
+}
+
+#[test]
+fn test_compose_project_name_from_file_and_override() {
+    let dir = tempdir().unwrap();
+    let proj_dir = dir.path().join("namedproj");
+    fs::create_dir_all(&proj_dir).unwrap();
+    let file = proj_dir.join("compose.yaml");
+    fs::write(
+        &file,
+        "name: MyCustomName\nservices:\n  app:\n    image: alpine:latest\n",
+    )
+    .unwrap();
+    // Top-level name wins over the directory name and is normalized.
+    let project = ComposeProject::load(&file).unwrap();
+    assert_eq!(project.name, "mycustomname");
+    // The -p override wins over the top-level name.
+    let project = ComposeProject::load_with_options(&file, Some("FlagName")).unwrap();
+    assert_eq!(project.name, "flagname");
+    assert_eq!(normalize_project_name("-Weird.Name_1"), "weirdname_1");
+}
+
+#[test]
+fn test_compose_depends_on_conditions_parse() {
+    let yaml = r#"
+services:
+  app:
+    image: alpine:latest
+    depends_on:
+      init:
+        condition: service_completed_successfully
+      db:
+        condition: service_healthy
+      cache:
+        condition: service_started
+  init:
+    image: alpine:latest
+  db:
+    image: alpine:latest
+  cache:
+    image: alpine:latest
+"#;
+    let project = ComposeProject::from_str(yaml, "cond").unwrap();
+    let mut conditions = project.compose.services["app"]
+        .depends_on
+        .as_ref()
+        .unwrap()
+        .conditions();
+    conditions.sort();
+    assert_eq!(
+        conditions,
+        vec![
+            ("cache".to_string(), "service_started".to_string()),
+            ("db".to_string(), "service_healthy".to_string()),
+            (
+                "init".to_string(),
+                "service_completed_successfully".to_string()
+            ),
+        ]
+    );
+    // Short syntax defaults to service_started.
+    let yaml = "services:\n  app:\n    image: alpine:latest\n    depends_on: [db]\n  db:\n    image: alpine:latest\n";
+    let project = ComposeProject::from_str(yaml, "cond").unwrap();
+    assert_eq!(
+        project.compose.services["app"]
+            .depends_on
+            .as_ref()
+            .unwrap()
+            .conditions(),
+        vec![("db".to_string(), "service_started".to_string())]
+    );
+}

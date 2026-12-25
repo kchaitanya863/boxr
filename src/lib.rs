@@ -14659,18 +14659,26 @@ pub async fn handle_compose(args: ComposeArgs) -> Result<()> {
         args.file.iter().map(PathBuf::from).collect()
     };
     let path = paths[0].clone();
-    let project = compose::ComposeProject::load_multiple(&paths)?;
+    let project =
+        compose::ComposeProject::load_multiple_with_options(&paths, args.project_name.as_deref())?;
 
     match args.command {
         ComposeSubcommand::Up(opts) => {
             let build = opts.build && !opts.no_build;
             let scale_overrides = compose::parse_scale_args(&opts.scale)?;
+            let mut profiles = compose::ComposeProject::profiles_from_env();
+            for profile in &args.profile {
+                if !profiles.contains(profile) {
+                    profiles.push(profile.clone());
+                }
+            }
             project
-                .up(
+                .up_with_profiles_and_scale(
                     opts.detach,
                     build,
                     &opts.services,
                     opts.no_deps,
+                    &profiles,
                     &scale_overrides,
                 )
                 .await?;
@@ -20613,7 +20621,7 @@ fn append_clean_dir_all<W: std::io::Write>(
                 header.set_cksum();
                 builder.append_data(&mut header, &child_rel, std::io::empty())?;
                 append_clean_dir_all(builder, root, &child_rel, chown_map)?;
-            } else {
+            } else if child_meta.is_file() {
                 let mut f = fs::File::open(&path)?;
                 let mut header = tar::Header::new_gnu();
                 header.set_metadata(&child_meta);
@@ -20621,6 +20629,36 @@ fn append_clean_dir_all<W: std::io::Write>(
                 header.set_gid(cont_gid as u64);
                 header.set_cksum();
                 builder.append_data(&mut header, &child_rel, &mut f)?;
+            } else {
+                // Special files (device nodes, fifos, sockets) appear in a
+                // running container rootfs under /dev. Opening them as
+                // regular files fails (for example ENXIO on /dev/console)
+                // or blocks, so record them by type instead. Sockets have
+                // no tar representation and are skipped.
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt;
+                    let mode = child_meta.mode();
+                    let entry_type = match mode & libc::S_IFMT {
+                        libc::S_IFCHR => Some(tar::EntryType::Char),
+                        libc::S_IFBLK => Some(tar::EntryType::Block),
+                        libc::S_IFIFO => Some(tar::EntryType::Fifo),
+                        _ => None,
+                    };
+                    if let Some(entry_type) = entry_type {
+                        let mut header = tar::Header::new_gnu();
+                        header.set_entry_type(entry_type);
+                        header.set_size(0);
+                        header.set_mode(mode);
+                        header.set_uid(cont_uid as u64);
+                        header.set_gid(cont_gid as u64);
+                        let rdev = child_meta.rdev();
+                        let _ = header.set_device_major(libc::major(rdev) as u32);
+                        let _ = header.set_device_minor(libc::minor(rdev) as u32);
+                        header.set_cksum();
+                        builder.append_data(&mut header, &child_rel, std::io::empty())?;
+                    }
+                }
             }
         }
     }
@@ -33288,5 +33326,50 @@ mod tests {
         );
         assert_eq!(apply_inspect_format_template("{{len .Args}}", &v), "1");
         assert_eq!(apply_inspect_format_template("{{len .Path}}", &v), "0");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_export_tar_skips_sockets_and_records_fifos() {
+        // A running container rootfs contains special files under /dev.
+        // Export must not open them as regular files (ENXIO on device
+        // nodes, blocking on fifos).
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("rootfs");
+        std::fs::create_dir_all(root.join("dev")).unwrap();
+        std::fs::write(root.join("hello.txt"), "hello-export").unwrap();
+        let fifo = root.join("dev").join("myfifo");
+        let fifo_c = std::ffi::CString::new(fifo.to_string_lossy().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(fifo_c.as_ptr(), 0o644) }, 0);
+        let _listener =
+            std::os::unix::net::UnixListener::bind(root.join("dev").join("mysock")).unwrap();
+
+        let mut buf: Vec<u8> = Vec::new();
+        {
+            let mut builder = tar::Builder::new(&mut buf);
+            append_clean_dir_all(
+                &mut builder,
+                &root,
+                std::path::Path::new(""),
+                &HashMap::new(),
+            )
+            .unwrap();
+            builder.finish().unwrap();
+        }
+        let mut archive = tar::Archive::new(&buf[..]);
+        let mut names = Vec::new();
+        let mut fifo_type = None;
+        for entry in archive.entries().unwrap() {
+            let entry = entry.unwrap();
+            let path = entry.path().unwrap().to_string_lossy().to_string();
+            if path.ends_with("myfifo") {
+                fifo_type = Some(entry.header().entry_type());
+            }
+            names.push(path);
+        }
+        assert!(names.iter().any(|n| n.ends_with("hello.txt")), "{names:?}");
+        assert!(names.iter().any(|n| n.ends_with("myfifo")), "{names:?}");
+        assert!(!names.iter().any(|n| n.ends_with("mysock")), "{names:?}");
+        assert_eq!(fifo_type, Some(tar::EntryType::Fifo));
     }
 }

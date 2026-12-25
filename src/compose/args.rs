@@ -504,10 +504,13 @@ impl ComposeProject {
             link: Vec::new(),
             network_alias: aliases,
             mount: Vec::new(),
-            health_interval: None,
-            health_timeout: None,
-            health_retries: None,
-            health_start_period: None,
+            health_interval: svc.healthcheck.as_ref().and_then(|h| h.interval.clone()),
+            health_timeout: svc.healthcheck.as_ref().and_then(|h| h.timeout.clone()),
+            health_retries: svc.healthcheck.as_ref().and_then(|h| h.retries),
+            health_start_period: svc
+                .healthcheck
+                .as_ref()
+                .and_then(|h| h.start_period.clone()),
             health_on_failure: None,
             health_start_interval: None,
             no_healthcheck,
