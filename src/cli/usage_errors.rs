@@ -484,6 +484,13 @@ pub fn exit_on_clap_error(err: Error, argv: &[String]) -> ! {
             eprintln!("Error: must provide required argument");
             std::process::exit(125);
         }
+        ErrorKind::DisplayVersion => {
+            // `boxr -V`: clap rendered "podman <compat version>"; exit 0 and
+            // identify the actual boxr release as well.
+            let _ = err.print();
+            println!("boxr {}", env!("CARGO_PKG_VERSION"));
+            std::process::exit(0);
+        }
         ErrorKind::DisplayHelp | ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand => {
             if try_print_argv_help(argv) {
                 unreachable!();

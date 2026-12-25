@@ -316,3 +316,37 @@ async fn request_tokens_authenticate_without_using_other_credentials() {
     assert!(invalid.fetch_manifest(&reference).await.is_err());
     server.abort();
 }
+
+#[test]
+fn manifest_fetch_error_is_human_readable() {
+    let reference = ImageReference {
+        registry: "registry-1.docker.io".into(),
+        repository: "library/definitely-not-a-real-image-xyz123".into(),
+        tag: "latest".into(),
+        digest: None,
+    };
+    let client = RegistryClient::for_registry("registry-1.docker.io");
+    let body = r#"{"errors":[{"code":"UNAUTHORIZED","message":"authentication required"}]}"#;
+    let err = client
+        .manifest_fetch_error(
+            &reference,
+            "latest",
+            reqwest::StatusCode::UNAUTHORIZED,
+            body,
+        )
+        .to_string();
+    assert!(err.contains("not found or access denied"), "{err}");
+    assert!(err.contains("definitely-not-a-real-image-xyz123"), "{err}");
+    assert!(!err.contains("errors"), "no raw registry JSON: {err}");
+
+    let err = client
+        .manifest_fetch_error(
+            &reference,
+            "latest",
+            reqwest::StatusCode::NOT_FOUND,
+            r#"{"errors":[{"code":"MANIFEST_UNKNOWN"}]}"#,
+        )
+        .to_string();
+    assert!(err.contains("manifest unknown"), "{err}");
+    assert!(err.contains("not found"), "{err}");
+}

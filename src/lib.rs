@@ -14650,7 +14650,10 @@ pub async fn build_image(args: BuildArgs) -> Result<()> {
 }
 
 pub async fn handle_compose(args: ComposeArgs) -> Result<()> {
-    let path = PathBuf::from(&args.file);
+    let path = match &args.file {
+        Some(file) => PathBuf::from(file),
+        None => compose::discover_compose_file()?,
+    };
     let project = compose::ComposeProject::load(&path)?;
 
     match args.command {
@@ -14712,26 +14715,32 @@ pub async fn handle_compose(args: ComposeArgs) -> Result<()> {
                 if !opts.no_log_prefix {
                     println!("=== Logs for {} ===", c.name);
                 }
-                let log_path = PathBuf::from(&c.bundle_path).join("logs.txt");
+                let bundle_path = PathBuf::from(&c.bundle_path);
+                let annotations = load_container_labels_from_bundle(&c.bundle_path);
+                let log_path = logging::resolve_container_log_path(&bundle_path, &annotations)
+                    .unwrap_or_else(|| bundle_path.join("logs.txt"));
                 if log_path.exists() {
-                    let text = fs::read_to_string(log_path)?;
-                    if opts.tail.is_some() {
-                        let lines: Vec<&str> = text.lines().collect();
-                        let n = opts
-                            .tail
-                            .as_ref()
-                            .and_then(|t| t.parse().ok())
-                            .unwrap_or(10);
-                        for line in lines.iter().rev().take(n).rev() {
-                            if opts.timestamps {
-                                println!(
-                                    "{} {}",
-                                    chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ"),
-                                    line
-                                );
-                            } else {
-                                println!("{}", line);
-                            }
+                    let tail = opts.tail.as_ref().and_then(|t| t.parse::<usize>().ok());
+                    let text = logging::read_log_output_opts(
+                        &log_path,
+                        opts.since.as_deref(),
+                        opts.until.as_deref(),
+                        tail,
+                        false,
+                    )
+                    .unwrap_or_default();
+                    let text = if text.is_empty() || text.ends_with('\n') {
+                        text
+                    } else {
+                        format!("{text}\n")
+                    };
+                    if opts.timestamps {
+                        for line in text.lines() {
+                            println!(
+                                "{} {}",
+                                chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ"),
+                                line
+                            );
                         }
                     } else {
                         print!("{}", text);
@@ -14862,7 +14871,7 @@ pub async fn handle_compose(args: ComposeArgs) -> Result<()> {
         }
         ComposeSubcommand::Ls => {
             println!("NAME\tSTATUS\tCONFIG FILES");
-            println!("{}\trunning\t{}", project.name, args.file);
+            println!("{}\trunning\t{}", project.name, path.display());
         }
         ComposeSubcommand::Pause(opts) => {
             for c in project.ps()? {
@@ -21711,6 +21720,7 @@ pub fn show_version(args: &cli::FormatArgs, policy: &CliOutputPolicy) -> Result<
     const PODMAN_VERSION: &str = "6.3.0-dev";
     let version_json = serde_json::json!({
         "Version": PODMAN_VERSION,
+        "BoxrVersion": env!("CARGO_PKG_VERSION"),
         "Client": {
             "Version": PODMAN_VERSION,
             "ApiVersion": "1.45",
@@ -21743,7 +21753,10 @@ pub fn show_version(args: &cli::FormatArgs, policy: &CliOutputPolicy) -> Result<
     };
 
     if cli::VERSION_SHORT_OUTPUT.get() == Some(&true) {
-        return emit(format!("podman version {PODMAN_VERSION}\n"));
+        return emit(format!(
+            "podman version {PODMAN_VERSION}\nboxr version {}\n",
+            env!("CARGO_PKG_VERSION")
+        ));
     }
 
     if let Some(fmt) = &args.format {
@@ -21773,6 +21786,10 @@ pub fn show_version(args: &cli::FormatArgs, policy: &CliOutputPolicy) -> Result<
     let mut text = String::new();
     text.push_str("Client: Podman Engine\n");
     text.push_str(&format!("Version:           {PODMAN_VERSION}\n"));
+    text.push_str(&format!(
+        "Boxr Version:      {}\n",
+        env!("CARGO_PKG_VERSION")
+    ));
     text.push_str(" API Version:       1.45\n");
     text.push_str(&format!(
         " Go Version:        {}\n",
@@ -21788,6 +21805,10 @@ pub fn show_version(args: &cli::FormatArgs, policy: &CliOutputPolicy) -> Result<
     text.push_str("\nServer: Podman Engine\n");
     text.push_str(" Engine:\n");
     text.push_str(&format!("  Version:          {PODMAN_VERSION}\n"));
+    text.push_str(&format!(
+        "  Boxr Version:     {}\n",
+        env!("CARGO_PKG_VERSION")
+    ));
     text.push_str("  API version:      1.45\n");
     text.push_str(&format!(
         "  OS/Arch:          {}/{}\n",
@@ -23955,6 +23976,20 @@ fn format_running_for(created_at: chrono::DateTime<chrono::Utc>) -> String {
     }
 }
 
+/// Read a bundle timestamp marker (`started_at`/`finished_at`, with or
+/// without the `.txt` suffix) written on status transitions.
+fn bundle_marker_time(bundle_path: &str, name: &str) -> Option<chrono::DateTime<chrono::Utc>> {
+    let bundle = PathBuf::from(bundle_path);
+    for candidate in [bundle.join(name), bundle.join(format!("{name}.txt"))] {
+        if let Ok(raw) = fs::read_to_string(&candidate) {
+            if let Ok(parsed) = chrono::DateTime::parse_from_rfc3339(raw.trim()) {
+                return Some(parsed.with_timezone(&chrono::Utc));
+            }
+        }
+    }
+    None
+}
+
 /// Podman/Docker `ps` STATUS column (distinct from CREATED "… ago" strings).
 fn format_ps_status_column(c: &ContainerRecord) -> String {
     if c.bundle_path == "__external_storage__" {
@@ -23962,7 +23997,10 @@ fn format_ps_status_column(c: &ContainerRecord) -> String {
     }
     match &c.status {
         ContainerStatus::Running => {
-            let duration = chrono::Utc::now().signed_duration_since(c.created_at);
+            let since = bundle_marker_time(&c.bundle_path, "started_at")
+                .filter(|t| *t >= c.created_at)
+                .unwrap_or(c.created_at);
+            let duration = chrono::Utc::now().signed_duration_since(since);
             let suffix = if duration.num_days() > 0 {
                 format!("{} days", duration.num_days())
             } else if duration.num_hours() > 0 {
@@ -23995,7 +24033,10 @@ fn format_ps_status_column(c: &ContainerRecord) -> String {
             }
         }
         ContainerStatus::Exited(code) => {
-            let duration = chrono::Utc::now().signed_duration_since(c.created_at);
+            let since = bundle_marker_time(&c.bundle_path, "finished_at")
+                .filter(|t| *t >= c.created_at)
+                .unwrap_or(c.created_at);
+            let duration = chrono::Utc::now().signed_duration_since(since);
             let suffix = if duration.num_days() > 0 {
                 format!("{} days ago", duration.num_days())
             } else if duration.num_hours() > 0 {

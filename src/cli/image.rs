@@ -495,8 +495,10 @@ pub struct BuilderPruneArgs {
 #[derive(Args, Debug)]
 #[command(help_template = crate::cli::PODMAN_GROUP_HELP, subcommand_required = true, arg_required_else_help = false)]
 pub struct ComposeArgs {
-    #[arg(short = 'f', long = "file", default_value = "docker-compose.yml")]
-    pub file: String,
+    /// Compose file to use (default: first of compose.yaml, compose.yml,
+    /// docker-compose.yaml, docker-compose.yml in the current directory)
+    #[arg(short = 'f', long = "file")]
+    pub file: Option<String>,
 
     #[command(subcommand)]
     pub command: ComposeSubcommand,
