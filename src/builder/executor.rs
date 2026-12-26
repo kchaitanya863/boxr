@@ -450,8 +450,22 @@ impl ImageBuilder {
                             fs::create_dir_all(&dest)?;
                         }
                     }
-                    current_config.working_dir = Some(dir.clone());
-                    cache_key = format!("{}_workdir_{}", cache_key, dir);
+                    let effective_dir = if dir.starts_with('/') {
+                        dir.clone()
+                    } else {
+                        let cur = current_config
+                            .working_dir
+                            .clone()
+                            .unwrap_or_else(|| "/".to_string());
+                        let cur = if cur.starts_with('/') {
+                            cur
+                        } else {
+                            format!("/{}", cur)
+                        };
+                        format!("{}/{}", cur.trim_end_matches('/'), dir)
+                    };
+                    current_config.working_dir = Some(effective_dir.clone());
+                    cache_key = format!("{}_workdir_{}", cache_key, effective_dir);
                 }
                 Instruction::Env { key, value } => {
                     let val_expanded = expand_build_vars(value, &arg_vars, &current_config.env);
