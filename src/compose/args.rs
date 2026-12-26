@@ -466,7 +466,7 @@ impl ComposeProject {
             http_proxy: false,
             read_only_tmpfs: None,
             init: false,
-            tmpfs: Vec::new(),
+            tmpfs: svc.tmpfs.as_ref().map(|t| t.paths()).unwrap_or_default(),
             devices: svc.devices.clone().unwrap_or_default(),
             cdi_spec_dir: Vec::new(),
             security_opt: security_opt_vec,
@@ -481,15 +481,33 @@ impl ComposeProject {
                 .unwrap_or_default(),
             dns_option: svc.dns_opt.clone().unwrap_or_default(),
             expose: svc.expose.clone().unwrap_or_default(),
-            sysctl: Vec::new(),
+            sysctl: svc.sysctls.as_ref().map(|s| s.to_vec()).unwrap_or_default(),
             stop_timeout: None,
             stop_signal: svc.stop_signal.clone(),
             annotations: Vec::new(),
-            ulimits: Vec::new(),
+            ulimits: svc
+                .ulimits
+                .as_ref()
+                .map(|m| {
+                    let mut out: Vec<String> =
+                        m.iter().map(|(name, cfg)| cfg.to_cli(name)).collect();
+                    out.sort();
+                    out
+                })
+                .unwrap_or_default(),
             hooks_dir: None,
             conmon_syslog: false,
             ipc: None,
-            pid: None,
+            pid: svc.pid.as_ref().and_then(|p| {
+                let p = p.trim();
+                if p.is_empty() {
+                    None
+                } else if let Some(service) = p.strip_prefix("service:") {
+                    Some(format!("container:{}-{}-1", self.name, service.trim()))
+                } else {
+                    Some(p.to_string())
+                }
+            }),
             uts: None,
             userns: Vec::new(),
             uidmap: Vec::new(),
@@ -533,7 +551,7 @@ impl ComposeProject {
             group_add: Vec::new(),
             label_file: None,
             umask: None,
-            domainname: None,
+            domainname: svc.domainname.clone(),
             detach_keys: None,
             blkio_weight: None,
             blkio_weight_device: Vec::new(),

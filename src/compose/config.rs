@@ -582,6 +582,63 @@ pub struct ServiceConfig {
     pub expose: Option<Vec<String>>,
     pub cap_add: Option<Vec<String>>,
     pub cap_drop: Option<Vec<String>>,
+    pub domainname: Option<String>,
+    pub tmpfs: Option<CommandOrList>,
+    pub ulimits: Option<HashMap<String, UlimitConfig>>,
+    pub sysctls: Option<SysctlsConfig>,
+    pub pid: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum UlimitConfig {
+    Single(i64),
+    SoftHard { soft: i64, hard: i64 },
+}
+
+impl UlimitConfig {
+    pub fn to_cli(&self, name: &str) -> String {
+        match self {
+            UlimitConfig::Single(v) => format!("{}={}:{}", name, v, v),
+            UlimitConfig::SoftHard { soft, hard } => {
+                format!("{}={}:{}", name, soft, hard)
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum SysctlsConfig {
+    List(Vec<String>),
+    Map(HashMap<String, serde_yaml::Value>),
+}
+
+impl SysctlsConfig {
+    pub fn to_vec(&self) -> Vec<String> {
+        match self {
+            SysctlsConfig::List(l) => l.clone(),
+            SysctlsConfig::Map(m) => {
+                let mut out: Vec<String> = m
+                    .iter()
+                    .map(|(k, v)| {
+                        let value = match v {
+                            serde_yaml::Value::String(s) => s.clone(),
+                            serde_yaml::Value::Number(n) => n.to_string(),
+                            serde_yaml::Value::Bool(b) => b.to_string(),
+                            other => serde_yaml::to_string(other)
+                                .unwrap_or_default()
+                                .trim()
+                                .to_string(),
+                        };
+                        format!("{}={}", k, value)
+                    })
+                    .collect();
+                out.sort();
+                out
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

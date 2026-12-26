@@ -440,6 +440,13 @@ fn validate_log_driver(driver: &str) -> Result<()> {
     }
 }
 
+fn eff_driver_for_log_opt(args: &RunArgs) -> &str {
+    args.log_driver
+        .last()
+        .map(String::as_str)
+        .unwrap_or("k8s-file")
+}
+
 fn cleanup_ephemeral_pod(name: &Option<String>) {
     if let Some(n) = name {
         let store = pod::PodStore::new();
@@ -4057,6 +4064,49 @@ fn validate_and_apply_security_options(
     let mut apparmor_opt: Option<&str> = None;
     let mut seccomp_opt: Option<&str> = None;
     for opt in &args.security_opt {
+        let key = opt
+            .split(['=', ':'])
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        if !matches!(
+            key.as_str(),
+            "apparmor"
+                | "seccomp"
+                | "no-new-privileges"
+                | "label"
+                | "mask"
+                | "unmask"
+                | "proc-opts"
+                | "systempaths"
+        ) {
+            cli::usage_errors::bail_usage!(format!(
+                "invalid --security-opt {:?}: unknown security option",
+                opt
+            ));
+        }
+        if key == "no-new-privileges" {
+            let value = opt
+                .split_once(['=', ':'])
+                .map(|(_, v)| v.trim().to_ascii_lowercase());
+            if let Some(v) = value {
+                if !matches!(v.as_str(), "true" | "false" | "") {
+                    cli::usage_errors::bail_usage!(format!(
+                        "invalid --security-opt {:?}: no-new-privileges takes true or false",
+                        opt
+                    ));
+                }
+            }
+        }
+        if key == "systempaths" && opt != "systempaths=unconfined" {
+            cli::usage_errors::bail_usage!(format!(
+                "invalid --security-opt {:?}: only systempaths=unconfined is supported",
+                opt
+            ));
+        }
+    }
+    for opt in &args.security_opt {
         if let Some(val) = opt
             .strip_prefix("apparmor=")
             .or_else(|| opt.strip_prefix("apparmor:"))
@@ -4457,7 +4507,105 @@ async fn prepare_run_pod(args: &mut RunArgs) -> Result<Option<String>> {
     Ok(None)
 }
 
+/// Reject flag values boxr cannot honour instead of silently ignoring
+/// them, so a typo does not look like a capability, runtime, GPU, or
+/// sysctl is in effect (issue #557).
+fn validate_run_flag_values(args: &RunArgs) -> Result<()> {
+    let known_caps = security::CapabilityProfile::all_known_caps();
+    for (flag, caps) in [("--cap-add", &args.cap_add), ("--cap-drop", &args.cap_drop)] {
+        for cap in caps {
+            if cap.eq_ignore_ascii_case("all") {
+                continue;
+            }
+            let norm = normalize_cap_name(cap);
+            if !known_caps.contains(&norm) {
+                cli::usage_errors::bail_usage!(format!(
+                    "invalid capability {:?} for {}: unknown capability",
+                    cap, flag
+                ));
+            }
+        }
+    }
+    if let Some(rt) = args
+        .runtime
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if !matches!(rt, "crun" | "runc" | "oci" | "default") && !Path::new(rt).exists() {
+            cli::usage_errors::bail_usage!(format!("runtime {:?} not found", rt));
+        }
+    }
+    if let Some(iso) = args
+        .isolation
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if !matches!(iso, "default" | "oci" | "chroot" | "rootless") {
+            cli::usage_errors::bail_usage!(format!("unrecognized isolation type {:?}", iso));
+        }
+    }
+    if let Some(gpus) = args
+        .gpus
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if !gpus.eq_ignore_ascii_case("none") {
+            let has_cdi_spec = storage::effective_cdi_spec_dirs().iter().any(|dir| {
+                fs::read_dir(dir)
+                    .map(|mut entries| entries.next().is_some())
+                    .unwrap_or(false)
+            });
+            let has_nvidia_dev =
+                Path::new("/dev/nvidia0").exists() || Path::new("/dev/nvidiactl").exists();
+            if !has_cdi_spec && !has_nvidia_dev {
+                cli::usage_errors::bail_usage!(format!(
+                    "could not select device driver {:?} with capabilities: [[gpu]]: no CDI devices found",
+                    gpus
+                ));
+            }
+        }
+    }
+    for entry in &args.sysctl {
+        let Some((key, _value)) = entry.split_once('=') else {
+            cli::usage_errors::bail_usage!(format!(
+                "invalid sysctl {:?}: expected name=value",
+                entry
+            ));
+        };
+        let key = key.trim();
+        if key.is_empty()
+            || !key
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '/'))
+        {
+            cli::usage_errors::bail_usage!(format!("invalid sysctl name {:?}", key));
+        }
+        // Namespaced sysctls exist under the host /proc/sys; a name with
+        // no such entry can never be applied inside the container.
+        let proc_sys = Path::new("/proc/sys");
+        if proc_sys.exists() && !proc_sys.join(key.replace('.', "/")).exists() {
+            cli::usage_errors::bail_usage!(format!(
+                "invalid sysctl {:?}: no such sysctl on this host",
+                key
+            ));
+        }
+    }
+    if let Some(weight) = args.blkio_weight {
+        if !(10..=1000).contains(&weight) {
+            cli::usage_errors::bail_usage!(format!(
+                "invalid blkio weight {}: must be between 10 and 1000",
+                weight
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn validate_run_create_option_conflicts(args: &RunArgs) -> Result<()> {
+    validate_run_flag_values(args)?;
     check_duplicate_mount_destinations(&args.volumes, &args.mount, &args.tmpfs)?;
     for m in &args.mount {
         if m.contains("type=artifact") {
@@ -5244,6 +5392,7 @@ pub async fn run_container_with_output(
         );
     }
     limits.cpu_shares = args.cpu_shares;
+    limits.blkio_weight = args.blkio_weight;
     limits.cpuset_cpus = args.cpuset_cpus.clone();
     limits.cpuset_mems = args.cpuset_mems.clone();
     limits.cgroup_conf = args.cgroup_conf.clone();
@@ -5589,6 +5738,15 @@ pub async fn run_container_with_output(
         spec.domainname = Some(domain.clone());
         annotations.insert("boxr.domainname".to_string(), domain.clone());
     }
+    if let Some(weight) = args.blkio_weight {
+        annotations.insert("boxr.blkio_weight".to_string(), weight.to_string());
+    }
+    if !args.blkio_weight_device.is_empty() {
+        annotations.insert(
+            "boxr.blkio_weight_device".to_string(),
+            serde_json::to_string(&args.blkio_weight_device)?,
+        );
+    }
     for ann in &args.annotations {
         if let Some((k, v)) = ann.split_once('=') {
             annotations.insert(k.to_string(), v.to_string());
@@ -5711,10 +5869,11 @@ pub async fn run_container_with_output(
     apply_run_id_maps(&args, &mut spec, &mut annotations)?;
     if !args.uidmap.is_empty() {
         let host_label = spec.hostname.as_deref().filter(|h| !h.is_empty());
-        seed_bundle_etc_hosts(
+        seed_bundle_etc_hosts_with_domain(
             &bundle_dir,
             &cow_bundle.merged_dir,
             host_label,
+            args.domainname.as_deref(),
             &args.add_host,
         )?;
     }
@@ -9442,6 +9601,14 @@ pub fn inspect_target(args: &cli::InspectArgs) -> Result<()> {
                     .get("boxr.cpus")
                     .and_then(|v| v.parse::<f64>().ok())
                     .map(|cpus| (cpus * 1_000_000_000.0) as i64);
+                let blkio_weight = annotations
+                    .get("boxr.blkio_weight")
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .unwrap_or(0);
+                let config_domainname = annotations
+                    .get("boxr.domainname")
+                    .cloned()
+                    .unwrap_or_default();
                 let config_cmd: Vec<String> = annotations
                     .get("boxr.explicit_command")
                     .and_then(|v| serde_json::from_str(v).ok())
@@ -9925,6 +10092,7 @@ pub fn inspect_target(args: &cli::InspectArgs) -> Result<()> {
                         "User": config_user,
                         "WorkingDir": config_workdir,
                         "Hostname": config_hostname,
+                        "Domainname": config_domainname,
                         "Cmd": config_cmd,
                         "Entrypoint": config_entrypoint,
                         "Cmd": config_cmd,
@@ -9978,6 +10146,7 @@ pub fn inspect_target(args: &cli::InspectArgs) -> Result<()> {
                         "IDMappings": id_mappings_val,
                         "ConsoleSize": console_size,
                         "NanoCpus": nano_cpus,
+                        "BlkioWeight": blkio_weight,
                         "Ulimits": host_ulimits_for_inspect(&bundle_path),
                         "LogConfig": log_config,
                         "AutoRemove": bundle_auto_remove(&bundle_path)
@@ -11437,9 +11606,53 @@ pub fn update_container(args: &cli::UpdateArgs) -> Result<()> {
         }
         limits.pids_max = Some(pids);
     }
+    if let Some(weight) = args.blkio_weight {
+        if weight != 0 && !(10..=1000).contains(&weight) {
+            cli::usage_errors::exit_usage_error(format!(
+                "invalid blkio weight {}: must be between 10 and 1000, or 0 to disable",
+                weight
+            ));
+        }
+        limits.blkio_weight = Some(weight);
+    }
 
-    if let Ok(cgroup_mgr) = cgroups::CgroupV2Manager::new(&cont.id) {
-        cgroup_mgr.apply_limits(&limits)?;
+    // Apply to the cgroup the running process actually lives in, which
+    // may be a systemd scope rather than boxr's own directory; writing
+    // only to the latter left cpu.max/memory.max/pids.max unchanged.
+    let live_cgroup = crate::pod::read_container_pid_from_bundle(&bundle_path)
+        .and_then(|pid| fs::read_to_string(format!("/proc/{}/cgroup", pid)).ok())
+        .and_then(|content| {
+            content.lines().find_map(|line| {
+                let path = line.strip_prefix("0::")?.trim();
+                if path.is_empty() || path == "/" {
+                    return None;
+                }
+                let mut full = PathBuf::from("/sys/fs/cgroup").join(path.trim_start_matches('/'));
+                // The payload subgroup has no controller files; limits
+                // live on the systemd scope above it.
+                while full.exists()
+                    && !full.join("cpu.max").exists()
+                    && !full.join("memory.max").exists()
+                {
+                    match full.parent() {
+                        Some(parent) if parent != Path::new("/sys/fs/cgroup") => {
+                            full = parent.to_path_buf();
+                        }
+                        _ => break,
+                    }
+                }
+                full.exists().then_some(full)
+            })
+        });
+    match live_cgroup {
+        Some(path) => {
+            cgroups::CgroupV2Manager::from_path(path).apply_limits(&limits)?;
+        }
+        None => {
+            if let Ok(cgroup_mgr) = cgroups::CgroupV2Manager::new(&cont.id) {
+                cgroup_mgr.apply_limits(&limits)?;
+            }
+        }
     }
 
     if !args.ulimit.is_empty() {
@@ -11471,6 +11684,27 @@ pub fn update_container(args: &cli::UpdateArgs) -> Result<()> {
         }
         if let Some(p) = limits.pids_max {
             ann.insert("boxr.pids_limit".to_string(), p.to_string());
+        }
+        if let Some(cpus) = &args.cpus {
+            ann.insert("boxr.cpus".to_string(), cpus.clone());
+        }
+        if let Some(shares) = args.cpu_shares {
+            ann.insert("boxr.cpu_shares".to_string(), shares.to_string());
+        }
+        if let Some(weight) = args.blkio_weight {
+            ann.insert("boxr.blkio_weight".to_string(), weight.to_string());
+        }
+        if let Some(swap) = limits.memory_swap_max_bytes {
+            ann.insert("boxr.memory_swap".to_string(), swap.to_string());
+        }
+        if let Some(res) = limits.memory_reservation_bytes {
+            ann.insert("boxr.memory_reservation".to_string(), res.to_string());
+        }
+        if let Some(cpuset) = &args.cpuset_cpus {
+            ann.insert("boxr.cpuset_cpus".to_string(), cpuset.clone());
+        }
+        if let Some(mems) = &args.cpuset_mems {
+            ann.insert("boxr.cpuset_mems".to_string(), mems.clone());
         }
         if args.no_healthcheck {
             ann.insert("boxr.health_cmd".to_string(), "NONE".to_string());
@@ -12428,15 +12662,28 @@ fn write_prebuilt_resolv_and_hosts(
     }
 
     let hn = spec.hostname.as_deref().unwrap_or(container_name);
-    let mut self_names = Vec::new();
+    let mut self_names: Vec<String> = Vec::new();
     if !hn.is_empty() && !known_names.contains(hn) {
-        self_names.push(hn);
+        self_names.push(hn.to_string());
+    }
+    if let Some(domain) = spec
+        .domainname
+        .as_deref()
+        .map(str::trim)
+        .filter(|d| !d.is_empty())
+    {
+        if !hn.is_empty() && !hn.contains('.') {
+            let fqdn = format!("{}.{}", hn, domain.trim_start_matches('.'));
+            if !known_names.contains(&fqdn) && !self_names.contains(&fqdn) {
+                self_names.push(fqdn);
+            }
+        }
     }
     if !container_name.is_empty()
         && !known_names.contains(container_name)
-        && !self_names.contains(&container_name)
+        && !self_names.iter().any(|n| n == container_name)
     {
-        self_names.push(container_name);
+        self_names.push(container_name.to_string());
     }
     if !self_names.is_empty() {
         let self_ip = if net_mode == network::pasta::NetworkMode::Pasta {
@@ -12805,6 +13052,32 @@ fn apply_log_config_annotations(
             tag_opt = Some(t.to_string());
         } else if let Some(lbl) = trimmed.strip_prefix("label=") {
             log_labels.push(lbl.to_string());
+        } else if let Some(size) = trimmed
+            .strip_prefix("max-size=")
+            .or_else(|| trimmed.strip_prefix("max-size:"))
+        {
+            if parse_log_size_human(size.trim()).is_none_or(|n| n == 0) {
+                cli::usage_errors::bail_usage!(format!(
+                    "invalid value for log option max-size: {}",
+                    size.trim()
+                ));
+            }
+        } else if trimmed.starts_with("labels=")
+            || trimmed.starts_with("env=")
+            || trimmed.starts_with("compress=")
+            || trimmed.starts_with("cache-disabled=")
+            || trimmed.starts_with("cache-max-size=")
+            || trimmed.starts_with("cache-max-file=")
+            || trimmed.starts_with("cache-compress=")
+        {
+            // Recognised Docker json-file options that do not change the
+            // k8s-file record layout boxr writes.
+        } else if !trimmed.is_empty() {
+            cli::usage_errors::bail_usage!(format!(
+                "unknown log opt {:?} for log driver {}",
+                trimmed.split('=').next().unwrap_or(trimmed),
+                eff_driver_for_log_opt(args)
+            ));
         }
     }
     if max_file_opt.is_some() && log_rotate_opt == Some(false) {
@@ -12872,6 +13145,38 @@ fn apply_log_config_annotations(
     }
     if let Some(p) = custom_log_path {
         annotations.insert("boxr.log_path".to_string(), p);
+    }
+    // Record rotation limits beside the log file so the writer can
+    // enforce max-size/max-file without re-reading container config.
+    if let Some(log_path) = annotations.get("boxr.log_path").cloned() {
+        let max_size_bytes = args.log_opt.iter().find_map(|opt| {
+            let trimmed = opt.trim();
+            trimmed
+                .strip_prefix("max-size=")
+                .or_else(|| trimmed.strip_prefix("max-size:"))
+                .and_then(|v| parse_log_size_human(v.trim()))
+        });
+        let sidecar = format!("{}.rotation.json", log_path);
+        match max_size_bytes {
+            Some(bytes) if bytes > 0 && log_rotate_opt != Some(false) => {
+                let max_file = max_file_opt
+                    .as_deref()
+                    .and_then(|v| v.parse::<u32>().ok())
+                    .unwrap_or(1);
+                let cfg = serde_json::json!({
+                    "max_size_bytes": bytes,
+                    "max_file": max_file,
+                });
+                if let Some(parent) = Path::new(&sidecar).parent() {
+                    let _ = fs::create_dir_all(parent);
+                }
+                let _ = fs::write(&sidecar, cfg.to_string());
+                annotations.insert("boxr.log_max_file".to_string(), max_file.to_string());
+            }
+            _ => {
+                let _ = fs::remove_file(&sidecar);
+            }
+        }
     }
     Ok(())
 }
@@ -13572,11 +13877,31 @@ pub(crate) fn seed_bundle_etc_hosts(
     hostname: Option<&str>,
     add_host: &[String],
 ) -> Result<()> {
+    seed_bundle_etc_hosts_with_domain(bundle_dir, merged_rootfs, hostname, None, add_host)
+}
+
+pub(crate) fn seed_bundle_etc_hosts_with_domain(
+    bundle_dir: &Path,
+    merged_rootfs: &Path,
+    hostname: Option<&str>,
+    domainname: Option<&str>,
+    add_host: &[String],
+) -> Result<()> {
     let mut hosts_content =
         String::from("127.0.0.1 localhost\n::1 localhost ip6-localhost ip6-loopback\n");
     if let Some(h) = hostname {
         if !h.is_empty() {
-            hosts_content.push_str(&format!("127.0.0.1 {h}\n"));
+            match domainname.map(str::trim).filter(|d| !d.is_empty()) {
+                Some(domain) if !h.contains('.') => {
+                    hosts_content.push_str(&format!(
+                        "127.0.0.1 {}.{} {}\n",
+                        h,
+                        domain.trim_start_matches('.'),
+                        h
+                    ));
+                }
+                _ => hosts_content.push_str(&format!("127.0.0.1 {h}\n")),
+            }
         }
     }
     for entry in add_host {
@@ -14269,6 +14594,25 @@ pub async fn build_image(args: BuildArgs) -> Result<()> {
             cli::usage_errors::exit_usage_error("missing required key \"type\"");
         }
     }
+    if let Some(net) = args
+        .network
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let known_mode = matches!(
+            net,
+            "none" | "host" | "default" | "bridge" | "private" | "usernet" | "slirp4netns"
+        ) || net == "pasta"
+            || net.starts_with("pasta:")
+            || net.starts_with("container:");
+        if !known_mode && network::NetworkStore::new().find(net).is_none() {
+            cli::usage_errors::exit_usage_error(format!(
+                "network {:?} not found: build --network must be none, host, default, bridge, pasta, or an existing network",
+                net
+            ));
+        }
+    }
     let runtime_val = cli::GLOBAL_RUNTIME
         .get()
         .cloned()
@@ -14510,6 +14854,14 @@ pub async fn build_image(args: BuildArgs) -> Result<()> {
 
     if !args.dns_search.is_empty() {
         build_args.insert("__BOXR_DNS_SEARCH".to_string(), args.dns_search.join(","));
+    }
+    if let Some(net) = args
+        .network
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        build_args.insert("__BOXR_NETWORK".to_string(), net.to_string());
     }
     if !args.ulimits.is_empty() {
         build_args.insert("__BOXR_ULIMITS".to_string(), args.ulimits.join(","));
@@ -19136,6 +19488,7 @@ async fn create_only_container_after_pod_prep(
         );
     }
     limits.cpu_shares = args.cpu_shares;
+    limits.blkio_weight = args.blkio_weight;
     limits.cpuset_cpus = args.cpuset_cpus.clone();
     limits.cpuset_mems = args.cpuset_mems.clone();
     limits.cgroup_conf = args.cgroup_conf.clone();
@@ -19378,6 +19731,15 @@ async fn create_only_container_after_pod_prep(
     if let Some(domain) = &args.domainname {
         spec.domainname = Some(domain.clone());
         annotations.insert("boxr.domainname".to_string(), domain.clone());
+    }
+    if let Some(weight) = args.blkio_weight {
+        annotations.insert("boxr.blkio_weight".to_string(), weight.to_string());
+    }
+    if !args.blkio_weight_device.is_empty() {
+        annotations.insert(
+            "boxr.blkio_weight_device".to_string(),
+            serde_json::to_string(&args.blkio_weight_device)?,
+        );
     }
     for ann in &args.annotations {
         if let Some((k, v)) = ann.split_once('=') {
@@ -19742,10 +20104,11 @@ async fn create_only_container_after_pod_prep(
     apply_run_id_maps(&args, &mut spec, &mut annotations)?;
     if !args.uidmap.is_empty() {
         let host_label = spec.hostname.as_deref().filter(|h| !h.is_empty());
-        seed_bundle_etc_hosts(
+        seed_bundle_etc_hosts_with_domain(
             &bundle_dir,
             &cow_bundle.merged_dir,
             host_label,
+            args.domainname.as_deref(),
             &args.add_host,
         )?;
     }

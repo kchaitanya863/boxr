@@ -7723,7 +7723,22 @@ fn run_container_child(
     let mut hosts_content =
         String::from("127.0.0.1\tlocalhost\n::1\tlocalhost ip6-localhost ip6-loopback\n");
     if let Some(h) = &spec.hostname {
-        hosts_content.push_str(&format!("127.0.0.1\t{}\n", h));
+        match spec
+            .domainname
+            .as_deref()
+            .map(str::trim)
+            .filter(|d| !d.is_empty())
+        {
+            Some(domain) if !h.contains('.') => {
+                hosts_content.push_str(&format!(
+                    "127.0.0.1\t{}.{} {}\n",
+                    h,
+                    domain.trim_start_matches('.'),
+                    h
+                ));
+            }
+            _ => hosts_content.push_str(&format!("127.0.0.1\t{}\n", h)),
+        }
     }
     // Also include any custom hosts from bundle
     let bundle_dir = rootfs.parent().unwrap_or(rootfs);

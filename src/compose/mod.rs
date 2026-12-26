@@ -40,6 +40,11 @@ pub fn service_config_hash(args: &crate::cli::RunArgs) -> String {
         "network": args.network,
         "network_alias": args.network_alias,
         "hostname": args.hostname,
+        "domainname": args.domainname,
+        "tmpfs": args.tmpfs,
+        "ulimits": args.ulimits,
+        "sysctl": args.sysctl,
+        "pid": args.pid,
         "user": args.user,
         "workdir": args.workdir,
         "restart": args.restart,
@@ -159,6 +164,105 @@ pub fn discover_compose_file() -> Result<PathBuf> {
 /// multi-value lists combine, and environment/labels/ports/volumes/
 /// secrets/configs merge by their identifying key with the later file
 /// winning for the same key.
+/// Load one Compose document, resolving top-level `include:` entries
+/// (issue #562). Included files merge under the including file, so the
+/// including file wins on conflicts, matching Docker Compose. Include
+/// paths are relative to the including file (or `project_directory`).
+fn load_compose_doc_with_includes(
+    path: &Path,
+    env: &HashMap<String, String>,
+    stack: &mut Vec<PathBuf>,
+) -> Result<serde_yaml::Value> {
+    let canonical = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    if stack.contains(&canonical) {
+        return Err(anyhow!("compose include cycle detected at {:?}", path));
+    }
+    let content = fs::read_to_string(path)
+        .with_context(|| format!("Failed to read compose file at {:?}", path))?;
+    let mut doc: serde_yaml::Value = serde_yaml::from_str(&content)
+        .map_err(|e| anyhow!("Failed to parse YAML compose file: {}", e))?;
+    interpolate::interpolate_yaml(&mut doc, env)?;
+
+    let includes = match &mut doc {
+        serde_yaml::Value::Mapping(map) => {
+            map.remove(serde_yaml::Value::String("include".to_string()))
+        }
+        _ => None,
+    };
+    let Some(includes) = includes else {
+        return Ok(doc);
+    };
+    let entries = match includes {
+        serde_yaml::Value::Sequence(seq) => seq,
+        other => vec![other],
+    };
+    let base_dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+        .to_path_buf();
+    let mut merged: Option<serde_yaml::Value> = None;
+    stack.push(canonical);
+    for entry in entries {
+        let (paths, project_dir) = match &entry {
+            serde_yaml::Value::String(s) => (vec![s.clone()], None),
+            serde_yaml::Value::Mapping(map) => {
+                let path_val = map
+                    .get(serde_yaml::Value::String("path".to_string()))
+                    .ok_or_else(|| anyhow!("compose include entry is missing 'path'"))?;
+                let paths = match path_val {
+                    serde_yaml::Value::String(s) => vec![s.clone()],
+                    serde_yaml::Value::Sequence(seq) => seq
+                        .iter()
+                        .filter_map(|v| v.as_str().map(str::to_string))
+                        .collect(),
+                    _ => return Err(anyhow!("compose include 'path' must be a string or list")),
+                };
+                let project_dir = map
+                    .get(serde_yaml::Value::String("project_directory".to_string()))
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string);
+                (paths, project_dir)
+            }
+            _ => {
+                return Err(anyhow!(
+                    "compose include entries must be strings or mappings"
+                ));
+            }
+        };
+        for include_path in paths {
+            let resolved = {
+                let raw = Path::new(&include_path);
+                if raw.is_absolute() {
+                    raw.to_path_buf()
+                } else if let Some(dir) = &project_dir {
+                    let dir_path = Path::new(dir);
+                    if dir_path.is_absolute() {
+                        dir_path.join(raw)
+                    } else {
+                        base_dir.join(dir_path).join(raw)
+                    }
+                } else {
+                    base_dir.join(raw)
+                }
+            };
+            let included = load_compose_doc_with_includes(&resolved, env, stack)?;
+            match &mut merged {
+                None => merged = Some(included),
+                Some(base) => merge_compose_yaml(base, included),
+            }
+        }
+    }
+    stack.pop();
+    match merged {
+        Some(mut base) => {
+            merge_compose_yaml(&mut base, doc);
+            Ok(base)
+        }
+        None => Ok(doc),
+    }
+}
+
 pub fn merge_compose_yaml(base: &mut serde_yaml::Value, overlay: serde_yaml::Value) {
     merge_yaml_value(base, overlay, None);
 }
@@ -452,11 +556,7 @@ impl ComposeProject {
         let mut root: Option<serde_yaml::Value> = None;
         for path in paths {
             let path = absolutize(path)?;
-            let content = fs::read_to_string(&path)
-                .with_context(|| format!("Failed to read compose file at {:?}", path))?;
-            let mut doc: serde_yaml::Value = serde_yaml::from_str(&content)
-                .map_err(|e| anyhow!("Failed to parse YAML compose file: {}", e))?;
-            interpolate::interpolate_yaml(&mut doc, &env)?;
+            let doc = load_compose_doc_with_includes(&path, &env, &mut Vec::new())?;
             match &mut root {
                 None => root = Some(doc),
                 Some(base) => merge_compose_yaml(base, doc),
