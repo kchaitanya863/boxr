@@ -627,3 +627,79 @@ fn test_service_config_hash_changes_with_environment() {
     );
     assert_eq!(existing_config_hash("/nonexistent-bundle"), None);
 }
+
+#[test]
+fn test_compose_include_loads_services_and_including_wins() {
+    let dir = tempdir().unwrap();
+    fs::write(
+        dir.path().join("extra.yaml"),
+        "services:\n  incsvc:\n    image: alpine:latest\n    command: [\"sleep\", \"20\"]\n  shared:\n    image: alpine:3.19\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("compose.yaml"),
+        "name: inctest\ninclude:\n  - extra.yaml\nservices:\n  main:\n    image: alpine:latest\n  shared:\n    image: alpine:latest\n",
+    )
+    .unwrap();
+    let project = ComposeProject::load(&dir.path().join("compose.yaml")).unwrap();
+    assert!(project.compose.services.contains_key("incsvc"));
+    assert!(project.compose.services.contains_key("main"));
+    assert_eq!(
+        project.compose.services["shared"].image.as_deref(),
+        Some("alpine:latest"),
+        "including file wins over included file"
+    );
+}
+
+#[test]
+fn test_compose_include_cycle_errors() {
+    let dir = tempdir().unwrap();
+    fs::write(
+        dir.path().join("a.yaml"),
+        "include:\n  - b.yaml\nservices:\n  a:\n    image: alpine:latest\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("b.yaml"),
+        "include:\n  - a.yaml\nservices:\n  b:\n    image: alpine:latest\n",
+    )
+    .unwrap();
+    let err = ComposeProject::load(&dir.path().join("a.yaml"))
+        .err()
+        .unwrap();
+    assert!(err.to_string().contains("include cycle"), "{err}");
+}
+
+#[test]
+fn test_compose_tmpfs_ulimits_sysctls_pid_domainname_reach_run_args() {
+    let dir = tempdir().unwrap();
+    let yaml = r#"
+services:
+  app:
+    image: alpine:latest
+    hostname: myhost
+    domainname: example.org
+    pid: host
+    tmpfs:
+      - /run-tmp:size=1m
+    ulimits:
+      nofile:
+        soft: 1024
+        hard: 2048
+      nproc: 512
+    sysctls:
+      net.ipv4.ip_forward: "1"
+"#;
+    let mut project = ComposeProject::from_str(yaml, "fieldtest").unwrap();
+    project.compose_file_path = dir.path().join("compose.yaml");
+    let svc = &project.compose.services["app"];
+    let args = project
+        .build_service_run_args("app", svc, "fieldtest-app-1", "alpine:latest", true)
+        .unwrap();
+    assert_eq!(args.domainname.as_deref(), Some("example.org"));
+    assert_eq!(args.pid.as_deref(), Some("host"));
+    assert_eq!(args.tmpfs, vec!["/run-tmp:size=1m".to_string()]);
+    assert!(args.ulimits.contains(&"nofile=1024:2048".to_string()));
+    assert!(args.ulimits.contains(&"nproc=512:512".to_string()));
+    assert_eq!(args.sysctl, vec!["net.ipv4.ip_forward=1".to_string()]);
+}

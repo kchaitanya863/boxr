@@ -134,6 +134,35 @@ impl ImageReference {
             ));
         }
 
+        // Repository components are lowercase alphanumeric separated by
+        // single dots, single or double underscores, or runs of dashes
+        // (Docker distribution reference grammar). Uppercase, spaces, and
+        // other punctuation must not create un-addressable records
+        // (issue #557).
+        for component in repository.split('/') {
+            if !valid_repository_component(component) {
+                return Err(anyhow!(
+                    "Invalid image reference '{}': invalid repository name component '{}': repository name must be lowercase",
+                    input,
+                    component
+                ));
+            }
+        }
+        if !valid_image_tag(&tag) {
+            return Err(anyhow!(
+                "Invalid image reference '{}': invalid tag '{}'",
+                input,
+                tag
+            ));
+        }
+        if !valid_registry_host(&registry) {
+            return Err(anyhow!(
+                "Invalid image reference '{}': invalid registry '{}'",
+                input,
+                registry
+            ));
+        }
+
         Ok(Self {
             registry,
             repository,
@@ -193,6 +222,69 @@ impl ImageReference {
         }
         (registry, repository)
     }
+}
+
+fn valid_repository_component(component: &str) -> bool {
+    // [a-z0-9]+ (([._]|__|[-]*) [a-z0-9]+)*
+    let bytes = component.as_bytes();
+    if bytes.is_empty() || !bytes[0].is_ascii_alphanumeric() {
+        return false;
+    }
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_lowercase() || bytes[i].is_ascii_digit() {
+            i += 1;
+            continue;
+        }
+        // Separator run: one dot, one or two underscores, or dashes.
+        let start = i;
+        while i < bytes.len() && matches!(bytes[i], b'.' | b'_' | b'-') {
+            i += 1;
+        }
+        let sep = &component[start..i];
+        let valid_sep = sep == "."
+            || sep == "_"
+            || sep == "__"
+            || (!sep.is_empty() && sep.bytes().all(|b| b == b'-'));
+        if !valid_sep || i >= bytes.len() {
+            return false;
+        }
+        if !(bytes[i].is_ascii_lowercase() || bytes[i].is_ascii_digit()) {
+            return false;
+        }
+    }
+    true
+}
+
+fn valid_image_tag(tag: &str) -> bool {
+    // [\w][\w.-]{0,127}
+    !tag.is_empty()
+        && tag.len() <= 128
+        && tag
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
+        && tag
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
+}
+
+fn valid_registry_host(registry: &str) -> bool {
+    if registry.is_empty() {
+        return false;
+    }
+    let host = match registry.rsplit_once(':') {
+        Some((h, port)) if port.chars().all(|c| c.is_ascii_digit()) && !port.is_empty() => h,
+        _ => registry,
+    };
+    !host.is_empty()
+        && host
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '.' | '-'))
+        && host
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphanumeric())
 }
 
 impl fmt::Display for ImageReference {
@@ -289,6 +381,22 @@ mod tests {
         assert!(ImageReference::parse("ghcr.io/org/repo:latest").is_ok());
         assert!(ImageReference::parse("localhost:5000/my-image:v1").is_ok());
         assert!(ImageReference::parse("myuser/myimage:latest").is_ok());
+    }
+
+    // Issue #557: invalid repository names and tags must be rejected.
+    #[test]
+    fn test_issue_557_rejects_invalid_names_and_tags() {
+        assert!(ImageReference::parse("INVALID TAG!!").is_err());
+        assert!(ImageReference::parse("UPPER/Case:Tag").is_err());
+        assert!(ImageReference::parse("myuser/MyImage:latest").is_err());
+        assert!(ImageReference::parse("alpine:bad tag!").is_err());
+        assert!(ImageReference::parse("-alpine:latest").is_err());
+        assert!(ImageReference::parse("alpine-:latest").is_err());
+        // Sanity: valid spellings still parse, including uppercase tags.
+        assert!(ImageReference::parse("alpine:Tag_1.2-3").is_ok());
+        assert!(ImageReference::parse("myuser/my__image--x.y:latest").is_ok());
+        assert!(ImageReference::parse("localhost:5000/my-image:v1").is_ok());
+        assert!(ImageReference::parse("ghcr.io/org/repo:1.0").is_ok());
     }
 
     // Issue #405: digest-pinned pulls must keep the digest in display output.

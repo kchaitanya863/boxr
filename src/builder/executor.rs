@@ -88,6 +88,7 @@ impl ImageBuilder {
         let can_read_cache = !opts.no_cache && use_layers;
         let can_write_cache = use_layers;
         let dns_search_raw = opts.build_args.get("__BOXR_DNS_SEARCH").cloned();
+        let build_network = opts.build_args.get("__BOXR_NETWORK").cloned();
         let ulimits_raw = opts.build_args.get("__BOXR_ULIMITS").cloned();
         let seccomp_unconfined = opts
             .build_args
@@ -1191,6 +1192,128 @@ impl ImageBuilder {
                         cache_key = step_cache_key;
                     }
                 }
+                Instruction::CopyHeredoc {
+                    chown,
+                    chmod,
+                    files,
+                    dest,
+                } => {
+                    added_layer_count += 1;
+                    let chown_expanded = chown
+                        .as_ref()
+                        .map(|v| expand_build_vars(v, &arg_vars, &current_config.env));
+                    let chmod_expanded = chmod
+                        .as_ref()
+                        .map(|v| expand_build_vars(v, &arg_vars, &current_config.env));
+                    let chown_ids = chown_expanded
+                        .as_deref()
+                        .map(|spec| parse_chown_spec(spec, &current_rootfs))
+                        .transpose()?;
+                    let chmod_mode = chmod_expanded
+                        .as_deref()
+                        .map(parse_chmod_spec)
+                        .transpose()?;
+                    let dest_expanded = expand_build_vars(dest, &arg_vars, &current_config.env);
+                    if dest_expanded.contains("..") {
+                        return Err(anyhow!(
+                            "Path traversal rejected in COPY destination: '{}'",
+                            dest_expanded
+                        ));
+                    }
+                    if files.len() > 1 && !dest_expanded.ends_with('/') {
+                        return Err(anyhow!(
+                            "When copying multiple files, destination must end with /: '{}'",
+                            dest_expanded
+                        ));
+                    }
+                    let mut hasher = Sha256::new();
+                    hasher.update(cache_key.as_bytes());
+                    hasher.update(b"COPY-HEREDOC ");
+                    hasher.update(dest_expanded.as_bytes());
+                    for (name, content, expand) in files {
+                        hasher.update(name.as_bytes());
+                        hasher.update(content.as_bytes());
+                        hasher.update([u8::from(*expand)]);
+                    }
+                    let step_cache_key = hex::encode(hasher.finalize());
+                    let mut cache_hit = false;
+                    if can_read_cache {
+                        if let Some(cached_rootfs) = BuildCache::get(&step_cache_key) {
+                            if !opts.quiet {
+                                println!("--> Using cache");
+                                log_buf.push_str("--> Using cache\n");
+                            }
+                            prev_layer_rootfs = Some(current_rootfs.clone());
+                            current_rootfs = cached_rootfs;
+                            current_rootfs_is_shared = true;
+                            cache_key = step_cache_key.clone();
+                            cache_hit = true;
+                        }
+                    }
+                    if !cache_hit {
+                        ensure_owned_rootfs(
+                            &mut current_rootfs,
+                            &mut current_rootfs_is_shared,
+                            temp_dir.path(),
+                            step_count,
+                        )?;
+                        ensure_workdir_exists(
+                            &current_rootfs,
+                            current_config.working_dir.as_deref(),
+                        );
+                        let target = if dest_expanded.starts_with('/') {
+                            current_rootfs.join(dest_expanded.trim_start_matches('/'))
+                        } else {
+                            let cur = current_config
+                                .working_dir
+                                .clone()
+                                .unwrap_or_else(|| "/".to_string());
+                            current_rootfs
+                                .join(cur.trim_start_matches('/'))
+                                .join(&dest_expanded)
+                        };
+                        let dest_is_dir = dest_expanded.ends_with('/') || files.len() > 1;
+                        let mut written: Vec<PathBuf> = Vec::new();
+                        for (name, content, expand) in files {
+                            let out_path = if dest_is_dir {
+                                fs::create_dir_all(&target)?;
+                                target.join(name)
+                            } else {
+                                if let Some(parent) = target.parent() {
+                                    fs::create_dir_all(parent)?;
+                                }
+                                target.clone()
+                            };
+                            let text = if *expand {
+                                expand_build_vars(content, &arg_vars, &current_config.env)
+                            } else {
+                                content.clone()
+                            };
+                            fs::write(&out_path, text)?;
+                            written.push(out_path);
+                        }
+                        if let Some(ids) = chown_ids {
+                            for path in &written {
+                                if let Ok(rel) = path.strip_prefix(&current_rootfs) {
+                                    chown_map.insert(rel.to_string_lossy().to_string(), ids);
+                                }
+                            }
+                        }
+                        if chmod_mode.is_some() {
+                            apply_copy_ownership(
+                                &current_rootfs,
+                                &written,
+                                None,
+                                chmod_mode,
+                                &mut chown_map,
+                            );
+                        }
+                        if can_write_cache {
+                            let _ = BuildCache::put(&step_cache_key, &current_rootfs);
+                        }
+                        cache_key = step_cache_key;
+                    }
+                }
                 Instruction::Run(cmd) => {
                     added_layer_count += 1;
                     let mut run_mount_flags = Vec::new();
@@ -1203,6 +1326,34 @@ impl ImageBuilder {
                             break;
                         }
                     }
+                    let mut step_network: Option<String> = None;
+                    while let Some(rest) = effective_cmd_slice.strip_prefix("--network=") {
+                        if let Some((value, after)) = rest.split_once(char::is_whitespace) {
+                            step_network = Some(value.to_string());
+                            effective_cmd_slice = after.trim_start();
+                        } else {
+                            break;
+                        }
+                    }
+                    if let Some(net) = &step_network {
+                        if !matches!(
+                            net.as_str(),
+                            "none"
+                                | "host"
+                                | "default"
+                                | "bridge"
+                                | "private"
+                                | "usernet"
+                                | "slirp4netns"
+                                | "pasta"
+                        ) && !net.starts_with("pasta:")
+                            && !net.starts_with("container:")
+                            && crate::network::NetworkStore::new().find(net).is_none()
+                        {
+                            return Err(anyhow!("RUN --network={} : network not found", net));
+                        }
+                    }
+                    let effective_network = step_network.clone().or_else(|| build_network.clone());
                     let effective_cmd = effective_cmd_slice.to_string();
                     let has_cache_mount = run_mount_flags.iter().any(|m| m.contains("type=cache"));
 
@@ -1216,6 +1367,10 @@ impl ImageBuilder {
                     let mut hasher = Sha256::new();
                     hasher.update(cache_key.as_bytes());
                     hasher.update(cmd.as_bytes());
+                    if let Some(net) = &effective_network {
+                        hasher.update(b"network=");
+                        hasher.update(net.as_bytes());
+                    }
                     if let Some(ul_s) = &ulimits_raw {
                         hasher.update(ul_s.as_bytes());
                     }
@@ -1427,6 +1582,11 @@ impl ImageBuilder {
                             spec.annotations
                                 .get_or_insert_with(HashMap::new)
                                 .insert("boxr.userns".to_string(), u_ns.clone());
+                        }
+                        if let Some(net) = &effective_network {
+                            spec.annotations
+                                .get_or_insert_with(HashMap::new)
+                                .insert("boxr.network".to_string(), net.clone());
                         }
                         spec.save_to_bundle(&step_bundle)?;
 
@@ -1693,7 +1853,10 @@ impl ImageBuilder {
                 post_from_count += 1;
                 let is_layer_inst = matches!(
                     inst,
-                    Instruction::Run(_) | Instruction::Copy { .. } | Instruction::Add { .. }
+                    Instruction::Run(_)
+                        | Instruction::Copy { .. }
+                        | Instruction::CopyHeredoc { .. }
+                        | Instruction::Add { .. }
                 );
                 if is_layer_inst {
                     has_layer_ops = true;
@@ -2204,6 +2367,13 @@ fn format_instruction_for_log(
                 flags.push_str(&format!(" --chmod={}", spec));
             }
             format!("COPY{} {} {}", flags, src.join(" "), dest)
+        }
+        Instruction::CopyHeredoc { files, dest, .. } => {
+            let markers: Vec<String> = files
+                .iter()
+                .map(|(name, _, _)| format!("<<{}", name))
+                .collect();
+            format!("COPY {} {}", markers.join(" "), dest)
         }
         Instruction::Add {
             chown,

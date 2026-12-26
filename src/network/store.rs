@@ -588,6 +588,26 @@ impl NetworkStore {
         ipam_driver: Option<&str>,
     ) -> Result<NetworkRecord> {
         let name_trimmed = name.trim();
+        // Only drivers boxr can actually realize may be recorded; storing
+        // an unknown driver silently created a plain bridge network under
+        // a false name (issue #557).
+        if !matches!(driver, "bridge" | "macvlan" | "ipvlan") {
+            return Err(anyhow!(
+                "unsupported network driver {:?}: valid drivers are bridge, macvlan, ipvlan",
+                driver
+            ));
+        }
+        if let Some(ipam) = ipam_driver.filter(|d| !d.trim().is_empty()) {
+            if !matches!(
+                ipam.trim().to_ascii_lowercase().as_str(),
+                "default" | "host-local" | "dhcp" | "none"
+            ) {
+                return Err(anyhow!(
+                    "unsupported ipam driver {:?}: valid drivers are default, host-local, dhcp, none",
+                    ipam
+                ));
+            }
+        }
         let reserved = [
             "none",
             "host",

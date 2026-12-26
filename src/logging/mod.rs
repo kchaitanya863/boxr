@@ -9,9 +9,51 @@ pub fn is_file_log_driver(driver: Option<&str>) -> bool {
     matches!(driver, Some("k8s-file") | Some("json-file"))
 }
 
+fn log_rotation_limits(path: &Path) -> Option<(u64, u32)> {
+    let sidecar = format!("{}.rotation.json", path.display());
+    let raw = fs::read_to_string(sidecar).ok()?;
+    let val: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    let max_size = val.get("max_size_bytes")?.as_u64()?;
+    let max_file = val.get("max_file").and_then(|v| v.as_u64()).unwrap_or(1) as u32;
+    if max_size == 0 {
+        return None;
+    }
+    Some((max_size, max_file.max(1)))
+}
+
+fn rotated_log_path(path: &Path, index: u32) -> PathBuf {
+    PathBuf::from(format!("{}.{}", path.display(), index))
+}
+
+/// Rotate `path` keeping at most `max_file` files in total (the current
+/// file plus numbered backups), matching Docker json-file semantics.
+fn rotate_log_file(path: &Path, max_file: u32) {
+    if max_file <= 1 {
+        let _ = fs::remove_file(path);
+        return;
+    }
+    let oldest = rotated_log_path(path, max_file - 1);
+    let _ = fs::remove_file(&oldest);
+    for index in (1..max_file - 1).rev() {
+        let _ = fs::rename(
+            rotated_log_path(path, index),
+            rotated_log_path(path, index + 1),
+        );
+    }
+    let _ = fs::rename(path, rotated_log_path(path, 1));
+}
+
 pub fn append_k8s_log_chunk(path: &Path, stream: &str, data: &[u8]) -> Result<()> {
     if data.is_empty() {
         return Ok(());
+    }
+    if let Some((max_size, max_file)) = log_rotation_limits(path) {
+        let current = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+        // Record framing adds a timestamp header; approximate with the
+        // payload plus a generous header allowance.
+        if current > 0 && current + data.len() as u64 + 64 > max_size {
+            rotate_log_file(path, max_file);
+        }
     }
     let mut file = OpenOptions::new().create(true).append(true).open(path)?;
     let ts = chrono::Local::now()
@@ -329,11 +371,24 @@ fn looks_like_k8s_record_start(line: &[u8]) -> bool {
 }
 
 pub fn read_k8s_log_entries(path: &Path) -> Result<Vec<K8sLogEntry>> {
-    let bytes = match fs::read(path) {
-        Ok(b) => b,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(e) => return Err(e.into()),
-    };
+    // Include rotated backups oldest first so `logs` shows everything
+    // rotation retained, not only the current file (issue #559).
+    let mut files: Vec<PathBuf> = Vec::new();
+    for index in (1..=100u32).rev() {
+        let rotated = rotated_log_path(path, index);
+        if rotated.exists() {
+            files.push(rotated);
+        }
+    }
+    files.push(path.to_path_buf());
+    let mut bytes = Vec::new();
+    for file in &files {
+        match fs::read(file) {
+            Ok(b) => bytes.extend_from_slice(&b),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
     let mut entries = Vec::new();
     let mut current: Vec<u8> = Vec::new();
     for line in bytes.split(|b| *b == b'\n') {
@@ -787,6 +842,42 @@ mod tests {
         std::fs::write(&path, content).unwrap();
         let out = read_log_output(&path, None, None, Some(2)).unwrap();
         assert_eq!(out, "podman2\r\npodman3\r");
+    }
+
+    #[test]
+    fn test_log_rotation_max_size_and_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test-ctr.log");
+        fs::write(
+            format!("{}.rotation.json", path.display()),
+            r#"{"max_size_bytes": 300, "max_file": 2}"#,
+        )
+        .unwrap();
+        for i in 0..30 {
+            append_k8s_log_chunk(
+                &path,
+                "stdout",
+                format!("line-{i:02}-aaaaaaaaaaaaaaaaaaaa\n").as_bytes(),
+            )
+            .unwrap();
+        }
+        let current = fs::metadata(&path).unwrap().len();
+        assert!(
+            current <= 400,
+            "current log {current} exceeds rotation bound"
+        );
+        assert!(rotated_log_path(&path, 1).exists(), "backup file retained");
+        assert!(
+            !rotated_log_path(&path, 2).exists(),
+            "max_file=2 keeps one backup"
+        );
+        let entries = read_k8s_log_entries(&path).unwrap();
+        let lines = reconstruct_k8s_lines(&entries);
+        assert!(lines.len() < 30, "old lines rotated away: {}", lines.len());
+        assert!(
+            String::from_utf8_lossy(lines.last().unwrap()).contains("line-29"),
+            "newest line retained"
+        );
     }
 
     #[test]

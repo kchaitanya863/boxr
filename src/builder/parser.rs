@@ -23,6 +23,13 @@ pub enum Instruction {
         src: Vec<String>,
         dest: String,
     },
+    /// COPY <<EOF /dest heredoc: (name, content, expand_vars) per file.
+    CopyHeredoc {
+        chown: Option<String>,
+        chmod: Option<String>,
+        files: Vec<(String, String, bool)>,
+        dest: String,
+    },
     Workdir(String),
     Env {
         key: String,
@@ -60,8 +67,12 @@ impl DockerfileParser {
     pub fn parse_str(content: &str) -> Result<Vec<Instruction>> {
         let mut instructions = Vec::new();
         let mut current_line = String::new();
+        let raw_lines: Vec<&str> = content.lines().collect();
+        let mut index = 0;
 
-        for raw_line in content.lines() {
+        while index < raw_lines.len() {
+            let raw_line = raw_lines[index];
+            index += 1;
             let line = raw_line.trim();
             if line.is_empty() || line.starts_with('#') {
                 continue;
@@ -75,15 +86,107 @@ impl DockerfileParser {
                 current_line.push_str(line);
             }
 
-            let full_line = current_line.trim();
-            if !full_line.is_empty() {
-                let insts = Self::parse_line(full_line)?;
-                instructions.extend(insts);
-            }
+            let full_line = current_line.trim().to_string();
             current_line.clear();
+            if full_line.is_empty() {
+                continue;
+            }
+            // Heredocs (issue #560): COPY/RUN <<EOF consume raw body lines
+            // until each delimiter, in order. Bodies are not instructions.
+            let heredocs = detect_heredocs(&full_line);
+            if heredocs.is_empty() {
+                instructions.extend(Self::parse_line(&full_line)?);
+                continue;
+            }
+            let mut bodies: Vec<(String, String, bool)> = Vec::new();
+            for spec in &heredocs {
+                let mut body = String::new();
+                let mut terminated = false;
+                while index < raw_lines.len() {
+                    let body_line = raw_lines[index];
+                    index += 1;
+                    let candidate = if spec.strip_tabs {
+                        body_line.trim_start_matches('\t')
+                    } else {
+                        body_line
+                    };
+                    if candidate.trim_end() == spec.delimiter {
+                        terminated = true;
+                        break;
+                    }
+                    if spec.strip_tabs {
+                        body.push_str(body_line.trim_start_matches('\t'));
+                    } else {
+                        body.push_str(body_line);
+                    }
+                    body.push('\n');
+                }
+                if !terminated {
+                    return Err(anyhow!(
+                        "unterminated heredoc: delimiter {} not found",
+                        spec.delimiter
+                    ));
+                }
+                bodies.push((spec.delimiter.clone(), body, !spec.quoted));
+            }
+            instructions.extend(Self::parse_heredoc_line(&full_line, bodies)?);
         }
 
         Ok(instructions)
+    }
+
+    fn parse_heredoc_line(
+        line: &str,
+        bodies: Vec<(String, String, bool)>,
+    ) -> Result<Vec<Instruction>> {
+        let trimmed = line.trim();
+        let (keyword, rest) = match trimmed.split_once(char::is_whitespace) {
+            Some((k, r)) => (k.to_uppercase(), r.trim()),
+            None => (trimmed.to_uppercase(), ""),
+        };
+        match keyword.as_str() {
+            "RUN" => {
+                // Keep leading --mount flags, replace the heredoc marker
+                // with the script body for the shell to execute.
+                let mut prefix = String::new();
+                let mut remainder = rest;
+                while let Some(after) = remainder.strip_prefix("--mount=") {
+                    match after.split_once(char::is_whitespace) {
+                        Some((flag, tail)) => {
+                            prefix.push_str(&format!("--mount={} ", flag));
+                            remainder = tail.trim_start();
+                        }
+                        None => break,
+                    }
+                }
+                let script = bodies
+                    .into_iter()
+                    .map(|(_, body, _)| body)
+                    .collect::<Vec<_>>()
+                    .join("");
+                Ok(vec![Instruction::Run(format!("{}{}", prefix, script))])
+            }
+            "COPY" => {
+                let flags = parse_copy_flags(rest, true)?;
+                let parts: Vec<String> = parse_array_or_words(&flags.remainder)
+                    .into_iter()
+                    .filter(|p| !is_heredoc_marker(p))
+                    .collect();
+                if parts.len() != 1 {
+                    return Err(anyhow!("COPY heredoc requires exactly one destination"));
+                }
+                Ok(vec![Instruction::CopyHeredoc {
+                    chown: flags.chown,
+                    chmod: flags.chmod,
+                    files: bodies,
+                    dest: parts[0].clone(),
+                }])
+            }
+            other => Err(anyhow!(
+                "heredocs are only supported for COPY and RUN, not {}",
+                other
+            )),
+        }
     }
 
     fn parse_line(line: &str) -> Result<Vec<Instruction>> {
@@ -327,6 +430,62 @@ impl DockerfileParser {
     }
 }
 
+struct HeredocSpec {
+    delimiter: String,
+    strip_tabs: bool,
+    quoted: bool,
+}
+
+fn is_heredoc_marker(token: &str) -> bool {
+    parse_heredoc_marker(token).is_some()
+}
+
+fn parse_heredoc_marker(token: &str) -> Option<HeredocSpec> {
+    let rest = token.strip_prefix("<<")?;
+    let (strip_tabs, rest) = match rest.strip_prefix('-') {
+        Some(r) => (true, r),
+        None => (false, rest),
+    };
+    let (quoted, name) = if rest.len() >= 2
+        && ((rest.starts_with('\'') && rest.ends_with('\''))
+            || (rest.starts_with('"') && rest.ends_with('"')))
+    {
+        (true, &rest[1..rest.len() - 1])
+    } else {
+        (false, rest)
+    };
+    if name.is_empty()
+        || !name
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+    {
+        return None;
+    }
+    Some(HeredocSpec {
+        delimiter: name.to_string(),
+        strip_tabs,
+        quoted,
+    })
+}
+
+fn detect_heredocs(line: &str) -> Vec<HeredocSpec> {
+    let trimmed = line.trim();
+    let keyword = trimmed
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .to_ascii_uppercase();
+    if keyword != "COPY" && keyword != "RUN" {
+        return Vec::new();
+    }
+    trimmed
+        .split_whitespace()
+        .filter_map(parse_heredoc_marker)
+        .collect()
+}
+
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct CopyFlags {
     pub from_stage: Option<String>,
@@ -529,5 +688,49 @@ mod copy_flag_tests {
         let err =
             DockerfileParser::parse_str("FROM alpine\nCOPY --chown f.txt /f.txt\n").unwrap_err();
         assert!(err.to_string().contains("--chown"), "{err}");
+    }
+
+    #[test]
+    fn heredoc_copy_and_run_parse() {
+        let insts = DockerfileParser::parse_str(
+            "FROM alpine:latest\nCOPY <<EOF /hello.txt\nhello-heredoc\nEOF\nRUN <<SCRIPT\necho hi > /hi.txt\nSCRIPT\nCMD [\"cat\",\"/hello.txt\"]\n",
+        )
+        .unwrap();
+        assert!(matches!(
+            &insts[1],
+            Instruction::CopyHeredoc { files, dest, .. }
+                if dest == "/hello.txt" && files[0].1 == "hello-heredoc\n"
+        ));
+        assert!(matches!(
+            &insts[2],
+            Instruction::Run(cmd) if cmd.contains("echo hi > /hi.txt")
+        ));
+    }
+
+    #[test]
+    fn heredoc_multiple_quoted_and_strip_tabs() {
+        let insts = DockerfileParser::parse_str(
+            "FROM alpine:latest\nCOPY <<-'EOF1' <<EOF2 /dir/\n\tfirst\nEOF1\nsecond $VAR\nEOF2\n",
+        )
+        .unwrap();
+        match &insts[1] {
+            Instruction::CopyHeredoc { files, dest, .. } => {
+                assert_eq!(dest, "/dir/");
+                assert_eq!(files.len(), 2);
+                assert_eq!(files[0].1, "first\n");
+                assert!(!files[0].2, "quoted delimiter disables expansion");
+                assert!(files[1].2);
+            }
+            other => panic!("expected CopyHeredoc, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn heredoc_unterminated_errors() {
+        let err = DockerfileParser::parse_str(
+            "FROM alpine:latest\nCOPY <<EOF /hello.txt\nnever closed\n",
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("unterminated heredoc"), "{err}");
     }
 }
