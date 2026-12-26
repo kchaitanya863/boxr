@@ -81,6 +81,43 @@ impl ImageRecord {
     }
 }
 
+/// Collapse duplicate rows for image listing.
+///
+/// The same untagged image could be stored twice, once with an empty
+/// registry (added by the builder as an intermediate) and once with
+/// registry `localhost` (the displaced tag pushed back as untagged on
+/// rebuild), so `boxr images` printed two identical `<none>` rows.
+/// Untagged rows are deduped by image ID regardless of registry. Tagged
+/// rows are deduped only when repository, tag, and ID all match, so two
+/// tags of one image (latest and v2) both still list. The read-only
+/// flag is part of the key so an additional image store row is not
+/// hidden by a primary store row.
+pub fn dedupe_image_rows(rows: Vec<(ImageRecord, bool)>) -> Vec<(ImageRecord, bool)> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::with_capacity(rows.len());
+    for (img, read_only) in rows {
+        let key = if img.reference == "<none>" && img.tag == "<none>" {
+            (
+                read_only,
+                img.full_hex_id(),
+                "<none>".to_string(),
+                "<none>".to_string(),
+            )
+        } else {
+            (
+                read_only,
+                img.full_hex_id(),
+                img.display_reference(),
+                img.tag.clone(),
+            )
+        };
+        if seen.insert(key) {
+            out.push((img, read_only));
+        }
+    }
+    out
+}
+
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct ImageStoreData {
     images: Vec<ImageRecord>,
@@ -600,7 +637,15 @@ impl ImageStore {
                         .images
                         .iter()
                         .any(|i| i.id == old.id && i.reference != "<none>");
-                    if !still_named {
+                    // The builder may already have stored this image as
+                    // untagged (with an empty registry). Pushing the
+                    // displaced tag back as a second untagged record is
+                    // what made `boxr images` print duplicate rows.
+                    let already_untagged = data
+                        .images
+                        .iter()
+                        .any(|i| i.id == old.id && i.reference == "<none>");
+                    if !still_named && !already_untagged {
                         record_untagged_image_history(&self.index_file, &old);
                         old.reference = "<none>".to_string();
                         old.tag = "<none>".to_string();
@@ -1539,5 +1584,141 @@ mod tests {
         // A digest on only one side is never equivalent to a tag.
         assert!(!refs_equivalent("alpine@sha256:aaa", "alpine:latest"));
         assert!(!refs_equivalent("alpine:latest", "alpine@sha256:aaa"));
+    }
+
+    fn record_with_id(id: &str, reference: &str, tag: &str, registry: &str) -> ImageRecord {
+        let mut rec = test_record(reference, tag, registry);
+        rec.id = id.to_string();
+        rec.manifest_digest = format!("sha256:{}", id);
+        rec.config_digest = format!("sha256:{}", id);
+        rec
+    }
+
+    #[test]
+    fn dedupe_image_rows_collapses_duplicate_untagged() {
+        // The exact duplicate pair from the bug report: same untagged
+        // image stored with an empty registry and with localhost.
+        let rows = vec![
+            (
+                record_with_id("ffcbbb737dd0", "<none>", "<none>", ""),
+                false,
+            ),
+            (
+                record_with_id("ffcbbb737dd0", "<none>", "<none>", "localhost"),
+                false,
+            ),
+            (
+                record_with_id("c77a0489e30e", "cachetest", "latest", "localhost"),
+                false,
+            ),
+            (
+                record_with_id("c77a0489e30e", "cachetest", "v2", "localhost"),
+                false,
+            ),
+        ];
+        let deduped = dedupe_image_rows(rows);
+        assert_eq!(deduped.len(), 3);
+        assert_eq!(
+            deduped
+                .iter()
+                .filter(|(img, _)| img.reference == "<none>")
+                .count(),
+            1
+        );
+        // Two tags of one image both list.
+        assert_eq!(
+            deduped
+                .iter()
+                .filter(|(img, _)| img.reference == "cachetest")
+                .count(),
+            2
+        );
+    }
+
+    #[test]
+    fn dedupe_image_rows_keeps_readonly_store_rows() {
+        let rows = vec![
+            (
+                record_with_id("ffcbbb737dd0", "<none>", "<none>", ""),
+                false,
+            ),
+            (record_with_id("ffcbbb737dd0", "<none>", "<none>", ""), true),
+            (
+                record_with_id("aaaaaaaaaaaa", "<none>", "<none>", ""),
+                false,
+            ),
+        ];
+        assert_eq!(dedupe_image_rows(rows).len(), 3);
+    }
+
+    #[test]
+    fn displaced_tag_does_not_duplicate_existing_untagged() {
+        // Build v1 as cachetest:latest, store it untagged as the builder
+        // does, then rebuild latest with a new image. The displaced v1
+        // must appear once as untagged, not twice.
+        let temp = tempdir().unwrap();
+        let store = ImageStore {
+            index_file: temp.path().join("images.json"),
+        };
+        store
+            .add(record_with_id(
+                "ffcbbb737dd0",
+                "cachetest",
+                "latest",
+                "localhost",
+            ))
+            .unwrap();
+        store
+            .add(record_with_id("ffcbbb737dd0", "<none>", "<none>", ""))
+            .unwrap();
+        store
+            .add(record_with_id(
+                "c77a0489e30e",
+                "cachetest",
+                "latest",
+                "localhost",
+            ))
+            .unwrap();
+
+        let images = store.list();
+        let untagged: Vec<_> = images
+            .iter()
+            .filter(|img| img.reference == "<none>" && img.id == "ffcbbb737dd0")
+            .collect();
+        assert_eq!(untagged.len(), 1, "images: {:?}", images);
+        assert_eq!(images.len(), 2);
+    }
+
+    #[test]
+    fn displaced_tag_becomes_untagged_when_no_untagged_record() {
+        let temp = tempdir().unwrap();
+        let store = ImageStore {
+            index_file: temp.path().join("images.json"),
+        };
+        store
+            .add(record_with_id(
+                "ffcbbb737dd0",
+                "cachetest",
+                "latest",
+                "localhost",
+            ))
+            .unwrap();
+        store
+            .add(record_with_id(
+                "c77a0489e30e",
+                "cachetest",
+                "latest",
+                "localhost",
+            ))
+            .unwrap();
+        let images = store.list();
+        assert_eq!(images.len(), 2);
+        assert_eq!(
+            images
+                .iter()
+                .filter(|img| img.reference == "<none>" && img.id == "ffcbbb737dd0")
+                .count(),
+            1
+        );
     }
 }

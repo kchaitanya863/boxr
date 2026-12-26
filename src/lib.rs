@@ -16657,6 +16657,10 @@ pub fn list_images(args: cli::ImagesArgs) -> Result<()> {
         });
     }
 
+    // Existing stores can hold the same untagged image twice (empty
+    // registry and localhost); list it once.
+    let mut filtered = storage::image_store::dedupe_image_rows(filtered);
+
     let effective_created_dt = |img: &ImageRecord| -> chrono::DateTime<chrono::Utc> {
         if let Some(created_str) = img.config.history.last().and_then(|h| h.created.as_deref()) {
             chrono::DateTime::parse_from_rfc3339(created_str)
@@ -20473,7 +20477,9 @@ pub fn tag_image(args: &cli::TagArgs) -> Result<()> {
             manifest_digest: src.manifest_digest.clone(),
             config_digest: src.config_digest.clone(),
             size_bytes: src.size_bytes,
-            created_at: Utc::now(),
+            // Tagging does not create a new image; keep the original
+            // created time so all tags of one ID agree.
+            created_at: src.created_at,
             rootfs_path: src.rootfs_path.clone(),
             config: src.config.clone(),
         };

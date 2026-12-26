@@ -2,13 +2,49 @@
 
 use anyhow::{Context, Result};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 mod strict;
 pub use strict::{HugePageLimit, StrictResourceUpdate, SwapLimit};
 
 fn cpu_shares_to_weight(shares: u64) -> u64 {
     1 + (shares.clamp(2, 262_144) - 2) * 9_999 / 262_142
+}
+
+/// The cgroup directory that actually carries the resource limit files
+/// for a process in `path`.
+///
+/// When systemd creates a delegated scope it moves the payload process
+/// into a `payload` subcgroup under the `.scope` unit. The scope itself
+/// holds memory.max, cpu.max, and friends; the payload child has no
+/// controller files at all because the scope subtree_control is empty.
+/// Applying limits to, or bind mounting, the payload directory therefore
+/// hides the limits even though the parent scope enforces them. Resolve
+/// payload back to its scope. Any other path is returned unchanged.
+pub fn effective_cgroup_dir(path: &Path) -> PathBuf {
+    if path.file_name().is_some_and(|n| n == "payload") {
+        if let Some(parent) = path.parent() {
+            if parent
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.ends_with(".scope"))
+            {
+                return parent.to_path_buf();
+            }
+        }
+    }
+    path.to_path_buf()
+}
+
+/// CPU quota as systemd's CPUQuotaPerSecUSec: microseconds of CPU time
+/// per one second of wall time. `--cpus=0.5` is quota 50000 over period
+/// 100000, which is 500000 per second.
+pub fn cpu_quota_per_sec_usec(quota_us: i64, period_us: u64) -> Option<u64> {
+    if quota_us <= 0 || period_us == 0 {
+        return None;
+    }
+    let per_sec = (quota_us as u128) * 1_000_000 / (period_us as u128);
+    u64::try_from(per_sec).ok().filter(|v| *v > 0)
 }
 
 #[derive(Debug, Clone, Default)]
@@ -87,6 +123,52 @@ impl ResourceLimits {
         let period: u64 = 100_000; // 100ms default period
         let quota = (cpus * period as f64) as i64;
         Ok((quota, period))
+    }
+
+    /// True when the user asked for a memory, CPU, or pids limit that
+    /// should be enforced by a cgroup. Used to warn instead of silently
+    /// ignoring a limit that could not be applied.
+    pub fn has_enforceable_limits(&self) -> bool {
+        self.memory_max_bytes.is_some_and(|m| m > 0)
+            || self.cpu_quota_us.is_some_and(|q| q > 0)
+            || self.pids_max.is_some_and(|p| p > 0)
+    }
+
+    /// Check that the requested limits are actually present in a cgroup
+    /// directory, by reading memory.max, cpu.max, and pids.max back.
+    /// Returns the names of the limits that are missing or wrong.
+    pub fn missing_limits_in(&self, dir: &Path) -> Vec<&'static str> {
+        let mut missing = Vec::new();
+        if let Some(mem) = self.memory_max_bytes.filter(|m| *m > 0) {
+            // The kernel rounds memory.max down to a page boundary.
+            let ok = fs::read_to_string(dir.join("memory.max")).is_ok_and(|v| {
+                v.trim()
+                    .parse::<i64>()
+                    .is_ok_and(|actual| actual <= mem && actual > mem - 4096)
+            });
+            if !ok {
+                missing.push("memory");
+            }
+        }
+        if let Some(quota) = self.cpu_quota_us.filter(|q| *q > 0) {
+            let period = self.cpu_period_us.unwrap_or(100_000);
+            let ok = fs::read_to_string(dir.join("cpu.max")).is_ok_and(|v| {
+                let mut fields = v.split_whitespace();
+                fields.next().and_then(|f| f.parse::<i64>().ok()) == Some(quota)
+                    && fields.next().and_then(|f| f.parse::<u64>().ok()) == Some(period)
+            });
+            if !ok {
+                missing.push("cpu");
+            }
+        }
+        if let Some(pids) = self.pids_max.filter(|p| *p > 0) {
+            let ok = fs::read_to_string(dir.join("pids.max"))
+                .is_ok_and(|v| v.trim().parse::<i64>() == Ok(pids));
+            if !ok {
+                missing.push("pids");
+            }
+        }
+        missing
     }
 }
 
@@ -491,6 +573,26 @@ impl CgroupV2Manager {
                             (1 + ((shares.saturating_sub(2)) * 9999) / 262142).clamp(1, 10000);
                         props.push(("CPUWeight".to_string(), "t".to_string(), weight.to_string()));
                     }
+                    // Without this the scope cpu.max stays "max" and
+                    // --cpus is silently not enforced on hosts where the
+                    // direct cgroup.procs write is not permitted.
+                    if let Some(quota) = lim.cpu_quota_us {
+                        let period = lim.cpu_period_us.unwrap_or(100_000);
+                        if let Some(per_sec) = cpu_quota_per_sec_usec(quota, period) {
+                            props.push((
+                                "CPUQuotaPerSecUSec".to_string(),
+                                "t".to_string(),
+                                per_sec.to_string(),
+                            ));
+                            if lim.cpu_period_us.is_some() {
+                                props.push((
+                                    "CPUQuotaPeriodUSec".to_string(),
+                                    "t".to_string(),
+                                    period.to_string(),
+                                ));
+                            }
+                        }
+                    }
                     if let Some(pids) = lim.pids_max.filter(|&p| p > 0) {
                         props.push(("TasksMax".to_string(), "t".to_string(), pids.to_string()));
                     }
@@ -534,8 +636,13 @@ impl CgroupV2Manager {
                         if let Some(rel) = cg_txt.lines().find_map(|l| l.strip_prefix("0::")) {
                             let rel_trimmed = rel.trim();
                             if rel_trimmed.contains("user@") || rel_trimmed.contains(&scope_name) {
-                                let cur_cg = PathBuf::from("/sys/fs/cgroup")
-                                    .join(rel_trimmed.trim_start_matches('/'));
+                                // The payload subcgroup of a delegated
+                                // scope has no limit files; apply to the
+                                // scope that carries them.
+                                let cur_cg = effective_cgroup_dir(
+                                    &PathBuf::from("/sys/fs/cgroup")
+                                        .join(rel_trimmed.trim_start_matches('/')),
+                                );
                                 if cur_cg.exists() {
                                     if let Some(lim) = limits {
                                         let tmp_mgr = Self {
@@ -570,6 +677,33 @@ impl CgroupV2Manager {
             }
         }
         let _ = fs::write(self.cgroup_path.join("tasks"), pid.to_string());
+        // Do not silently ignore a limit the user asked for. If the
+        // process cgroup does not carry the requested values, say so.
+        #[cfg(target_os = "linux")]
+        if let Some(lim) = limits.filter(|l| l.has_enforceable_limits()) {
+            let proc_cg = fs::read_to_string(format!("/proc/{pid}/cgroup"))
+                .ok()
+                .and_then(|txt| {
+                    txt.lines().find_map(|l| l.strip_prefix("0::")).map(|rel| {
+                        effective_cgroup_dir(
+                            &PathBuf::from("/sys/fs/cgroup")
+                                .join(rel.trim().trim_start_matches('/')),
+                        )
+                    })
+                });
+            let missing = match &proc_cg {
+                Some(dir) => lim.missing_limits_in(dir),
+                None => lim.missing_limits_in(&self.cgroup_path),
+            };
+            if !missing.is_empty() {
+                eprintln!(
+                    "Warning: could not apply {} resource limit(s) for this container; \
+                     the cgroup for the container process does not carry them. \
+                     This usually means the host cgroup hierarchy is not delegated to your user.",
+                    missing.join(", ")
+                );
+            }
+        }
         Ok(())
     }
 
@@ -672,5 +806,94 @@ mod tests {
         let (quota, period) = ResourceLimits::parse_cpus("0.5").unwrap();
         assert_eq!(period, 100_000);
         assert_eq!(quota, 50_000);
+    }
+
+    #[test]
+    fn effective_cgroup_dir_resolves_scope_payload() {
+        let payload = Path::new(
+            "/sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service/app.slice/boxr-cg-1-2.scope/payload",
+        );
+        assert_eq!(
+            effective_cgroup_dir(payload),
+            PathBuf::from(
+                "/sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service/app.slice/boxr-cg-1-2.scope"
+            )
+        );
+    }
+
+    #[test]
+    fn effective_cgroup_dir_leaves_other_paths_alone() {
+        for path in [
+            "/sys/fs/cgroup",
+            "/sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service/boxr/abc123",
+            "/sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service/app.slice/boxr-cg-1-2.scope",
+            // A payload directory that is not under a scope is not ours
+            // to reinterpret.
+            "/sys/fs/cgroup/boxr/abc123/payload",
+        ] {
+            assert_eq!(effective_cgroup_dir(Path::new(path)), PathBuf::from(path));
+        }
+    }
+
+    #[test]
+    fn cpu_quota_per_sec_usec_converts_quota_and_period() {
+        // --cpus=0.5
+        assert_eq!(cpu_quota_per_sec_usec(50_000, 100_000), Some(500_000));
+        // --cpus=2
+        assert_eq!(cpu_quota_per_sec_usec(200_000, 100_000), Some(2_000_000));
+        // Same ratio with a shorter period.
+        assert_eq!(cpu_quota_per_sec_usec(25_000, 50_000), Some(500_000));
+        assert_eq!(cpu_quota_per_sec_usec(0, 100_000), None);
+        assert_eq!(cpu_quota_per_sec_usec(-1, 100_000), None);
+        assert_eq!(cpu_quota_per_sec_usec(50_000, 0), None);
+    }
+
+    #[test]
+    fn missing_limits_in_reads_back_cgroup_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let limits = ResourceLimits {
+            memory_max_bytes: Some(64 * 1024 * 1024),
+            cpu_quota_us: Some(50_000),
+            cpu_period_us: Some(100_000),
+            pids_max: Some(128),
+            ..Default::default()
+        };
+        assert!(limits.has_enforceable_limits());
+        // Nothing written yet: every limit is missing. This is the
+        // payload directory case from the bug report.
+        assert_eq!(
+            limits.missing_limits_in(dir.path()),
+            vec!["memory", "cpu", "pids"]
+        );
+
+        fs::write(dir.path().join("memory.max"), "67108864\n").unwrap();
+        fs::write(dir.path().join("cpu.max"), "50000 100000\n").unwrap();
+        fs::write(dir.path().join("pids.max"), "128\n").unwrap();
+        assert!(limits.missing_limits_in(dir.path()).is_empty());
+
+        // cpu.max left at max means --cpus was not enforced.
+        fs::write(dir.path().join("cpu.max"), "max 100000\n").unwrap();
+        assert_eq!(limits.missing_limits_in(dir.path()), vec!["cpu"]);
+    }
+
+    #[test]
+    fn missing_limits_in_accepts_page_rounded_memory() {
+        let dir = tempfile::tempdir().unwrap();
+        let limits = ResourceLimits {
+            memory_max_bytes: Some(1_000_000),
+            ..Default::default()
+        };
+        fs::write(dir.path().join("memory.max"), "999424\n").unwrap();
+        assert!(limits.missing_limits_in(dir.path()).is_empty());
+        fs::write(dir.path().join("memory.max"), "max\n").unwrap();
+        assert_eq!(limits.missing_limits_in(dir.path()), vec!["memory"]);
+    }
+
+    #[test]
+    fn no_limits_means_nothing_to_enforce() {
+        let limits = ResourceLimits::default();
+        assert!(!limits.has_enforceable_limits());
+        let dir = tempfile::tempdir().unwrap();
+        assert!(limits.missing_limits_in(dir.path()).is_empty());
     }
 }
