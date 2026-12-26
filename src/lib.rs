@@ -2426,6 +2426,16 @@ pub async fn run_cli(cli: Cli) -> Result<i32> {
     }
 }
 
+/// Resolve the special `--add-host` value `host-gateway` to the gateway
+/// address; any other value is passed through unchanged.
+fn resolve_add_host_ip<'a>(ip: &'a str, host_gateway_ip: &'a str) -> &'a str {
+    if ip.eq_ignore_ascii_case("host-gateway") {
+        host_gateway_ip
+    } else {
+        ip
+    }
+}
+
 fn validate_bundle_host_gateway(bundle_path: &Path) -> Result<()> {
     let hosts_file = bundle_path.join("hosts.json");
     if let Ok(raw) = fs::read_to_string(&hosts_file) {
@@ -11737,6 +11747,15 @@ pub fn attach_container(args: &cli::AttachArgs) -> Result<()> {
     Ok(())
 }
 
+/// Error message when `kill` targets a container that cannot receive a
+/// signal because it is not running (Docker and Podman both fail here).
+fn kill_not_running_error(status: &ContainerStatus, target: &str) -> Option<String> {
+    match status {
+        ContainerStatus::Running | ContainerStatus::Paused => None,
+        _ => Some(format!("container {} is not running", target)),
+    }
+}
+
 pub fn kill_container(args: &cli::KillArgs) -> Result<()> {
     if !args.cidfile.is_empty() && (args.all || args.latest) {
         cli::usage_errors::exit_usage_error(
@@ -11819,6 +11838,9 @@ pub fn kill_container(args: &cli::KillArgs) -> Result<()> {
         let Some(cont) = list.into_iter().next() else {
             cli::usage_errors::exit_usage_error("no containers to kill");
         };
+        if let Some(msg) = kill_not_running_error(&cont.status, &cont.id) {
+            cli::usage_errors::exit_usage_error(msg);
+        }
         let bundle_path = PathBuf::from(&cont.bundle_path);
         let _ = fs::write(bundle_path.join("stopped_by_user"), "1");
         let _ = fs::write(bundle_path.join("manual_stop"), "1");
@@ -11844,6 +11866,9 @@ pub fn kill_container(args: &cli::KillArgs) -> Result<()> {
                 target
             ));
         };
+        if let Some(msg) = kill_not_running_error(&cont.status, target) {
+            cli::usage_errors::exit_usage_error(msg);
+        }
 
         let bundle_path = PathBuf::from(&cont.bundle_path);
         let _ = fs::write(bundle_path.join("stopped_by_user"), "1");
@@ -12332,6 +12357,26 @@ fn write_prebuilt_resolv_and_hosts(
             }
         }
     }
+    // Address that the special add-host value "host-gateway" resolves to:
+    // the bridge gateway on a custom network, otherwise the same address
+    // used for host.containers.internal below.
+    let host_gateway_ip = if let Some(net_rec) = &custom_bridge_net {
+        if net_rec.gateway.is_empty() {
+            "169.254.1.2".to_string()
+        } else {
+            net_rec.gateway.clone()
+        }
+    } else if let Some(cfg_ip) = containers_conf_toml_value("host_containers_internal_ip") {
+        cfg_ip
+            .trim()
+            .trim_matches('"')
+            .trim_matches('\'')
+            .to_string()
+    } else if net_mode == network::pasta::NetworkMode::Host {
+        "127.0.0.1".to_string()
+    } else {
+        "169.254.1.2".to_string()
+    };
     for entry in &args.add_host {
         let clean = entry.trim().trim_matches('"');
         if let Some((host_part, ip_part)) = clean.split_once(':') {
@@ -12339,7 +12384,8 @@ fn write_prebuilt_resolv_and_hosts(
             for n in names.split_whitespace() {
                 known_names.insert(n.to_string());
             }
-            hosts_lines.push(format!("{}{}{}", ip_part.trim(), sep, names));
+            let resolved_ip = resolve_add_host_ip(ip_part.trim(), &host_gateway_ip);
+            hosts_lines.push(format!("{}{}{}", resolved_ip, sep, names));
         }
     }
     if base_hosts_raw.is_some() {
@@ -33151,6 +33197,34 @@ pub async fn handle_manifest(
 mod tests {
     use super::*;
     use crate::oci::image::ImageConfig;
+
+    #[test]
+    fn kill_rejects_non_running_containers() {
+        assert!(kill_not_running_error(&ContainerStatus::Running, "c").is_none());
+        assert!(kill_not_running_error(&ContainerStatus::Paused, "c").is_none());
+        for status in [
+            ContainerStatus::Created,
+            ContainerStatus::Initialized,
+            ContainerStatus::Exited(0),
+            ContainerStatus::Failed("boom".to_string()),
+        ] {
+            let msg = kill_not_running_error(&status, "c8k1").unwrap();
+            assert_eq!(msg, "container c8k1 is not running");
+        }
+    }
+
+    #[test]
+    fn add_host_host_gateway_resolves_to_gateway() {
+        assert_eq!(
+            resolve_add_host_ip("host-gateway", "169.254.1.2"),
+            "169.254.1.2"
+        );
+        assert_eq!(
+            resolve_add_host_ip("HOST-GATEWAY", "172.33.0.1"),
+            "172.33.0.1"
+        );
+        assert_eq!(resolve_add_host_ip("10.0.0.9", "169.254.1.2"), "10.0.0.9");
+    }
 
     fn test_image_record(tag: &str, manifest_digest: &str, rootfs_path: &str) -> ImageRecord {
         ImageRecord {

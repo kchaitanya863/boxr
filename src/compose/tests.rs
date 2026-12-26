@@ -627,3 +627,35 @@ fn test_service_config_hash_changes_with_environment() {
     );
     assert_eq!(existing_config_hash("/nonexistent-bundle"), None);
 }
+
+#[test]
+fn scoped_names_honor_top_level_name() {
+    let yaml = r#"
+services:
+  app:
+    image: alpine:latest
+    networks: [front]
+    volumes:
+      - data:/data
+networks:
+  front:
+    name: c8frontnet2
+  back:
+  default:
+    name: c8defaultnet
+volumes:
+  data:
+    name: c8datanamed2
+  cache:
+"#;
+    let project = ComposeProject::from_str(yaml, "c8proj").unwrap();
+    assert_eq!(project.scoped_network_name("front"), "c8frontnet2");
+    assert_eq!(project.scoped_network_name("back"), "c8proj_back");
+    assert_eq!(project.scoped_network_name("default"), "c8defaultnet");
+    assert_eq!(project.scoped_volume_name("data"), "c8datanamed2");
+    assert_eq!(project.scoped_volume_name("cache"), "c8proj_cache");
+    assert_eq!(
+        project.scoped_volume_name("undeclared"),
+        "c8proj_undeclared"
+    );
+}
