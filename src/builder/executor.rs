@@ -1746,6 +1746,14 @@ impl ImageBuilder {
             base_full_hex_id.unwrap_or_else(|| {
                 hex::encode(Sha256::digest(crate::storage::container_store::rand_id()))
             })
+        } else if opts.no_cache {
+            // A no-cache build reruns every step, so the result can differ
+            // from the cached image for the same instructions. Deriving the
+            // ID from the instructions alone would reuse the old image
+            // directory and silently discard the rebuilt rootfs. Hash the
+            // actual rootfs content instead: identical content keeps the
+            // same ID, different content gets a new one.
+            no_cache_image_id(&cache_key, &current_rootfs)
         } else if can_write_cache {
             hex::encode(Sha256::digest(
                 format!(
@@ -2530,6 +2538,16 @@ fn ensure_owned_rootfs(
     Ok(())
 }
 
+/// Final image ID for a `--no-cache` build, derived from the cache key and
+/// the built rootfs content so a rerun step that produced different files
+/// does not collide with the previously cached image.
+fn no_cache_image_id(cache_key: &str, rootfs: &Path) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(format!("final-nocache:{}:", cache_key).as_bytes());
+    hash_dir_contents(rootfs, &mut hasher);
+    hex::encode(hasher.finalize())
+}
+
 fn ensure_workdir_exists(rootfs: &Path, workdir: Option<&str>) {
     if let Some(wd) = workdir {
         let trimmed = wd.trim_start_matches('/');
@@ -2606,5 +2624,57 @@ mod copy_flag_helper_tests {
             let mode = fs::metadata(&file).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o600);
         }
+    }
+}
+
+#[cfg(test)]
+mod no_cache_tests {
+    use super::*;
+
+    fn rootfs_with(content: &str) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("stamp.txt"), content).unwrap();
+        dir
+    }
+
+    #[test]
+    fn no_cache_id_changes_when_rootfs_content_changes() {
+        let a = rootfs_with("1798193231\n");
+        let b = rootfs_with("1798193262\n");
+        assert_ne!(
+            no_cache_image_id("same-key", a.path()),
+            no_cache_image_id("same-key", b.path())
+        );
+    }
+
+    #[test]
+    fn no_cache_id_is_stable_for_identical_content() {
+        let a = rootfs_with("same\n");
+        let b = rootfs_with("same\n");
+        assert_eq!(
+            no_cache_image_id("same-key", a.path()),
+            no_cache_image_id("same-key", b.path())
+        );
+    }
+
+    #[test]
+    fn no_cache_id_depends_on_cache_key() {
+        let a = rootfs_with("same\n");
+        assert_ne!(
+            no_cache_image_id("key-one", a.path()),
+            no_cache_image_id("key-two", a.path())
+        );
+    }
+
+    #[test]
+    fn no_cache_id_sees_nested_files() {
+        let a = rootfs_with("same\n");
+        let b = rootfs_with("same\n");
+        fs::create_dir_all(b.path().join("etc")).unwrap();
+        fs::write(b.path().join("etc/extra"), "x").unwrap();
+        assert_ne!(
+            no_cache_image_id("same-key", a.path()),
+            no_cache_image_id("same-key", b.path())
+        );
     }
 }

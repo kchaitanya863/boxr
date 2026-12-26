@@ -506,7 +506,10 @@ pub async fn inspect_container(
         "Args": if c.command.len() > 1 { c.command[1..].to_vec() } else { vec![] },
         "State": {
             "Status": status_str,
-            "Running": matches!(c.status, ContainerStatus::Running),
+            "Running": matches!(
+                c.status,
+                ContainerStatus::Running | ContainerStatus::Paused
+            ),
             "Paused": matches!(c.status, ContainerStatus::Paused),
             "ExitCode": match c.status {
                 ContainerStatus::Exited(code) => code,

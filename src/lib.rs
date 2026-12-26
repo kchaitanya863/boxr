@@ -9054,7 +9054,8 @@ pub fn inspect_target(args: &cli::InspectArgs) -> Result<()> {
 
         if only_type.is_empty() || only_type == "all" || only_type == "container" {
             if let Some(c) = c_store.find(target) {
-                let is_running = matches!(c.status, ContainerStatus::Running);
+                let is_running =
+                    matches!(c.status, ContainerStatus::Running | ContainerStatus::Paused);
                 let status_label = if Path::new(&c.bundle_path).join("initialized.flag").exists() {
                     "initialized"
                 } else {
@@ -17181,7 +17182,9 @@ pub fn list_containers(args: PsArgs, command_name: &str) -> Result<()> {
             let matches_status = if show_non_running {
                 true
             } else {
-                matches!(c.status, ContainerStatus::Running)
+                // A paused container is still running, only frozen, so it
+                // belongs in the default ps listing like in Docker/Podman.
+                matches!(c.status, ContainerStatus::Running | ContainerStatus::Paused)
             };
             if !matches_status {
                 return false;
@@ -24098,7 +24101,7 @@ fn format_ps_status_column(c: &ContainerRecord) -> String {
         return "Storage".to_string();
     }
     match &c.status {
-        ContainerStatus::Running => {
+        ContainerStatus::Running | ContainerStatus::Paused => {
             let since = bundle_marker_time(&c.bundle_path, "started_at")
                 .filter(|t| *t >= c.created_at)
                 .unwrap_or(c.created_at);
@@ -24118,7 +24121,9 @@ fn format_ps_status_column(c: &ContainerRecord) -> String {
             let has_hc = c.health_status != health::HealthStatus::None
                 || bundle_path.join("health-supervisor.json").exists()
                 || annotations.contains_key("boxr.health_cmd");
-            if has_hc {
+            if matches!(c.status, ContainerStatus::Paused) {
+                format!("Up {} (Paused)", suffix)
+            } else if has_hc {
                 let log_dest = annotations
                     .get("boxr.health_log_destination")
                     .map(|s| s.as_str());
@@ -33077,6 +33082,52 @@ mod tests {
                 history: Vec::new(),
             },
         }
+    }
+
+    fn test_container_record(status: ContainerStatus) -> ContainerRecord {
+        ContainerRecord {
+            id: "aabbccddeeff".to_string(),
+            name: "paused-test".to_string(),
+            image: "alpine:latest".to_string(),
+            command: vec!["sleep".to_string(), "60".to_string()],
+            created_at: Utc::now(),
+            status,
+            bundle_path: "/tmp/boxr-nonexistent-bundle".to_string(),
+            restart_policy: health::RestartPolicy::No,
+            health_status: health::HealthStatus::None,
+            restart_count: 0,
+            ports: Vec::new(),
+            exposed_ports: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn paused_container_ps_status_shows_up_paused() {
+        let c = test_container_record(ContainerStatus::Paused);
+        let status = format_ps_status_column(&c);
+        assert!(status.starts_with("Up "), "got: {status}");
+        assert!(status.ends_with("(Paused)"), "got: {status}");
+    }
+
+    #[test]
+    fn running_container_ps_status_has_no_paused_suffix() {
+        let c = test_container_record(ContainerStatus::Running);
+        let status = format_ps_status_column(&c);
+        assert!(status.starts_with("Up "), "got: {status}");
+        assert!(!status.contains("Paused"), "got: {status}");
+    }
+
+    #[test]
+    fn paused_status_filter_matches_paused_not_exited() {
+        assert!(ps_status_filter_matches(&ContainerStatus::Paused, "paused"));
+        assert!(!ps_status_filter_matches(
+            &ContainerStatus::Paused,
+            "exited"
+        ));
+        assert!(ps_status_filter_matches(
+            &ContainerStatus::Running,
+            "running"
+        ));
     }
 
     // Issue #403: pull must recognize an already-present image as up to date

@@ -1159,7 +1159,7 @@ fn handle_inspect_container(ctx: &ApiContext, id: &str) -> Response {
     };
     let is_running = matches!(
         c.status,
-        ContainerStatus::Running | ContainerStatus::Stopping
+        ContainerStatus::Running | ContainerStatus::Paused | ContainerStatus::Stopping
     );
     let pid = if is_running || is_initialized {
         1234
