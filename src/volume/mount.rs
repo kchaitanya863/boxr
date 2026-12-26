@@ -244,6 +244,15 @@ fn expand_path_glob(pattern: &str) -> Vec<PathBuf> {
     current
 }
 
+/// Mount data for `--mount type=tmpfs`, honoring tmpfs-size and tmpfs-mode.
+pub fn tmpfs_mount_data_from_mount_options(size: Option<&str>, mode: Option<&str>) -> String {
+    let mut parts = vec![format!("mode={}", mode.unwrap_or("755"))];
+    if let Some(size) = size.map(str::trim).filter(|s| !s.is_empty()) {
+        parts.push(format!("size={}", size));
+    }
+    parts.join(",")
+}
+
 pub fn parse_mount_flag(
     m: &str,
     vol_store: &crate::volume::store::VolumeStore,
@@ -271,6 +280,8 @@ pub fn parse_mount_flag(
     let mut propagation: Option<String> = None;
     let mut volume_opts: HashMap<String, String> = HashMap::new();
     let mut devpts_opts: Vec<String> = Vec::new();
+    let mut tmpfs_size: Option<String> = None;
+    let mut tmpfs_mode: Option<String> = None;
 
     for kv in split_mount_csv(m_trim) {
         if let Some((k, v)) = kv.split_once('=') {
@@ -282,6 +293,8 @@ pub fn parse_mount_flag(
                 "uid" | "gid" | "mode" | "ptmxmode" | "newinstance" | "max" => {
                     devpts_opts.push(format!("{}={}", k.trim(), v.trim()));
                 }
+                "tmpfs-size" => tmpfs_size = Some(v.trim().to_string()),
+                "tmpfs-mode" => tmpfs_mode = Some(v.trim().to_string()),
                 "readonly" | "ro" => {
                     ro_count += 1;
                     ro = v.trim() != "false";
@@ -546,7 +559,10 @@ pub fn parse_mount_flag(
                 noexec,
                 chown_u,
                 notmpcopyup,
-                tmpfs_mount_data: Some("mode=755".to_string()),
+                tmpfs_mount_data: Some(tmpfs_mount_data_from_mount_options(
+                    tmpfs_size.as_deref(),
+                    tmpfs_mode.as_deref(),
+                )),
                 volume_name: None,
                 subpath: None,
                 propagation,
@@ -648,4 +664,44 @@ pub fn parse_containers_conf_mounts(
         }
     }
     Ok(mounts)
+}
+
+#[cfg(test)]
+mod cycle8_tests {
+    use super::*;
+
+    #[test]
+    fn tmpfs_mount_data_includes_size_and_mode() {
+        assert_eq!(
+            tmpfs_mount_data_from_mount_options(Some("1048576"), None),
+            "mode=755,size=1048576"
+        );
+        assert_eq!(
+            tmpfs_mount_data_from_mount_options(Some("1m"), Some("1777")),
+            "mode=1777,size=1m"
+        );
+        assert_eq!(tmpfs_mount_data_from_mount_options(None, None), "mode=755");
+        assert_eq!(
+            tmpfs_mount_data_from_mount_options(Some("  "), None),
+            "mode=755"
+        );
+    }
+
+    #[test]
+    fn parse_mount_tmpfs_size_reaches_mount_data() {
+        let dir = tempfile::tempdir().unwrap();
+        // VolumeStore reads HOME-based paths; a tmpfs mount needs no volume.
+        let _ = &dir;
+        let store = crate::volume::store::VolumeStore::new();
+        let mounts = parse_mount_flag(
+            "type=tmpfs,target=/data,tmpfs-size=1048576,tmpfs-mode=1777",
+            &store,
+        )
+        .unwrap();
+        assert_eq!(mounts.len(), 1);
+        assert_eq!(
+            mounts[0].tmpfs_mount_data.as_deref(),
+            Some("mode=1777,size=1048576")
+        );
+    }
 }

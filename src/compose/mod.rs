@@ -400,6 +400,28 @@ pub struct ComposeProject {
 }
 
 impl ComposeProject {
+    /// Real network name for a top-level compose network key: the explicit
+    /// `name:` when set, otherwise the project-scoped default.
+    pub fn scoped_network_name(&self, net_name: &str) -> String {
+        if let Some(cfg) = self.compose.networks.get(net_name).and_then(|o| o.as_ref()) {
+            if let Some(name) = cfg.name.as_deref().map(str::trim).filter(|n| !n.is_empty()) {
+                return name.to_string();
+            }
+        }
+        format!("{}_{}", self.name, net_name)
+    }
+
+    /// Real volume name for a top-level compose volume key: the explicit
+    /// `name:` when set, otherwise the project-scoped default.
+    pub fn scoped_volume_name(&self, vol_name: &str) -> String {
+        if let Some(cfg) = self.compose.volumes.get(vol_name).and_then(|o| o.as_ref()) {
+            if let Some(name) = cfg.name.as_deref().map(str::trim).filter(|n| !n.is_empty()) {
+                return name.to_string();
+            }
+        }
+        format!("{}_{}", self.name, vol_name)
+    }
+
     pub fn from_str(content: &str, project_name: &str) -> Result<Self> {
         let compose: ComposeFile =
             serde_yaml::from_str(content).context("Failed to parse YAML compose file")?;
@@ -558,7 +580,7 @@ impl ComposeProject {
     /// Ensure project networks exist in NetworkStore (custom networks + default network)
     pub fn ensure_networks(&self) -> Result<Vec<String>> {
         let net_store = NetworkStore::new();
-        let default_net_name = format!("{}_default", self.name);
+        let default_net_name = self.scoped_network_name("default");
         let mut created = Vec::new();
 
         let apply_net_cfg =
@@ -627,7 +649,7 @@ impl ComposeProject {
             if net_name == "default" {
                 continue;
             }
-            let scoped_net = format!("{}_{}", self.name, net_name);
+            let scoped_net = self.scoped_network_name(&net_name);
             apply_net_cfg(&scoped_net, cfg_opt.as_ref())?;
             created.push(scoped_net);
         }
@@ -956,13 +978,13 @@ impl ComposeProject {
         // Ensure project networks (custom networks declared in compose file, plus default network)
         let _ = self.ensure_networks()?;
         let net_store = NetworkStore::new();
-        let default_net_name = format!("{}_default", self.name);
+        let default_net_name = self.scoped_network_name("default");
 
         // Helper to resolve the primary network name for a service
         let service_primary_network = |svc: &ServiceConfig| -> String {
             if let Some(nets) = &svc.networks {
                 if let Some(first) = nets.network_names().first() {
-                    return format!("{}_{}", self.name, first);
+                    return self.scoped_network_name(first);
                 }
             }
             default_net_name.clone()
@@ -986,7 +1008,7 @@ impl ComposeProject {
                 let mut mac_ov = svc.mac_address.clone();
                 if let Some(nets) = &svc.networks {
                     for net_name in nets.network_names() {
-                        let scoped_net = format!("{}_{}", self.name, net_name);
+                        let scoped_net = self.scoped_network_name(&net_name);
                         let mut net_aliases = vec![svc_name.clone()];
                         let mut net_ip = None;
                         let mut net_ip6 = None;
@@ -1049,7 +1071,7 @@ impl ComposeProject {
         // Ensure project volumes
         let vol_store = VolumeStore::new();
         for vol_name in self.compose.volumes.keys() {
-            let scoped_vol = format!("{}_{}", self.name, vol_name);
+            let scoped_vol = self.scoped_volume_name(vol_name);
             if vol_store.find(&scoped_vol).is_none() {
                 let _ = vol_store.create(Some(&scoped_vol), None);
             }
@@ -1183,7 +1205,7 @@ impl ComposeProject {
                     if let Some(created_c) = ContainerStore::new().find(&container_name) {
                         if let Some(nets) = &svc.networks {
                             for net_name in nets.network_names() {
-                                let scoped_net = format!("{}_{}", self.name, net_name);
+                                let scoped_net = self.scoped_network_name(&net_name);
                                 let mut net_aliases = vec![svc_name.clone()];
                                 let mut net_ip = None;
                                 let mut net_ip6 = None;
@@ -1311,16 +1333,18 @@ impl ComposeProject {
         if remove_volumes {
             let vol_store = VolumeStore::new();
             for vol_name in self.compose.volumes.keys() {
-                let scoped_vol = format!("{}_{}", self.name, vol_name);
+                let scoped_vol = self.scoped_volume_name(vol_name);
                 let _ = vol_store.remove(&scoped_vol);
             }
         }
 
         let net_store = NetworkStore::new();
-        let default_net_name = format!("{}_default", self.name);
+        let default_net_name = self.scoped_network_name("default");
         let mut all_project_nets = vec![default_net_name.clone()];
         for net_name in self.compose.networks.keys() {
-            all_project_nets.push(format!("{}_{}", self.name, net_name));
+            if net_name != "default" {
+                all_project_nets.push(self.scoped_network_name(&net_name));
+            }
         }
 
         for (svc_name, svc) in &self.compose.services {
