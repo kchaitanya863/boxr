@@ -11296,6 +11296,7 @@ pub fn cp_container(args: &cli::CpArgs) -> Result<()> {
         &args.dest,
         args.archive,
         args.overwrite,
+        args.follow_link,
     ) {
         cli::usage_errors::exit_usage_error(e.to_string());
     }
@@ -14459,6 +14460,11 @@ pub async fn build_image(args: BuildArgs) -> Result<()> {
             build_args.insert("__BOXR_SECRETS".to_string(), sec_json);
         }
     }
+    if !args.ssh.is_empty() {
+        if let Ok(ssh_json) = serde_json::to_string(&args.ssh) {
+            build_args.insert("__BOXR_SSH".to_string(), ssh_json);
+        }
+    }
     if !args.build_context.is_empty() {
         if let Ok(bc_json) = serde_json::to_string(&args.build_context) {
             build_args.insert("__BOXR_BUILD_CONTEXTS".to_string(), bc_json);
@@ -14698,6 +14704,28 @@ pub async fn build_image(args: BuildArgs) -> Result<()> {
 }
 
 pub async fn handle_compose(args: ComposeArgs) -> Result<()> {
+    // compose version works outside a project, like Docker Compose.
+    if let ComposeSubcommand::Version(opts) = &args.command {
+        if opts.short {
+            println!("v2.24.0-boxr");
+        } else if opts.format.as_deref() == Some("json") {
+            println!(
+                "{}",
+                serde_json::json!({"version": "v2.24.0-boxr"}).to_string()
+            );
+        } else if let Some(fmt) = &opts.format {
+            if fmt != "pretty" {
+                cli::usage_errors::exit_usage_error(format!(
+                    "unsupported format {:?}: use pretty or json",
+                    fmt
+                ));
+            }
+            println!("Docker Compose version v2.24.0-boxr");
+        } else {
+            println!("Docker Compose version v2.24.0-boxr");
+        }
+        return Ok(());
+    }
     let paths: Vec<PathBuf> = if args.file.is_empty() {
         compose::discover_compose_files()?
     } else {
@@ -15016,8 +15044,11 @@ pub async fn handle_compose(args: ComposeArgs) -> Result<()> {
                 })?;
             }
         }
-        ComposeSubcommand::Version => {
+        ComposeSubcommand::Version(_) => {
             println!("Docker Compose version v2.24.0-boxr");
+        }
+        ComposeSubcommand::Watch(opts) => {
+            compose_watch(&project, &path, &opts).await?;
         }
         ComposeSubcommand::Wait(opts) => {
             for c in project.ps()? {
@@ -15037,6 +15068,186 @@ pub async fn handle_compose(args: ComposeArgs) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// `compose watch`: start services (unless --no-up), perform initial sync
+/// for sync rules, then poll watched paths and sync / sync+restart /
+/// rebuild on change, following develop.watch rules.
+pub async fn compose_watch(
+    project: &compose::ComposeProject,
+    compose_path: &Path,
+    opts: &cli::ComposeWatchArgs,
+) -> Result<()> {
+    let project_dir = compose_path
+        .parent()
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| PathBuf::from("."));
+    // (service, rule, host path)
+    let mut rules: Vec<(String, compose::config::ComposeWatchRule, PathBuf)> = Vec::new();
+    for (svc_name, svc) in &project.compose.services {
+        if !opts.services.is_empty() && !opts.services.contains(svc_name) {
+            continue;
+        }
+        if let Some(watch) = svc.develop.as_ref().and_then(|d| d.watch.as_ref()) {
+            for rule in watch {
+                let host = if Path::new(&rule.path).is_absolute() {
+                    PathBuf::from(&rule.path)
+                } else {
+                    project_dir.join(&rule.path)
+                };
+                rules.push((svc_name.clone(), rule.clone(), host));
+            }
+        }
+    }
+    if rules.is_empty() {
+        return Err(anyhow!("no services with develop.watch rules to watch"));
+    }
+    if !opts.no_up {
+        project
+            .up_with_profiles_and_scale(
+                true,
+                false,
+                &opts.services,
+                false,
+                &[],
+                &std::collections::HashMap::new(),
+            )
+            .await?;
+    }
+    let container_for = |svc: &str| -> Option<String> {
+        project
+            .ps()
+            .ok()?
+            .into_iter()
+            .find(|c| c.name.contains(svc))
+            .map(|c| c.name)
+    };
+    let sync_rule = |svc: &str, rule: &compose::config::ComposeWatchRule, host: &Path| {
+        let Some(target) = &rule.target else {
+            return;
+        };
+        let Some(container) = container_for(svc) else {
+            eprintln!("watch: no running container for service {}", svc);
+            return;
+        };
+        let src = if host.is_dir() {
+            format!("{}/.", host.display())
+        } else {
+            host.display().to_string()
+        };
+        let dest = format!("{}:{}", container, target);
+        if let Err(e) =
+            runtime::cp::ContainerCopy::copy_with_options(&src, &dest, true, true, false)
+        {
+            eprintln!("watch: sync {} -> {} failed: {}", src, dest, e);
+        } else {
+            println!(
+                "watch: synced {} to {}:{}",
+                host.display(),
+                container,
+                target
+            );
+        }
+    };
+    fn snapshot(
+        host: &Path,
+        ignore: &[String],
+        out: &mut std::collections::HashMap<PathBuf, (u64, i64)>,
+    ) {
+        let ignored = |p: &Path| {
+            let s = p.to_string_lossy();
+            ignore.iter().any(|pat| s.contains(pat.trim_matches('*')))
+        };
+        if host.is_file() {
+            if let Ok(m) = fs::metadata(host) {
+                let mtime = m
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_nanos() as i64)
+                    .unwrap_or(0);
+                out.insert(host.to_path_buf(), (m.len(), mtime));
+            }
+            return;
+        }
+        if let Ok(entries) = fs::read_dir(host) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if ignored(&p) {
+                    continue;
+                }
+                if p.is_dir() {
+                    snapshot(&p, ignore, out);
+                } else {
+                    snapshot(&p, ignore, out);
+                }
+            }
+        }
+    }
+    let mut snapshots: Vec<std::collections::HashMap<PathBuf, (u64, i64)>> = Vec::new();
+    for (svc, rule, host) in &rules {
+        if rule.action.starts_with("sync") && rule.initial_sync != Some(false) {
+            sync_rule(svc, rule, host);
+        }
+        let mut snap = std::collections::HashMap::new();
+        snapshot(host, rule.ignore.as_deref().unwrap_or(&[]), &mut snap);
+        snapshots.push(snap);
+    }
+    println!(
+        "watch: watching {} rule(s), press Ctrl+C to stop",
+        rules.len()
+    );
+    loop {
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        for (idx, (svc, rule, host)) in rules.iter().enumerate() {
+            let mut snap = std::collections::HashMap::new();
+            snapshot(host, rule.ignore.as_deref().unwrap_or(&[]), &mut snap);
+            if snap != snapshots[idx] {
+                snapshots[idx] = snap;
+                println!(
+                    "watch: change in {} (service {}, action {})",
+                    host.display(),
+                    svc,
+                    rule.action
+                );
+                match rule.action.as_str() {
+                    "sync" => sync_rule(svc, rule, host),
+                    "sync+restart" => {
+                        sync_rule(svc, rule, host);
+                        if let Some(container) = container_for(svc) {
+                            let _ = restart_container(&cli::RestartArgs {
+                                time: 10,
+                                signal: None,
+                                containers: vec![container],
+                                ..Default::default()
+                            })
+                            .await;
+                        }
+                    }
+                    "rebuild" => {
+                        if let Err(e) = project.build(false, false).await {
+                            eprintln!("watch: rebuild failed: {}", e);
+                        } else if let Err(e) = project
+                            .up_with_profiles_and_scale(
+                                true,
+                                false,
+                                std::slice::from_ref(svc),
+                                false,
+                                &[],
+                                &std::collections::HashMap::new(),
+                            )
+                            .await
+                        {
+                            eprintln!("watch: recreate after rebuild failed: {}", e);
+                        }
+                    }
+                    other => {
+                        eprintln!("watch: unsupported action {:?}", other);
+                    }
+                }
+            }
+        }
+    }
 }
 
 pub fn handle_volume(args: VolumeSubcommands) -> Result<()> {
@@ -31523,6 +31734,27 @@ pub fn untag_image(query: &str, tags: &[String]) -> Result<()> {
         .find(query)
         .ok_or_else(|| anyhow!("Image '{}' not found", query))?;
 
+    // A single named reference (repo:tag) untags only that tag. Untagging
+    // by image ID with no tags removes every tag, matching Podman.
+    let query_is_id = query.starts_with("sha256:")
+        || (!query.contains(':')
+            && !query.contains('/')
+            && (query == img.id
+                || img.id.starts_with(query)
+                || query == img.full_hex_id()
+                || img.full_hex_id().starts_with(query)));
+    if tags.is_empty() && !query_is_id {
+        let removed = i_store.remove_metadata_only(query)?;
+        EventManager::record(ContainerEvent::new(
+            "image",
+            "untag",
+            &removed.full_hex_id(),
+            &format!("{}:{}", removed.display_reference(), removed.tag),
+            HashMap::new(),
+        ));
+        println!("Untagged: {}:{}", removed.display_reference(), removed.tag);
+        return Ok(());
+    }
     if tags.is_empty() {
         let to_remove: Vec<ImageRecord> = i_store
             .list()

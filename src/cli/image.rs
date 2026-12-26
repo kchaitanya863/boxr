@@ -539,8 +539,30 @@ pub enum ComposeSubcommand {
     Run(ComposeRunArgs),
     Top(ComposeServiceArgs),
     Unpause(ComposeServiceArgs),
-    Version,
+    Version(ComposeVersionArgs),
     Wait(ComposeServiceArgs),
+    Watch(ComposeWatchArgs),
+}
+
+#[derive(Args, Debug, Default)]
+#[command(help_template = crate::cli::PODMAN_LEAF_HELP)]
+pub struct ComposeVersionArgs {
+    /// Show only the version number
+    #[arg(long = "short")]
+    pub short: bool,
+    /// Output format (pretty or json)
+    #[arg(long = "format")]
+    pub format: Option<String>,
+}
+
+#[derive(Args, Debug, Default)]
+#[command(help_template = crate::cli::PODMAN_LEAF_HELP)]
+pub struct ComposeWatchArgs {
+    /// Do not start services before watching
+    #[arg(long = "no-up")]
+    pub no_up: bool,
+    /// Services to watch (default: all with develop.watch rules)
+    pub services: Vec<String>,
 }
 
 #[derive(Args, Debug, Default)]
