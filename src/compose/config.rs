@@ -554,7 +554,7 @@ pub struct ServiceConfig {
     pub healthcheck: Option<ComposeHealthcheck>,
     pub deploy: Option<ComposeDeploy>,
     pub devices: Option<Vec<String>>,
-    pub env_file: Option<CommandOrList>,
+    pub env_file: Option<EnvFileConfig>,
     pub command: Option<CommandOrList>,
     pub entrypoint: Option<CommandOrList>,
     pub environment: Option<EnvironmentConfig>,
@@ -582,6 +582,51 @@ pub struct ServiceConfig {
     pub expose: Option<Vec<String>>,
     pub cap_add: Option<Vec<String>>,
     pub cap_drop: Option<Vec<String>>,
+}
+
+/// `env_file:` short form (a path or list of paths) or long form
+/// entries with `path` and optional `required` (default true), as in
+/// the Compose specification for optional env files.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum EnvFileConfig {
+    Single(String),
+    List(Vec<EnvFileEntry>),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum EnvFileEntry {
+    Short(String),
+    Long {
+        path: String,
+        #[serde(default)]
+        required: Option<bool>,
+        #[serde(default)]
+        format: Option<String>,
+    },
+}
+
+impl EnvFileConfig {
+    /// (path, required) pairs in declaration order.
+    pub fn entries(&self) -> Vec<(String, bool)> {
+        match self {
+            EnvFileConfig::Single(path) => vec![(path.clone(), true)],
+            EnvFileConfig::List(entries) => entries
+                .iter()
+                .map(|e| match e {
+                    EnvFileEntry::Short(path) => (path.clone(), true),
+                    EnvFileEntry::Long { path, required, .. } => {
+                        (path.clone(), required.unwrap_or(true))
+                    }
+                })
+                .collect(),
+        }
+    }
+
+    pub fn paths(&self) -> Vec<String> {
+        self.entries().into_iter().map(|(p, _)| p).collect()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -628,6 +673,31 @@ impl EnvironmentConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn env_file_long_form_parses_with_required() {
+        let yaml = r#"
+services:
+  app:
+    image: alpine:latest
+    env_file:
+      - path: long.env
+        required: true
+      - path: missing-optional.env
+        required: false
+      - plain.env
+"#;
+        let compose: ComposeFile = serde_yaml::from_str(yaml).unwrap();
+        let entries = compose.services["app"].env_file.as_ref().unwrap().entries();
+        assert_eq!(
+            entries,
+            vec![
+                ("long.env".to_string(), true),
+                ("missing-optional.env".to_string(), false),
+                ("plain.env".to_string(), true),
+            ]
+        );
+    }
 
     #[test]
     fn command_strings_preserve_quoted_argument_boundaries() {

@@ -401,8 +401,15 @@ pub struct ComposeProject {
 
 impl ComposeProject {
     pub fn from_str(content: &str, project_name: &str) -> Result<Self> {
-        let compose: ComposeFile =
+        // Resolve YAML anchors and merge keys (<<: *common) before
+        // deserializing, matching docker compose.
+        let mut doc: serde_yaml::Value =
             serde_yaml::from_str(content).context("Failed to parse YAML compose file")?;
+        doc.apply_merge()
+            .context("Failed to parse YAML compose file")?;
+        let merged = serde_yaml::to_string(&doc).context("Failed to parse YAML compose file")?;
+        let compose: ComposeFile =
+            serde_yaml::from_str(&merged).context("Failed to parse YAML compose file")?;
 
         Ok(Self {
             name: project_name.to_string(),
@@ -455,6 +462,8 @@ impl ComposeProject {
             let content = fs::read_to_string(&path)
                 .with_context(|| format!("Failed to read compose file at {:?}", path))?;
             let mut doc: serde_yaml::Value = serde_yaml::from_str(&content)
+                .map_err(|e| anyhow!("Failed to parse YAML compose file: {}", e))?;
+            doc.apply_merge()
                 .map_err(|e| anyhow!("Failed to parse YAML compose file: {}", e))?;
             interpolate::interpolate_yaml(&mut doc, &env)?;
             match &mut root {

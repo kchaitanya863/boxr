@@ -4774,6 +4774,54 @@ fn resolve_container_env_overrides(
     Ok(normalized_env)
 }
 
+/// Resolve `--link name:alias` entries into add-host entries pointing at
+/// the linked container's address on its network. A linked container
+/// that does not exist is an error, matching Docker and Podman.
+fn resolve_link_add_hosts(args: &mut RunArgs) -> Result<()> {
+    if args.link.is_empty() {
+        return Ok(());
+    }
+    let store = ContainerStore::new();
+    let net_store = network::NetworkStore::new();
+    let networks = net_store.list();
+    for link in &args.link {
+        let (name, alias) = match link.split_once(':') {
+            Some((n, a)) => (n.trim(), a.trim()),
+            None => (link.trim(), link.trim()),
+        };
+        if name.is_empty() || alias.is_empty() {
+            return Err(anyhow!("bad format for --link: \"{}\"", link));
+        }
+        let rec = store
+            .find(name)
+            .ok_or_else(|| anyhow!("could not get container {}: no such container", name))?;
+        let mut ip: Option<String> = None;
+        for net in &networks {
+            if let Some(ep) = net
+                .containers
+                .get(&rec.id)
+                .or_else(|| net.containers.get(&rec.name))
+            {
+                if !ep.ipv4_address.is_empty() {
+                    ip = Some(ep.ipv4_address.clone());
+                    break;
+                }
+            }
+        }
+        let ip = ip.ok_or_else(|| {
+            anyhow!(
+                "could not get IP address for linked container {}: it has no network endpoint",
+                name
+            )
+        })?;
+        args.add_host.push(format!("{}:{}", alias, ip));
+        if alias != rec.name {
+            args.add_host.push(format!("{}:{}", rec.name, ip));
+        }
+    }
+    Ok(())
+}
+
 fn resolve_container_labels(
     label_file: &Option<String>,
     cli_labels: &[String],
@@ -5934,6 +5982,7 @@ pub async fn run_container_with_output(
             args.labels.push(format!("PODMAN_SYSTEMD_UNIT={}", trimmed));
         }
     }
+    resolve_link_add_hosts(&mut args)?;
     if !args.add_host.is_empty() {
         let mut cleaned_add_host = Vec::with_capacity(args.add_host.len());
         for host_entry in &args.add_host {
@@ -14813,8 +14862,38 @@ pub async fn handle_compose(args: ComposeArgs) -> Result<()> {
                 }
             }
         }
-        ComposeSubcommand::Config => {
-            println!("{}", serde_yaml::to_string(&project.compose)?);
+        ComposeSubcommand::Config(opts) => {
+            if opts.quiet {
+                // Loading the project above already validated the file.
+            } else if opts.services {
+                let mut names: Vec<&String> = project.compose.services.keys().collect();
+                names.sort();
+                for name in names {
+                    println!("{}", name);
+                }
+            } else if opts.volumes {
+                let mut names: Vec<&String> = project.compose.volumes.keys().collect();
+                names.sort();
+                for name in names {
+                    println!("{}", name);
+                }
+            } else if opts.images {
+                let mut images: Vec<String> = project
+                    .compose
+                    .services
+                    .values()
+                    .filter_map(|svc| svc.image.clone())
+                    .collect();
+                images.sort();
+                images.dedup();
+                for image in images {
+                    println!("{}", image);
+                }
+            } else if opts.format.as_deref() == Some("json") {
+                println!("{}", serde_json::to_string_pretty(&project.compose)?);
+            } else {
+                println!("{}", serde_yaml::to_string(&project.compose)?);
+            }
         }
         ComposeSubcommand::Restart(opts) => {
             let containers = project.ps()?;
@@ -16617,11 +16696,13 @@ pub fn list_images(args: cli::ImagesArgs) -> Result<()> {
                                 "^{}$",
                                 regex::escape(pat).replace(r"\*", ".*").replace(r"\?", ".")
                             );
+                            let short_full = format!("{}:{}", short_repo, img.tag);
                             regex::Regex::new(&re_str).is_ok_and(|re| {
                                 re.is_match(&shown)
                                     || re.is_match(&full)
                                     || re.is_match(&img.reference)
                                     || re.is_match(short_repo)
+                                    || re.is_match(&short_full)
                             })
                         } else if pat.contains(':') {
                             full == pat
@@ -18073,17 +18154,8 @@ pub fn rm_containers(args: &cli::RmArgs, quiet_stdout: bool) -> Result<()> {
     if args.containers.is_empty() {
         cli::usage_errors::exit_usage_error("you must provide at least one container name or ID");
     }
-    if !args.ignore && !args.force {
-        let store = ContainerStore::new();
-        for c in &args.containers {
-            if store.find(c).is_none() && storage::external::find_storage_container(c).is_none() {
-                return Err(anyhow!(
-                    "no container with ID or name \"{}\" found: no such container",
-                    c
-                ));
-            }
-        }
-    }
+    // Remove each named container in order and report the first error
+    // afterwards: one missing name must not block removing the rest.
     let mut first_err: Option<(i32, anyhow::Error)> = None;
     for c in &args.containers {
         let mut single_args = args.clone();
@@ -19498,6 +19570,7 @@ async fn create_only_container_after_pod_prep(
         }
     }
 
+    resolve_link_add_hosts(&mut args)?;
     if !args.add_host.is_empty() {
         let mut cleaned_add_host = Vec::with_capacity(args.add_host.len());
         for host_entry in &args.add_host {
@@ -20777,6 +20850,85 @@ pub fn export_container(args: &cli::ExportArgs) -> Result<()> {
     Ok(())
 }
 
+/// Apply `import --change` Dockerfile-style instructions to an image
+/// config. The instruction is the first word; the rest is its argument,
+/// so `ENV A=1` and `LABEL team=blue` keep their key/value pairs intact.
+fn apply_import_changes(exec_config: &mut oci::image::ExecutionConfig, changes: &[String]) {
+    for ch in changes {
+        let ch = ch.trim();
+        let (key, val) = match ch.split_once(char::is_whitespace) {
+            Some((k, v)) => (k.trim(), v.trim()),
+            None => (ch, ""),
+        };
+        if key.eq_ignore_ascii_case("CMD") {
+            if val.starts_with('[') && val.ends_with(']') {
+                if let Ok(arr) = serde_json::from_str::<Vec<String>>(val) {
+                    exec_config.cmd = Some(arr);
+                    continue;
+                }
+            }
+            exec_config.cmd = Some(vec![
+                "/bin/sh".to_string(),
+                "-c".to_string(),
+                val.to_string(),
+            ]);
+        } else if key.eq_ignore_ascii_case("ENTRYPOINT") {
+            if val.starts_with('[') && val.ends_with(']') {
+                if let Ok(arr) = serde_json::from_str::<Vec<String>>(val) {
+                    exec_config.entrypoint = Some(arr);
+                    continue;
+                }
+            }
+            exec_config.entrypoint = Some(vec![val.to_string()]);
+        } else if key.eq_ignore_ascii_case("USER") {
+            exec_config.user = Some(val.to_string());
+        } else if key.eq_ignore_ascii_case("WORKDIR") {
+            exec_config.working_dir = Some(val.to_string());
+        } else if key.eq_ignore_ascii_case("ENV") {
+            let mut env = exec_config.env.take().unwrap_or_default();
+            for (k, v) in builder::parser::parse_key_value_pairs(val) {
+                env.retain(|e| e.split('=').next() != Some(k.as_str()));
+                env.push(format!("{}={}", k, v));
+            }
+            exec_config.env = Some(env);
+        } else if key.eq_ignore_ascii_case("LABEL") {
+            let mut labels = exec_config.labels.take().unwrap_or_default();
+            for (k, v) in builder::parser::parse_key_value_pairs(val) {
+                labels.insert(k, v);
+            }
+            exec_config.labels = Some(labels);
+        } else if key.eq_ignore_ascii_case("EXPOSE") {
+            let mut ports = exec_config.exposed_ports.take().unwrap_or_default();
+            for port in val.split_whitespace() {
+                let key = if port.contains('/') {
+                    port.to_string()
+                } else {
+                    format!("{}/tcp", port)
+                };
+                ports.insert(key, serde_json::json!({}));
+            }
+            exec_config.exposed_ports = Some(ports);
+        } else if key.eq_ignore_ascii_case("VOLUME") {
+            let mut volumes = exec_config.volumes.take().unwrap_or_default();
+            let paths: Vec<String> = if val.starts_with('[') {
+                serde_json::from_str(val).unwrap_or_default()
+            } else {
+                val.split_whitespace().map(str::to_string).collect()
+            };
+            for path in paths {
+                volumes.insert(path, serde_json::json!({}));
+            }
+            exec_config.volumes = Some(volumes);
+        } else if key.eq_ignore_ascii_case("ONBUILD") {
+            let mut on_build = exec_config.on_build.take().unwrap_or_default();
+            on_build.push(val.to_string());
+            exec_config.on_build = Some(on_build);
+        } else if key.eq_ignore_ascii_case("STOPSIGNAL") {
+            exec_config.stop_signal = Some(val.to_string());
+        }
+    }
+}
+
 pub fn import_image(args: &cli::ImportArgs) -> Result<()> {
     if let Some(policy) = &args.signature_policy {
         let p = Path::new(policy);
@@ -20840,45 +20992,7 @@ pub fn import_image(args: &cli::ImportArgs) -> Result<()> {
     );
 
     let mut exec_config = oci::image::ExecutionConfig::default();
-    for ch in &args.change {
-        let ch = ch.trim();
-        let (key, val) = if let Some((k, v)) = ch.split_once('=') {
-            (k.trim(), v.trim())
-        } else if let Some((k, v)) = ch.split_once(' ') {
-            (k.trim(), v.trim())
-        } else {
-            (ch, "")
-        };
-        if key.eq_ignore_ascii_case("CMD") {
-            if val.starts_with('[') && val.ends_with(']') {
-                if let Ok(arr) = serde_json::from_str::<Vec<String>>(val) {
-                    exec_config.cmd = Some(arr);
-                    continue;
-                }
-            }
-            exec_config.cmd = Some(vec![
-                "/bin/sh".to_string(),
-                "-c".to_string(),
-                val.to_string(),
-            ]);
-        } else if key.eq_ignore_ascii_case("ENTRYPOINT") {
-            if val.starts_with('[') && val.ends_with(']') {
-                if let Ok(arr) = serde_json::from_str::<Vec<String>>(val) {
-                    exec_config.entrypoint = Some(arr);
-                    continue;
-                }
-            }
-            exec_config.entrypoint = Some(vec![val.to_string()]);
-        } else if key.eq_ignore_ascii_case("USER") {
-            exec_config.user = Some(val.to_string());
-        } else if key.eq_ignore_ascii_case("WORKDIR") {
-            exec_config.working_dir = Some(val.to_string());
-        } else if key.eq_ignore_ascii_case("ENV") {
-            let mut env = exec_config.env.unwrap_or_default();
-            env.push(val.to_string());
-            exec_config.env = Some(env);
-        }
-    }
+    apply_import_changes(&mut exec_config, &args.change);
 
     let mut history = Vec::new();
     if let Some(msg) = &args.message {
@@ -33188,6 +33302,38 @@ mod tests {
             ports: Vec::new(),
             exposed_ports: Vec::new(),
         }
+    }
+
+    #[test]
+    fn import_changes_apply_env_label_expose_and_more() {
+        let mut cfg = oci::image::ExecutionConfig::default();
+        apply_import_changes(
+            &mut cfg,
+            &[
+                "ENV IMPORTED=yes OTHER=2".to_string(),
+                "LABEL team=blue".to_string(),
+                "EXPOSE 8080 9090/udp".to_string(),
+                "VOLUME /data".to_string(),
+                "WORKDIR /app".to_string(),
+                "CMD [\"cat\", \"/hello.txt\"]".to_string(),
+            ],
+        );
+        let env = cfg.env.unwrap();
+        assert!(env.contains(&"IMPORTED=yes".to_string()), "{env:?}");
+        assert!(env.contains(&"OTHER=2".to_string()), "{env:?}");
+        assert_eq!(
+            cfg.labels.unwrap().get("team").map(String::as_str),
+            Some("blue")
+        );
+        let ports = cfg.exposed_ports.unwrap();
+        assert!(ports.contains_key("8080/tcp"), "{ports:?}");
+        assert!(ports.contains_key("9090/udp"), "{ports:?}");
+        assert!(cfg.volumes.unwrap().contains_key("/data"));
+        assert_eq!(cfg.working_dir.as_deref(), Some("/app"));
+        assert_eq!(
+            cfg.cmd.unwrap(),
+            vec!["cat".to_string(), "/hello.txt".to_string()]
+        );
     }
 
     #[test]

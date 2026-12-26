@@ -332,6 +332,7 @@ pub struct CopyFlags {
     pub from_stage: Option<String>,
     pub chown: Option<String>,
     pub chmod: Option<String>,
+    pub link: bool,
     pub remainder: String,
 }
 
@@ -348,9 +349,19 @@ pub fn parse_copy_flags(rest: &str, allow_from: bool) -> Result<CopyFlags> {
             None => (stripped, ""),
         };
         let name = flag.split('=').next().unwrap_or(flag);
-        let known = name == "chown" || name == "chmod" || (allow_from && name == "from");
+        let known = name == "chown"
+            || name == "chmod"
+            || (allow_from && (name == "from" || name == "link"));
         if !known {
             return Err(anyhow!("unknown {} flag: --{}", instruction, name));
+        }
+        if name == "link" {
+            // BuildKit --link copies into an independent layer; copying
+            // normally gives the same resulting filesystem.
+            let value = flag.split_once('=').map(|(_, v)| v).unwrap_or("true");
+            flags.link = !matches!(value, "false" | "0");
+            current = remainder;
+            continue;
         }
         let (_, value) = flag
             .split_once('=')
@@ -519,11 +530,24 @@ mod copy_flag_tests {
     }
 
     #[test]
+    fn copy_link_flag_is_accepted() {
+        let parsed =
+            DockerfileParser::parse_str("FROM alpine\nCOPY --link f.txt /f.txt\n").unwrap();
+        assert!(matches!(
+            &parsed[1],
+            Instruction::Copy { src, dest, .. } if src == &vec!["f.txt".to_string()] && dest == "/f.txt"
+        ));
+        let flags = parse_copy_flags("--link=true --chown=1000 f.txt /f.txt", true).unwrap();
+        assert!(flags.link);
+        assert_eq!(flags.chown.as_deref(), Some("1000"));
+    }
+
+    #[test]
     fn unknown_copy_flag_errors_as_flag_not_source() {
         let err =
-            DockerfileParser::parse_str("FROM alpine\nCOPY --link f.txt /f.txt\n").unwrap_err();
+            DockerfileParser::parse_str("FROM alpine\nCOPY --bogus f.txt /f.txt\n").unwrap_err();
         assert!(
-            err.to_string().contains("unknown COPY flag: --link"),
+            err.to_string().contains("unknown COPY flag: --bogus"),
             "{err}"
         );
         let err =

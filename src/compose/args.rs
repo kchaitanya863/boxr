@@ -222,13 +222,20 @@ impl ComposeProject {
         let root_dir = self.compose_file_path.parent().unwrap_or(Path::new("."));
         let mut env_vec = Vec::new();
         if let Some(ef) = &svc.env_file {
-            for path_str in ef.paths() {
+            for (path_str, required) in ef.entries() {
                 let p = root_dir.join(&path_str);
-                if let Ok(content) = fs::read_to_string(&p) {
-                    for line in content.lines() {
-                        let trimmed = line.trim();
-                        if !trimmed.is_empty() && !trimmed.starts_with('#') {
-                            env_vec.push(trimmed.to_string());
+                match fs::read_to_string(&p) {
+                    Ok(content) => {
+                        for line in content.lines() {
+                            let trimmed = line.trim();
+                            if !trimmed.is_empty() && !trimmed.starts_with('#') {
+                                env_vec.push(trimmed.to_string());
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        if required {
+                            return Err(anyhow!("env file {} not found: {}", p.display(), e));
                         }
                     }
                 }
