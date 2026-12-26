@@ -185,9 +185,12 @@ fn dispatch_client(unix: &mut UnixStream, bundle_path: &Path) -> Result<()> {
         unix.flush()?;
         return Ok(());
     }
+    if let Some(rest) = line.strip_prefix("UDP ") {
+        return serve_udp_datagram(unix, &mut reader, rest, bundle_path);
+    }
     let rest = line
         .strip_prefix("CONNECT ")
-        .ok_or_else(|| anyhow!("expected CONNECT or DNSUDP"))?;
+        .ok_or_else(|| anyhow!("expected CONNECT, DNSUDP, or UDP"))?;
     serve_tcp_flow(unix, rest, bundle_path)
 }
 
@@ -590,10 +593,21 @@ fn forward_dns_on_host(bundle_path: &Path, query: &[u8]) -> Result<Vec<u8>> {
         }
     }
 
-    let custom_dns_servers: Vec<String> = connected_nets
+    let mut custom_dns_servers: Vec<String> = fs::read_to_string(bundle_path.join("dns.json"))
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Vec<String>>(&raw).ok())
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|s| s != "none" && !s.trim().is_empty())
+        .collect();
+    for srv in connected_nets
         .iter()
         .flat_map(|n| n.dns_servers.iter().cloned())
-        .collect();
+    {
+        if !custom_dns_servers.contains(&srv) {
+            custom_dns_servers.push(srv);
+        }
+    }
 
     let socket = UdpSocket::bind("0.0.0.0:0").context("bind DNS UDP")?;
     if !custom_dns_servers.is_empty() {
@@ -753,6 +767,167 @@ fn connect_peer_bundle_sock(peer_bundle: &Path, port: u16) -> Option<UnixStream>
         return Some(s);
     }
     None
+}
+
+/// Find the bundle directory of the peer container that owns `ip`, by
+/// scanning sibling bundles and then the network store.
+#[cfg(unix)]
+fn find_peer_bundle(bundle_path: &Path, ip: Ipv4Addr) -> Option<std::path::PathBuf> {
+    let ip_str = ip.to_string();
+    if let Some(containers_dir) = bundle_path.parent() {
+        if let Ok(entries) = fs::read_dir(containers_dir) {
+            for entry in entries.flatten() {
+                let peer_bundle = entry.path();
+                if !peer_bundle.is_dir() || peer_bundle == bundle_path {
+                    continue;
+                }
+                let mut matches_ip = false;
+                if let Ok(p_ip) = fs::read_to_string(peer_bundle.join("primary_ip.txt")) {
+                    if p_ip.trim() == ip_str {
+                        matches_ip = true;
+                    }
+                }
+                if !matches_ip {
+                    if let Ok(ifaces_raw) =
+                        fs::read_to_string(peer_bundle.join("network_interfaces.json"))
+                    {
+                        if let Ok(ifaces) =
+                            serde_json::from_str::<Vec<(String, String, String)>>(&ifaces_raw)
+                        {
+                            if ifaces
+                                .iter()
+                                .any(|(_, cidr, _)| cidr.split('/').next().unwrap_or("") == ip_str)
+                            {
+                                matches_ip = true;
+                            }
+                        }
+                    }
+                }
+                if matches_ip {
+                    return Some(peer_bundle);
+                }
+            }
+        }
+    }
+    let home = bundle_path.parent()?.parent()?;
+    let net_store = crate::network::NetworkStore::new();
+    let net_store_home = crate::network::NetworkStore::with_home(home.to_path_buf());
+    let c_store = crate::storage::ContainerStore::with_home(home.to_path_buf());
+    let mut all_nets = net_store.list();
+    for n in net_store_home.list() {
+        if !all_nets.iter().any(|existing| existing.name == n.name) {
+            all_nets.push(n);
+        }
+    }
+    for net in all_nets {
+        for (cid, ep) in &net.containers {
+            if ep.ipv4_address == ip_str
+                || ep
+                    .ips
+                    .iter()
+                    .any(|(assigned_ip, _, _)| assigned_ip == &ip_str)
+            {
+                if let Some(peer) = c_store
+                    .find(cid)
+                    .or_else(|| c_store.find(&ep.container_name))
+                {
+                    return Some(std::path::PathBuf::from(&peer.bundle_path));
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Exchange one UDP datagram with a peer container through its in-netns
+/// peer-udp helper. Returns the reply payload, or None when the peer does
+/// not answer.
+#[cfg(unix)]
+fn udp_exchange_with_peer(peer_bundle: &Path, port: u16, payload: &[u8]) -> Option<Vec<u8>> {
+    let sock_cand = peer_bundle.join("peer-udp.sock");
+    let sock_path = if sock_cand.exists() {
+        sock_cand
+    } else {
+        let cid = peer_bundle.file_name()?.to_str()?;
+        let short = &cid[..12.min(cid.len())];
+        std::path::PathBuf::from(format!("/tmp/bx-{}-peer-udp.sock", short))
+    };
+    let mut s = UnixStream::connect(&sock_path).ok()?;
+    let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+    let _ = s.set_write_timeout(Some(Duration::from_secs(2)));
+    s.write_all(&port.to_be_bytes()).ok()?;
+    s.write_all(&(payload.len() as u16).to_be_bytes()).ok()?;
+    s.write_all(payload).ok()?;
+    s.flush().ok()?;
+    let mut len_bytes = [0u8; 2];
+    s.read_exact(&mut len_bytes).ok()?;
+    let resp_len = u16::from_be_bytes(len_bytes) as usize;
+    if resp_len == 0 {
+        return None;
+    }
+    let mut resp = vec![0u8; resp_len];
+    s.read_exact(&mut resp).ok()?;
+    Some(resp)
+}
+
+/// Serve one generic UDP datagram from the TAP engine: peer containers are
+/// reached through their peer-udp helper, external addresses directly from
+/// the host network namespace, and internal networks get no external route.
+#[cfg(unix)]
+fn serve_udp_datagram(
+    unix: &mut UnixStream,
+    reader: &mut BufReader<UnixStream>,
+    rest: &str,
+    bundle_path: &Path,
+) -> Result<()> {
+    let mut parts = rest.split_whitespace();
+    let ip: Ipv4Addr = parts
+        .next()
+        .ok_or_else(|| anyhow!("bad UDP line"))?
+        .parse()
+        .context("bad UDP ip")?;
+    let port: u16 = parts
+        .next()
+        .ok_or_else(|| anyhow!("bad UDP line"))?
+        .parse()
+        .context("bad UDP port")?;
+    let len: usize = parts
+        .next()
+        .ok_or_else(|| anyhow!("bad UDP line"))?
+        .parse()
+        .context("bad UDP length")?;
+    let mut payload = vec![0u8; len];
+    reader.read_exact(&mut payload)?;
+
+    let reply = if let Some(peer_bundle) = find_peer_bundle(bundle_path, ip) {
+        udp_exchange_with_peer(&peer_bundle, port, &payload)
+    } else if !super::engine::read_internal_subnets(bundle_path).is_empty() {
+        return Err(anyhow!(
+            "external access is disabled on an internal network: {}:{}",
+            ip,
+            port
+        ));
+    } else {
+        let socket = std::net::UdpSocket::bind("0.0.0.0:0").context("bind UDP relay")?;
+        let _ = socket.set_read_timeout(Some(Duration::from_millis(1000)));
+        socket
+            .send_to(&payload, std::net::SocketAddr::from((ip, port)))
+            .context("send UDP relay")?;
+        let mut buf = [0u8; 65507];
+        socket
+            .recv_from(&mut buf)
+            .ok()
+            .map(|(n, _)| buf[..n].to_vec())
+    };
+    match reply {
+        Some(reply) => {
+            writeln!(unix, "DATA {}", reply.len())?;
+            unix.write_all(&reply)?;
+            unix.flush()?;
+            Ok(())
+        }
+        None => Err(anyhow!("no UDP reply from {}:{}", ip, port)),
+    }
 }
 
 #[cfg(unix)]
@@ -1021,5 +1196,45 @@ pub fn dns_via_relay(bundle_path: &Path, query: &[u8]) -> Result<Vec<u8>> {
 
 #[cfg(not(unix))]
 pub fn dns_via_relay(_bundle_path: &Path, _query: &[u8]) -> Result<Vec<u8>> {
+    anyhow::bail!("usernet relay is only supported on Unix")
+}
+
+/// Forward one generic UDP datagram via the host relay (one-shot
+/// connection). The relay reaches peer containers through their in-netns
+/// helper, which a direct send from the TAP worker cannot do because the
+/// peer address only exists inside the peer network namespace.
+#[cfg(unix)]
+pub fn udp_via_relay(
+    bundle_path: &Path,
+    ip: Ipv4Addr,
+    port: u16,
+    payload: &[u8],
+) -> Result<Vec<u8>> {
+    let mut s = UnixStream::connect(relay_socket_path(bundle_path))
+        .context("connect usernet-relay.sock for UDP")?;
+    let _ = s.set_read_timeout(Some(Duration::from_secs(3)));
+    writeln!(s, "UDP {} {} {}", ip, port, payload.len())?;
+    s.write_all(payload)?;
+    s.flush()?;
+    let mut reader = BufReader::new(s.try_clone()?);
+    let mut hdr = String::new();
+    reader.read_line(&mut hdr)?;
+    let len_s = hdr
+        .trim()
+        .strip_prefix("DATA ")
+        .ok_or_else(|| anyhow!("bad UDP relay response: {}", hdr.trim()))?;
+    let len: usize = len_s.parse()?;
+    let mut out = vec![0u8; len];
+    reader.read_exact(&mut out)?;
+    Ok(out)
+}
+
+#[cfg(not(unix))]
+pub fn udp_via_relay(
+    _bundle_path: &Path,
+    _ip: Ipv4Addr,
+    _port: u16,
+    _payload: &[u8],
+) -> Result<Vec<u8>> {
     anyhow::bail!("usernet relay is only supported on Unix")
 }

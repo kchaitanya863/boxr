@@ -17,6 +17,80 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+/// Hash the parts of a service's effective run configuration that should
+/// force a recreate when they change between `compose up` runs. Peer
+/// add-host entries are excluded because they change as other services
+/// start and stop without the service definition itself changing.
+pub fn service_config_hash(args: &crate::cli::RunArgs) -> String {
+    let mut labels: Vec<&String> = args
+        .labels
+        .iter()
+        .filter(|l| !l.starts_with("boxr.compose.config-hash="))
+        .collect();
+    labels.sort();
+    let material = serde_json::json!({
+        "image": args.image,
+        "command": args.command,
+        "entrypoint": args.entrypoint,
+        "env": args.env,
+        "ports": args.ports,
+        "expose": args.expose,
+        "volumes": args.volumes,
+        "labels": labels,
+        "network": args.network,
+        "network_alias": args.network_alias,
+        "hostname": args.hostname,
+        "user": args.user,
+        "workdir": args.workdir,
+        "restart": args.restart,
+        "read_only": args.read_only,
+        "privileged": args.privileged,
+        "cap_add": args.cap_add,
+        "cap_drop": args.cap_drop,
+        "dns": args.dns,
+        "dns_search": args.dns_search,
+        "dns_option": args.dns_option,
+        "security_opt": args.security_opt,
+        "devices": args.devices,
+        "tty": args.tty,
+        "interactive": args.interactive,
+        "stop_signal": args.stop_signal,
+        "health_cmd": args.health_cmd,
+        "ip": args.ip,
+        "ip6": args.ip6,
+        "mac_address": args.mac_address,
+        "compose_files": args.compose_files.iter().map(|f| {
+            serde_json::json!({
+                "target": f.target,
+                "content": f.content,
+                "uid": f.uid,
+                "gid": f.gid,
+                "mode": f.mode,
+            })
+        }).collect::<Vec<_>>(),
+    });
+    let text = material.to_string();
+    // FNV-1a; this only needs to detect changes, not resist attacks.
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for byte in text.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    format!("{:016x}", hash)
+}
+
+/// Read the compose config hash recorded on an existing container, if any.
+/// Labels are persisted in the bundle as a JSON list of `key=value` strings.
+pub fn existing_config_hash(bundle_path: &str) -> Option<String> {
+    let raw = fs::read_to_string(Path::new(bundle_path).join("labels.json")).ok()?;
+    let labels: Vec<String> = serde_json::from_str(&raw).ok()?;
+    labels.iter().find_map(|label| {
+        label
+            .strip_prefix("boxr.compose.config-hash=")
+            .map(str::to_string)
+    })
+}
+
 /// Standard Compose file names, in the order Docker Compose prefers them.
 pub const COMPOSE_FILE_NAMES: [&str; 4] = [
     "compose.yaml",
@@ -1012,6 +1086,16 @@ impl ComposeProject {
                     detach,
                 )?;
 
+                // Record a hash of the effective service configuration on
+                // the container so a later `compose up` can tell whether
+                // the running container still matches the file. Without
+                // this, editing environment, ports, volumes, or other
+                // fields and re-running up silently kept the old config.
+                let config_hash = service_config_hash(&run_args);
+                run_args
+                    .labels
+                    .push(format!("boxr.compose.config-hash={}", config_hash));
+
                 if let Some(ex) = existing {
                     let want_cmd = svc
                         .command
@@ -1020,7 +1104,12 @@ impl ComposeProject {
                         .transpose()?
                         .unwrap_or_default();
                     let same_cmd = want_cmd.is_empty() || ex.command == want_cmd;
-                    if same_cmd && matches!(ex.status, crate::storage::ContainerStatus::Running) {
+                    let same_config =
+                        existing_config_hash(&ex.bundle_path).as_deref() == Some(&config_hash);
+                    if same_cmd
+                        && same_config
+                        && matches!(ex.status, crate::storage::ContainerStatus::Running)
+                    {
                         println!(" Container {}  Running", container_name);
                         continue;
                     }

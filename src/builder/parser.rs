@@ -311,6 +311,15 @@ impl DockerfileParser {
                 if insts.len() != 1 {
                     return Err(anyhow!("ONBUILD requires exactly one instruction"));
                 }
+                match &insts[0] {
+                    Instruction::From { .. } => {
+                        return Err(anyhow!("ONBUILD FROM is not allowed"));
+                    }
+                    Instruction::OnBuild(_) => {
+                        return Err(anyhow!("ONBUILD ONBUILD is not allowed"));
+                    }
+                    _ => {}
+                }
                 Ok(vec![Instruction::OnBuild(Box::new(insts[0].clone()))])
             }
             other => Err(anyhow!("Unsupported Dockerfile instruction: {}", other)),

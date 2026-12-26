@@ -1062,6 +1062,96 @@ impl NetworkStore {
         )
     }
 
+    /// Validate user-requested static addresses against a network before
+    /// they are recorded. An address outside every subnet, the gateway
+    /// address, the network or broadcast address, or an address already
+    /// held by another container is an error; silently substituting an
+    /// auto-assigned address made scripts believe the requested address
+    /// was in use.
+    pub fn validate_static_ips(
+        net: &NetworkRecord,
+        requested_static_ips: &[String],
+        exclude_container_id: &str,
+        exclude_container_name: &str,
+    ) -> Result<()> {
+        let eff_subnets = net.effective_subnets();
+        for raw in requested_static_ips {
+            let ip_str = raw.trim();
+            if ip_str.is_empty() {
+                continue;
+            }
+            let ip: std::net::IpAddr = ip_str.parse().map_err(|_| {
+                anyhow!("invalid IP address '{}' for network '{}'", ip_str, net.name)
+            })?;
+            if !eff_subnets.is_empty()
+                && !eff_subnets
+                    .iter()
+                    .any(|(subnet, _)| ip_in_subnet(ip_str, subnet))
+            {
+                let subnets: Vec<&str> = eff_subnets
+                    .iter()
+                    .map(|(subnet, _)| subnet.as_str())
+                    .collect();
+                return Err(anyhow!(
+                    "requested IP address {} is not in network '{}' subnet(s) {}",
+                    ip_str,
+                    net.name,
+                    subnets.join(", ")
+                ));
+            }
+            for (subnet, gateway) in &eff_subnets {
+                if !gateway.trim().is_empty() && gateway.trim() == ip_str {
+                    return Err(anyhow!(
+                        "requested IP address {} is the gateway address of network '{}'",
+                        ip_str,
+                        net.name
+                    ));
+                }
+                if let std::net::IpAddr::V4(v4) = ip {
+                    if let Ok((base, broadcast)) = parse_cidr_range(subnet) {
+                        let prefix: u32 = subnet
+                            .split_once('/')
+                            .and_then(|(_, p)| p.trim().parse().ok())
+                            .unwrap_or(24);
+                        if prefix < 31 && (u32::from(v4) == base || u32::from(v4) == broadcast) {
+                            return Err(anyhow!(
+                                "requested IP address {} is the network or broadcast address of subnet {}",
+                                ip_str,
+                                subnet
+                            ));
+                        }
+                    }
+                }
+            }
+            if net.gateway.trim() == ip_str && !ip_str.is_empty() {
+                return Err(anyhow!(
+                    "requested IP address {} is the gateway address of network '{}'",
+                    ip_str,
+                    net.name
+                ));
+            }
+            for ep in net.containers.values() {
+                if ep.container_id == exclude_container_id
+                    || ep.container_name == exclude_container_name
+                {
+                    continue;
+                }
+                let held = ep.ipv4_address == ip_str
+                    || ep.ipv6_address == ip_str
+                    || ep.ips.iter().any(|(assigned, _, _)| assigned == ip_str);
+                if held {
+                    return Err(anyhow!(
+                        "requested IP address {} is already in use by container '{}' on network '{}'",
+                        ip_str,
+                        ep.container_name,
+                        net.name
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn connect_container_with_ips_and_aliases(
         &self,
@@ -1088,6 +1178,8 @@ impl NetworkStore {
                         network_name
                     )
                 })?;
+
+            Self::validate_static_ips(net, requested_static_ips, container_id, container_name)?;
 
             if let Some(ep) = net.containers.get_mut(container_id) {
                 for sip in requested_static_ips {
