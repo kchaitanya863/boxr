@@ -249,7 +249,7 @@ impl ComposeProject {
             for v in vols {
                 if let Some((src, dest)) = v.split_once(':') {
                     if !src.starts_with('/') && !src.starts_with('.') && !src.starts_with('~') {
-                        vol_vec.push(format!("{}_{}:{}", self.name, src, dest));
+                        vol_vec.push(format!("{}:{}", self.scoped_volume_name(src), dest));
                     } else {
                         vol_vec.push(v.clone());
                     }
@@ -285,19 +285,19 @@ impl ComposeProject {
         let svc_net = if let Some(ref nm) = svc.network_mode {
             nm.clone()
         } else if let Some(first) = net_names.first() {
-            format!("{}_{}", self.name, first)
+            self.scoped_network_name(first)
         } else {
-            format!("{}_default", self.name)
+            self.scoped_network_name("default")
         };
 
         let mut attached_nets = Vec::new();
         if svc.network_mode.is_none() {
             attached_nets.push(svc_net.clone());
             for net_name in &net_names {
-                attached_nets.push(format!("{}_{}", self.name, net_name));
+                attached_nets.push(self.scoped_network_name(net_name));
             }
             if net_names.is_empty() {
-                let default_net = format!("{}_default", self.name);
+                let default_net = self.scoped_network_name("default");
                 if !attached_nets.contains(&default_net) {
                     attached_nets.push(default_net);
                 }
@@ -407,6 +407,42 @@ impl ComposeProject {
             }
         });
 
+        // Resource limits: deploy.resources.limits is the current form,
+        // mem_limit and cpus are the legacy service fields. Either way
+        // they must reach the container instead of being dropped.
+        let deploy_limits = svc
+            .deploy
+            .as_ref()
+            .and_then(|d| d.resources.as_ref())
+            .and_then(|r| r.limits.as_ref());
+        let deploy_reservations = svc
+            .deploy
+            .as_ref()
+            .and_then(|d| d.resources.as_ref())
+            .and_then(|r| r.reservations.as_ref());
+        let memory = svc
+            .mem_limit
+            .as_ref()
+            .and_then(yaml_scalar_string)
+            .or_else(|| deploy_limits.and_then(|l| l.memory.clone()));
+        let memory_reservation = deploy_reservations.and_then(|r| r.memory.clone());
+        let cpus = svc.cpus.as_ref().and_then(yaml_scalar_string).or_else(|| {
+            deploy_limits
+                .and_then(|l| l.cpus.as_ref())
+                .and_then(yaml_scalar_string)
+        });
+        let (log_driver, log_opt) = match &svc.logging {
+            Some(logging) => (
+                logging.driver.clone().map(|d| vec![d]).unwrap_or_default(),
+                logging.options_vec(),
+            ),
+            None => (Vec::new(), Vec::new()),
+        };
+        let stop_timeout = svc
+            .stop_grace_period
+            .as_deref()
+            .and_then(parse_compose_duration_secs);
+
         Ok(RunArgs {
             registry_auth: Default::default(),
             interactive: svc.stdin_open.unwrap_or(false),
@@ -424,13 +460,13 @@ impl ComposeProject {
             ports: port_vec,
             volumes: vol_vec,
             image_volume: None,
-            memory: None,
+            memory,
             kernel_memory: None,
             labels: labels_vec,
             dns: svc.dns.as_ref().map(|d| d.paths()).unwrap_or_default(),
             cidfile: None,
             conmon_pidfile: None,
-            cpus: None,
+            cpus,
             pids_limit: None,
             rootless: true,
             restart: svc.restart.clone().unwrap_or_else(|| "no".to_string()),
@@ -465,7 +501,7 @@ impl ComposeProject {
             read_only: svc.read_only.unwrap_or(false),
             http_proxy: false,
             read_only_tmpfs: None,
-            init: false,
+            init: svc.init.unwrap_or(false),
             tmpfs: Vec::new(),
             devices: svc.devices.clone().unwrap_or_default(),
             cdi_spec_dir: Vec::new(),
@@ -473,7 +509,7 @@ impl ComposeProject {
             cpu_shares: None,
             cpuset_cpus: None,
             memory_swap: None,
-            memory_reservation: None,
+            memory_reservation,
             dns_search: svc
                 .dns_search
                 .as_ref()
@@ -482,7 +518,7 @@ impl ComposeProject {
             dns_option: svc.dns_opt.clone().unwrap_or_default(),
             expose: svc.expose.clone().unwrap_or_default(),
             sysctl: Vec::new(),
-            stop_timeout: None,
+            stop_timeout,
             stop_signal: svc.stop_signal.clone(),
             annotations: Vec::new(),
             ulimits: Vec::new(),
@@ -526,8 +562,8 @@ impl ComposeProject {
             pod_id_file: None,
             pull: None,
             quiet: false,
-            log_driver: vec![],
-            log_opt: Vec::new(),
+            log_driver,
+            log_opt,
             oom_kill_disable: false,
             oom_score_adj: None,
             group_add: Vec::new(),

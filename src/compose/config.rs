@@ -215,7 +215,17 @@ where
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct ComposeVolumeConfig {
+    pub name: Option<String>,
+    pub external: Option<bool>,
     pub driver: Option<String>,
+    pub driver_opts: Option<HashMap<String, serde_yaml::Value>>,
+    pub labels: Option<LabelsConfig>,
+}
+
+impl ComposeVolumeConfig {
+    pub fn is_external(&self) -> bool {
+        self.external.unwrap_or(false)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -234,6 +244,8 @@ pub struct ComposeIpamConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct ComposeNetworkConfig {
+    pub name: Option<String>,
+    pub external: Option<bool>,
     pub driver: Option<String>,
     pub driver_opts: Option<HashMap<String, serde_yaml::Value>>,
     pub ipam: Option<ComposeIpamConfig>,
@@ -244,6 +256,10 @@ pub struct ComposeNetworkConfig {
 }
 
 impl ComposeNetworkConfig {
+    pub fn is_external(&self) -> bool {
+        self.external.unwrap_or(false)
+    }
+
     pub fn driver_opts_map(&self) -> HashMap<String, String> {
         let mut out = HashMap::new();
         if let Some(opts) = &self.driver_opts {
@@ -539,6 +555,29 @@ impl DependsOnConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct ComposeLoggingConfig {
+    pub driver: Option<String>,
+    pub options: Option<HashMap<String, serde_yaml::Value>>,
+}
+
+impl ComposeLoggingConfig {
+    /// Log options as `key=value` strings, sorted for stable run args.
+    pub fn options_vec(&self) -> Vec<String> {
+        let mut out: Vec<String> = self
+            .options
+            .as_ref()
+            .map(|opts| {
+                opts.iter()
+                    .filter_map(|(k, v)| yaml_scalar_string(v).map(|v| format!("{}={}", k, v)))
+                    .collect()
+            })
+            .unwrap_or_default();
+        out.sort();
+        out
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct ServiceConfig {
     pub image: Option<String>,
     pub build: Option<BuildConfig>,
@@ -582,6 +621,47 @@ pub struct ServiceConfig {
     pub expose: Option<Vec<String>>,
     pub cap_add: Option<Vec<String>>,
     pub cap_drop: Option<Vec<String>>,
+    pub init: Option<bool>,
+    pub logging: Option<ComposeLoggingConfig>,
+    pub mem_limit: Option<serde_yaml::Value>,
+    pub cpus: Option<serde_yaml::Value>,
+    pub stop_grace_period: Option<String>,
+}
+
+/// Parse a Compose duration such as `7s`, `1m30s`, or `500ms` into whole
+/// seconds, rounding up so a sub-second grace period still grants time.
+pub fn parse_compose_duration_secs(raw: &str) -> Option<u64> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    if let Ok(secs) = raw.parse::<u64>() {
+        return Some(secs);
+    }
+    let mut total_ms: u64 = 0;
+    let mut rest = raw;
+    while !rest.is_empty() {
+        let digit_len = rest.chars().take_while(|c| c.is_ascii_digit()).count();
+        if digit_len == 0 {
+            return None;
+        }
+        let (num, after) = rest.split_at(digit_len);
+        let value: u64 = num.parse().ok()?;
+        let (mult_ms, consumed) = if let Some(r) = after.strip_prefix("ms") {
+            (1u64, after.len() - r.len())
+        } else if let Some(r) = after.strip_prefix('s') {
+            (1000, after.len() - r.len())
+        } else if let Some(r) = after.strip_prefix('m') {
+            (60_000, after.len() - r.len())
+        } else if let Some(r) = after.strip_prefix('h') {
+            (3_600_000, after.len() - r.len())
+        } else {
+            return None;
+        };
+        total_ms = total_ms.checked_add(value.checked_mul(mult_ms)?)?;
+        rest = &after[consumed..];
+    }
+    Some(total_ms.div_ceil(1000))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

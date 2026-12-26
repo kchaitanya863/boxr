@@ -627,3 +627,186 @@ fn test_service_config_hash_changes_with_environment() {
     );
     assert_eq!(existing_config_hash("/nonexistent-bundle"), None);
 }
+
+#[test]
+fn test_compose_extends_same_file_inherits_and_overrides() {
+    let yaml = r#"
+services:
+  base:
+    image: alpine:latest
+    environment:
+      - FROM_BASE=yes
+      - SHARED=base
+    command: ["sh", "-c", "echo base"]
+    profiles: ["template"]
+  app:
+    extends: base
+    environment:
+      - SHARED=app
+"#;
+    let project = ComposeProject::from_str(yaml, "extendstest").unwrap();
+    let app = &project.compose.services["app"];
+    assert_eq!(app.image.as_deref(), Some("alpine:latest"));
+    assert!(app.profiles.is_empty(), "profiles must not be inherited");
+    let env = app.environment.as_ref().unwrap().to_vec();
+    assert!(env.contains(&"FROM_BASE=yes".to_string()), "{env:?}");
+    assert!(env.contains(&"SHARED=app".to_string()), "{env:?}");
+    assert!(!env.contains(&"SHARED=base".to_string()), "{env:?}");
+    let args = project
+        .build_service_run_args("app", app, "extendstest-app-1", "alpine:latest", true)
+        .unwrap();
+    assert_eq!(args.command, vec!["sh", "-c", "echo base"]);
+}
+
+#[test]
+fn test_compose_extends_other_file() {
+    let dir = tempdir().unwrap();
+    fs::write(
+        dir.path().join("base.yaml"),
+        "services:\n  base:\n    image: alpine:latest\n    environment: [\"FROM_FILE=yes\"]\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("compose.yaml"),
+        "name: extendfile\nservices:\n  app:\n    extends:\n      file: base.yaml\n      service: base\n    command: [\"sleep\", \"5\"]\n",
+    )
+    .unwrap();
+    let project = ComposeProject::load(&dir.path().join("compose.yaml")).unwrap();
+    let app = &project.compose.services["app"];
+    assert_eq!(app.image.as_deref(), Some("alpine:latest"));
+    let env = app.environment.as_ref().unwrap().to_vec();
+    assert!(env.contains(&"FROM_FILE=yes".to_string()), "{env:?}");
+}
+
+#[test]
+fn test_compose_extends_undefined_and_cycle_are_errors() {
+    let yaml = "services:\n  app:\n    extends: nope\n";
+    let err = match ComposeProject::from_str(yaml, "extenderr") {
+        Ok(_) => panic!("expected error"),
+        Err(e) => e,
+    };
+    assert!(err.to_string().contains("undefined service"), "{err}");
+
+    let yaml = "services:\n  a:\n    extends: b\n  b:\n    extends: a\n";
+    let err = match ComposeProject::from_str(yaml, "extendcycle") {
+        Ok(_) => panic!("expected error"),
+        Err(e) => e,
+    };
+    assert!(
+        err.to_string().contains("cyclic") || err.to_string().contains("itself"),
+        "{err}"
+    );
+}
+
+#[test]
+fn test_compose_limits_logging_init_reach_run_args() {
+    let dir = tempdir().unwrap();
+    let yaml = r#"
+services:
+  app:
+    image: alpine:latest
+    init: true
+    stop_grace_period: 7s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10k"
+        max-file: "3"
+    deploy:
+      resources:
+        limits:
+          memory: 64M
+          cpus: "0.50"
+  legacy:
+    image: alpine:latest
+    mem_limit: 32m
+    cpus: 0.25
+"#;
+    let mut project = ComposeProject::from_str(yaml, "limittest").unwrap();
+    project.compose_file_path = dir.path().join("compose.yaml");
+    let app = &project.compose.services["app"];
+    let args = project
+        .build_service_run_args("app", app, "limittest-app-1", "alpine:latest", true)
+        .unwrap();
+    assert!(args.init);
+    assert_eq!(args.stop_timeout, Some(7));
+    assert_eq!(args.memory.as_deref(), Some("64M"));
+    assert_eq!(args.cpus.as_deref(), Some("0.50"));
+    assert_eq!(args.log_driver, vec!["json-file".to_string()]);
+    assert!(
+        args.log_opt.contains(&"max-size=10k".to_string()),
+        "{:?}",
+        args.log_opt
+    );
+    assert!(
+        args.log_opt.contains(&"max-file=3".to_string()),
+        "{:?}",
+        args.log_opt
+    );
+
+    let legacy = &project.compose.services["legacy"];
+    let args = project
+        .build_service_run_args(
+            "legacy",
+            legacy,
+            "limittest-legacy-1",
+            "alpine:latest",
+            true,
+        )
+        .unwrap();
+    assert_eq!(args.memory.as_deref(), Some("32m"));
+    assert_eq!(args.cpus.as_deref(), Some("0.25"));
+}
+
+#[test]
+fn test_compose_external_scoped_names() {
+    let yaml = r#"
+services:
+  app:
+    image: alpine:latest
+    networks: [extnet, front]
+    volumes:
+      - extvol:/data
+      - localvol:/local
+networks:
+  extnet:
+    external: true
+    name: realnet
+  front:
+    name: frontnet
+volumes:
+  extvol:
+    external: true
+    name: realvol
+  localvol:
+"#;
+    let project = ComposeProject::from_str(yaml, "exttest").unwrap();
+    assert_eq!(project.scoped_network_name("extnet"), "realnet");
+    assert_eq!(project.scoped_network_name("front"), "frontnet");
+    assert_eq!(project.scoped_network_name("default"), "exttest_default");
+    assert!(project.network_is_external("extnet"));
+    assert!(!project.network_is_external("front"));
+    assert_eq!(project.scoped_volume_name("extvol"), "realvol");
+    assert_eq!(project.scoped_volume_name("localvol"), "exttest_localvol");
+    assert!(project.volume_is_external("extvol"));
+
+    let dir = tempdir().unwrap();
+    let mut project = project;
+    project.compose_file_path = dir.path().join("compose.yaml");
+    let app = &project.compose.services["app"];
+    let args = project
+        .build_service_run_args("app", app, "exttest-app-1", "alpine:latest", true)
+        .unwrap();
+    assert_eq!(args.network, "realnet");
+    assert!(
+        args.volumes.contains(&"realvol:/data".to_string()),
+        "{:?}",
+        args.volumes
+    );
+    assert!(
+        args.volumes
+            .contains(&"exttest_localvol:/local".to_string()),
+        "{:?}",
+        args.volumes
+    );
+}

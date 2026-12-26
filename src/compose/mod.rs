@@ -55,6 +55,12 @@ pub fn service_config_hash(args: &crate::cli::RunArgs) -> String {
         "tty": args.tty,
         "interactive": args.interactive,
         "stop_signal": args.stop_signal,
+        "stop_timeout": args.stop_timeout,
+        "init": args.init,
+        "memory": args.memory,
+        "cpus": args.cpus,
+        "log_driver": args.log_driver,
+        "log_opt": args.log_opt,
         "health_cmd": args.health_cmd,
         "ip": args.ip,
         "ip6": args.ip6,
@@ -393,6 +399,176 @@ pub fn normalize_project_name(raw: &str) -> String {
         .to_string()
 }
 
+/// Resolve `extends:` in a parsed Compose document in place.
+///
+/// Both forms are supported: `extends: base` for a service in the same
+/// file and `extends: {file: other.yaml, service: base}` for another
+/// file (resolved relative to `base_dir`). The base service definition
+/// is merged under the extending service with the same merge rules used
+/// for multiple Compose files, so environment and labels combine by key
+/// while command and entrypoint replace. `profiles` is not inherited:
+/// a profiled base service used only as a template must not hide the
+/// extending service from a plain `compose up`.
+pub fn resolve_compose_extends(
+    doc: &mut serde_yaml::Value,
+    base_dir: &Path,
+    env: &HashMap<String, String>,
+) -> Result<()> {
+    let mut visiting: Vec<String> = Vec::new();
+    resolve_extends_in_doc(doc, base_dir, env, &mut visiting)
+}
+
+fn resolve_extends_in_doc(
+    doc: &mut serde_yaml::Value,
+    base_dir: &Path,
+    env: &HashMap<String, String>,
+    visiting: &mut Vec<String>,
+) -> Result<()> {
+    use serde_yaml::Value;
+    let service_names: Vec<String> = match doc.get("services") {
+        Some(Value::Mapping(services)) => services
+            .keys()
+            .filter_map(|k| k.as_str().map(str::to_string))
+            .collect(),
+        _ => return Ok(()),
+    };
+    for name in service_names {
+        resolve_service_extends(doc, &name, base_dir, env, visiting)?;
+    }
+    Ok(())
+}
+
+fn resolve_service_extends(
+    doc: &mut serde_yaml::Value,
+    service: &str,
+    base_dir: &Path,
+    env: &HashMap<String, String>,
+    visiting: &mut Vec<String>,
+) -> Result<()> {
+    use serde_yaml::Value;
+    let extends = match doc
+        .get("services")
+        .and_then(|services| services.get(service))
+        .and_then(|svc| svc.get("extends"))
+    {
+        Some(value) => value.clone(),
+        None => return Ok(()),
+    };
+    let (base_service, base_file) = match &extends {
+        Value::String(name) => (name.clone(), None),
+        Value::Mapping(map) => {
+            let name = map
+                .get(Value::String("service".to_string()))
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| {
+                    anyhow!("service '{}' extends is missing the service name", service)
+                })?
+                .to_string();
+            let file = map
+                .get(Value::String("file".to_string()))
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+            (name, file)
+        }
+        _ => {
+            return Err(anyhow!(
+                "service '{}' has an invalid extends value",
+                service
+            ));
+        }
+    };
+
+    let visit_key = format!(
+        "{}:{}",
+        base_file.as_deref().unwrap_or("<same file>"),
+        base_service
+    );
+    if visiting.contains(&visit_key) {
+        return Err(anyhow!(
+            "cyclic extends detected involving service '{}'",
+            base_service
+        ));
+    }
+
+    // Load the base service definition, resolving its own extends first.
+    let mut base_def = if let Some(file) = &base_file {
+        let path = if Path::new(file).is_absolute() {
+            PathBuf::from(file)
+        } else {
+            base_dir.join(file)
+        };
+        let content = fs::read_to_string(&path).with_context(|| {
+            format!(
+                "service '{}' extends file {:?} could not be read",
+                service, path
+            )
+        })?;
+        let mut other: Value = serde_yaml::from_str(&content)
+            .map_err(|e| anyhow!("Failed to parse YAML compose file {:?}: {}", path, e))?;
+        interpolate::interpolate_yaml(&mut other, env)?;
+        let other_dir = path
+            .parent()
+            .filter(|d| !d.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."))
+            .to_path_buf();
+        visiting.push(visit_key.clone());
+        let resolved =
+            resolve_service_extends(&mut other, &base_service, &other_dir, env, visiting);
+        visiting.pop();
+        resolved?;
+        other
+            .get("services")
+            .and_then(|services| services.get(base_service.as_str()))
+            .cloned()
+            .ok_or_else(|| {
+                anyhow!(
+                    "service '{}' extends undefined service '{}' in {:?}",
+                    service,
+                    base_service,
+                    path
+                )
+            })?
+    } else {
+        if base_service == service {
+            return Err(anyhow!("service '{}' extends itself", service));
+        }
+        visiting.push(visit_key.clone());
+        let resolved = resolve_service_extends(doc, &base_service, base_dir, env, visiting);
+        visiting.pop();
+        resolved?;
+        doc.get("services")
+            .and_then(|services| services.get(base_service.as_str()))
+            .cloned()
+            .ok_or_else(|| {
+                anyhow!(
+                    "service '{}' extends undefined service '{}'",
+                    service,
+                    base_service
+                )
+            })?
+    };
+
+    if let Value::Mapping(base_map) = &mut base_def {
+        base_map.remove(Value::String("profiles".to_string()));
+        base_map.remove(Value::String("extends".to_string()));
+    }
+
+    let services = doc
+        .get_mut("services")
+        .and_then(|services| services.as_mapping_mut())
+        .ok_or_else(|| anyhow!("compose file has no services mapping"))?;
+    let overlay = services
+        .get_mut(Value::String(service.to_string()))
+        .ok_or_else(|| anyhow!("service '{}' disappeared during extends", service))?;
+    if let Value::Mapping(overlay_map) = overlay {
+        overlay_map.remove(Value::String("extends".to_string()));
+    }
+    let overlay = overlay.clone();
+    merge_yaml_value(&mut base_def, overlay, None);
+    services.insert(Value::String(service.to_string()), base_def);
+    Ok(())
+}
+
 pub struct ComposeProject {
     pub name: String,
     pub compose_file_path: PathBuf,
@@ -401,8 +577,15 @@ pub struct ComposeProject {
 
 impl ComposeProject {
     pub fn from_str(content: &str, project_name: &str) -> Result<Self> {
-        let compose: ComposeFile =
-            serde_yaml::from_str(content).context("Failed to parse YAML compose file")?;
+        let mut doc: serde_yaml::Value = serde_yaml::from_str(content)
+            .map_err(|e| anyhow!("Failed to parse YAML compose file: {}", e))?;
+        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let env = interpolate::project_env(&cwd);
+        resolve_compose_extends(&mut doc, &cwd, &env)?;
+        let merged = serde_yaml::to_string(&doc)
+            .map_err(|e| anyhow!("Failed to parse YAML compose file: {}", e))?;
+        let compose: ComposeFile = serde_yaml::from_str(&merged)
+            .map_err(|e| anyhow!("Failed to parse YAML compose file: {}", e))?;
 
         Ok(Self {
             name: project_name.to_string(),
@@ -462,7 +645,8 @@ impl ComposeProject {
                 Some(base) => merge_compose_yaml(base, doc),
             }
         }
-        let root = root.unwrap();
+        let mut root = root.unwrap();
+        resolve_compose_extends(&mut root, &project_dir, &env)?;
         // Round trip through YAML text: custom deserializers that read
         // serde_yaml::Value (long syntax ports, file modes, extra_hosts)
         // do not work through from_value.
@@ -498,6 +682,51 @@ impl ComposeProject {
             compose_file_path: compose_path,
             compose,
         })
+    }
+
+    /// The real network name for a top-level network key. An explicit
+    /// `name:` wins over the project-prefixed default; this is also how
+    /// an external network is found.
+    pub fn scoped_network_name(&self, key: &str) -> String {
+        if let Some(cfg) = self.compose.networks.get(key).and_then(|c| c.as_ref()) {
+            if let Some(name) = cfg.name.as_ref().filter(|n| !n.trim().is_empty()) {
+                return name.clone();
+            }
+            if cfg.is_external() {
+                return key.to_string();
+            }
+        }
+        format!("{}_{}", self.name, key)
+    }
+
+    pub fn network_is_external(&self, key: &str) -> bool {
+        self.compose
+            .networks
+            .get(key)
+            .and_then(|c| c.as_ref())
+            .is_some_and(|cfg| cfg.is_external())
+    }
+
+    /// The real volume name for a top-level volume key, honouring an
+    /// explicit `name:` and external volumes the same way as networks.
+    pub fn scoped_volume_name(&self, key: &str) -> String {
+        if let Some(cfg) = self.compose.volumes.get(key).and_then(|c| c.as_ref()) {
+            if let Some(name) = cfg.name.as_ref().filter(|n| !n.trim().is_empty()) {
+                return name.clone();
+            }
+            if cfg.is_external() {
+                return key.to_string();
+            }
+        }
+        format!("{}_{}", self.name, key)
+    }
+
+    pub fn volume_is_external(&self, key: &str) -> bool {
+        self.compose
+            .volumes
+            .get(key)
+            .and_then(|c| c.as_ref())
+            .is_some_and(|cfg| cfg.is_external())
     }
 
     /// Compute topological ordering of services based on depends_on
@@ -558,7 +787,7 @@ impl ComposeProject {
     /// Ensure project networks exist in NetworkStore (custom networks + default network)
     pub fn ensure_networks(&self) -> Result<Vec<String>> {
         let net_store = NetworkStore::new();
-        let default_net_name = format!("{}_default", self.name);
+        let default_net_name = self.scoped_network_name("default");
         let mut created = Vec::new();
 
         let apply_net_cfg =
@@ -620,15 +849,33 @@ impl ComposeProject {
             .networks
             .get("default")
             .and_then(|o| o.as_ref());
-        apply_net_cfg(&default_net_name, def_cfg)?;
+        if self.network_is_external("default") {
+            if net_store.find(&default_net_name).is_none() {
+                return Err(anyhow!(
+                    "external network '{}' not found; create it before running compose up",
+                    default_net_name
+                ));
+            }
+        } else {
+            apply_net_cfg(&default_net_name, def_cfg)?;
+        }
         created.push(default_net_name);
 
         for (net_name, cfg_opt) in &self.compose.networks {
             if net_name == "default" {
                 continue;
             }
-            let scoped_net = format!("{}_{}", self.name, net_name);
-            apply_net_cfg(&scoped_net, cfg_opt.as_ref())?;
+            let scoped_net = self.scoped_network_name(net_name);
+            if self.network_is_external(net_name) {
+                if net_store.find(&scoped_net).is_none() {
+                    return Err(anyhow!(
+                        "external network '{}' not found; create it before running compose up",
+                        scoped_net
+                    ));
+                }
+            } else {
+                apply_net_cfg(&scoped_net, cfg_opt.as_ref())?;
+            }
             created.push(scoped_net);
         }
         Ok(created)
@@ -956,13 +1203,13 @@ impl ComposeProject {
         // Ensure project networks (custom networks declared in compose file, plus default network)
         let _ = self.ensure_networks()?;
         let net_store = NetworkStore::new();
-        let default_net_name = format!("{}_default", self.name);
+        let default_net_name = self.scoped_network_name("default");
 
         // Helper to resolve the primary network name for a service
         let service_primary_network = |svc: &ServiceConfig| -> String {
             if let Some(nets) = &svc.networks {
                 if let Some(first) = nets.network_names().first() {
-                    return format!("{}_{}", self.name, first);
+                    return self.scoped_network_name(first);
                 }
             }
             default_net_name.clone()
@@ -986,7 +1233,7 @@ impl ComposeProject {
                 let mut mac_ov = svc.mac_address.clone();
                 if let Some(nets) = &svc.networks {
                     for net_name in nets.network_names() {
-                        let scoped_net = format!("{}_{}", self.name, net_name);
+                        let scoped_net = self.scoped_network_name(&net_name);
                         let mut net_aliases = vec![svc_name.clone()];
                         let mut net_ip = None;
                         let mut net_ip6 = None;
@@ -1046,11 +1293,18 @@ impl ComposeProject {
             .map(|(idx, svc)| (svc.clone(), 28000 + idx as u16))
             .collect();
 
-        // Ensure project volumes
+        // Ensure project volumes. External volumes must already exist
+        // and are never created by compose.
         let vol_store = VolumeStore::new();
         for vol_name in self.compose.volumes.keys() {
-            let scoped_vol = format!("{}_{}", self.name, vol_name);
+            let scoped_vol = self.scoped_volume_name(vol_name);
             if vol_store.find(&scoped_vol).is_none() {
+                if self.volume_is_external(vol_name) {
+                    return Err(anyhow!(
+                        "external volume '{}' not found; create it before running compose up",
+                        scoped_vol
+                    ));
+                }
                 let _ = vol_store.create(Some(&scoped_vol), None);
             }
         }
@@ -1183,7 +1437,7 @@ impl ComposeProject {
                     if let Some(created_c) = ContainerStore::new().find(&container_name) {
                         if let Some(nets) = &svc.networks {
                             for net_name in nets.network_names() {
-                                let scoped_net = format!("{}_{}", self.name, net_name);
+                                let scoped_net = self.scoped_network_name(&net_name);
                                 let mut net_aliases = vec![svc_name.clone()];
                                 let mut net_ip = None;
                                 let mut net_ip6 = None;
@@ -1311,16 +1565,30 @@ impl ComposeProject {
         if remove_volumes {
             let vol_store = VolumeStore::new();
             for vol_name in self.compose.volumes.keys() {
-                let scoped_vol = format!("{}_{}", self.name, vol_name);
+                if self.volume_is_external(vol_name) {
+                    continue;
+                }
+                let scoped_vol = self.scoped_volume_name(vol_name);
                 let _ = vol_store.remove(&scoped_vol);
             }
         }
 
         let net_store = NetworkStore::new();
-        let default_net_name = format!("{}_default", self.name);
+        let default_net_name = self.scoped_network_name("default");
         let mut all_project_nets = vec![default_net_name.clone()];
+        let mut removable_nets = Vec::new();
+        if !self.network_is_external("default") {
+            removable_nets.push(default_net_name.clone());
+        }
         for net_name in self.compose.networks.keys() {
-            all_project_nets.push(format!("{}_{}", self.name, net_name));
+            if net_name == "default" {
+                continue;
+            }
+            let scoped_net = self.scoped_network_name(net_name);
+            all_project_nets.push(scoped_net.clone());
+            if !self.network_is_external(net_name) {
+                removable_nets.push(scoped_net);
+            }
         }
 
         for (svc_name, svc) in &self.compose.services {
@@ -1337,7 +1605,7 @@ impl ComposeProject {
                 let _ = net_store.cleanup_container_endpoints(&container_name, svc_name);
             }
         }
-        for pnet in all_project_nets {
+        for pnet in removable_nets {
             let _ = net_store.remove_with_force(&pnet, true);
         }
 

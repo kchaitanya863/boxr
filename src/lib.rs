@@ -5606,6 +5606,15 @@ pub async fn run_container_with_output(
         }
         annotations.insert("boxr.stop_signal".to_string(), sig.clone());
     }
+    if let Some(shares) = args.cpu_shares {
+        annotations.insert("boxr.cpu_shares".to_string(), shares.to_string());
+    }
+    if let Some(cpus) = &args.cpuset_cpus {
+        annotations.insert("boxr.cpuset_cpus".to_string(), cpus.clone());
+    }
+    if let Some(mems) = &args.cpuset_mems {
+        annotations.insert("boxr.cpuset_mems".to_string(), mems.clone());
+    }
     let net_mode = network::pasta::NetworkMode::parse(&args.network);
     if net_mode == network::pasta::NetworkMode::Pasta
         && !network::pasta::PastaDriver::is_available()
@@ -7334,6 +7343,13 @@ pub(crate) fn get_process_tree_pids(root_pids: &[i32]) -> Vec<i32> {
     all_pids.into_iter().collect()
 }
 
+/// Read one annotation from a container bundle config.json.
+pub(crate) fn read_bundle_annotation(bundle_path: &std::path::Path, key: &str) -> Option<String> {
+    let content = fs::read_to_string(bundle_path.join("config.json")).ok()?;
+    let spec: crate::oci::runtime::Spec = serde_json::from_str(&content).ok()?;
+    spec.annotations.as_ref().and_then(|a| a.get(key).cloned())
+}
+
 pub fn stop_container(container: &str, signal: Option<&str>) -> Result<()> {
     stop_container_with_home_and_timeout(container, signal, None, None, false, None)
 }
@@ -7535,7 +7551,21 @@ pub fn stop_container_with_home_and_timeout(
     let sig_num = if let Some(s) = signal {
         runtime::kill::ContainerKiller::parse_signal(s).unwrap_or(libc::SIGTERM)
     } else {
-        libc::SIGTERM
+        // No explicit signal: honour --stop-signal / compose
+        // stop_signal recorded on the bundle, then the image
+        // STOPSIGNAL, and only then fall back to SIGTERM. Inspect
+        // already reported this signal; stop used to ignore it.
+        let bundle_for_signal = std::path::PathBuf::from(&c.bundle_path);
+        let configured =
+            read_bundle_annotation(&bundle_for_signal, "boxr.stop_signal").or_else(|| {
+                storage::ImageStore::new()
+                    .find(&c.image)
+                    .and_then(|img| img.config.config.as_ref()?.stop_signal.clone())
+            });
+        configured
+            .as_deref()
+            .and_then(|s| runtime::kill::ContainerKiller::parse_signal(s).ok())
+            .unwrap_or(libc::SIGTERM)
     };
 
     let mut used_sigkill = false;
@@ -9978,6 +10008,18 @@ pub fn inspect_target(args: &cli::InspectArgs) -> Result<()> {
                         "IDMappings": id_mappings_val,
                         "ConsoleSize": console_size,
                         "NanoCpus": nano_cpus,
+                        "CpuShares": annotations
+                            .get("boxr.cpu_shares")
+                            .and_then(|v| v.parse::<u64>().ok())
+                            .unwrap_or(0),
+                        "CpusetCpus": annotations
+                            .get("boxr.cpuset_cpus")
+                            .cloned()
+                            .unwrap_or_default(),
+                        "CpusetMems": annotations
+                            .get("boxr.cpuset_mems")
+                            .cloned()
+                            .unwrap_or_default(),
                         "Ulimits": host_ulimits_for_inspect(&bundle_path),
                         "LogConfig": log_config,
                         "AutoRemove": bundle_auto_remove(&bundle_path)
@@ -19395,6 +19437,15 @@ async fn create_only_container_after_pod_prep(
             cli::usage_errors::bail_usage!(e);
         }
         annotations.insert("boxr.stop_signal".to_string(), sig.clone());
+    }
+    if let Some(shares) = args.cpu_shares {
+        annotations.insert("boxr.cpu_shares".to_string(), shares.to_string());
+    }
+    if let Some(cpus) = &args.cpuset_cpus {
+        annotations.insert("boxr.cpuset_cpus".to_string(), cpus.clone());
+    }
+    if let Some(mems) = &args.cpuset_mems {
+        annotations.insert("boxr.cpuset_mems".to_string(), mems.clone());
     }
     if args.privileged {
         annotations.insert("boxr.privileged".to_string(), "true".to_string());
