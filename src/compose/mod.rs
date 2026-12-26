@@ -306,6 +306,19 @@ pub fn validate_service_scale(svc_name: &str, svc: &ServiceConfig, count: u32) -
     Ok(())
 }
 
+/// Docker Compose project names are lowercase alphanumerics, dashes and
+/// underscores, starting with a letter or digit.
+pub fn normalize_project_name(raw: &str) -> String {
+    let lowered = raw.trim().to_lowercase();
+    let cleaned: String = lowered
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .collect();
+    cleaned
+        .trim_start_matches(|c: char| !c.is_ascii_alphanumeric())
+        .to_string()
+}
+
 pub struct ComposeProject {
     pub name: String,
     pub compose_file_path: PathBuf,
@@ -328,9 +341,20 @@ impl ComposeProject {
         Self::load_multiple(&[path.to_path_buf()])
     }
 
+    pub fn load_with_options(path: &Path, project_name_override: Option<&str>) -> Result<Self> {
+        Self::load_multiple_with_options(&[path.to_path_buf()], project_name_override)
+    }
+
     /// Load one or more Compose files in order, merging later files over
     /// earlier ones (the base plus override pattern).
     pub fn load_multiple(paths: &[PathBuf]) -> Result<Self> {
+        Self::load_multiple_with_options(paths, None)
+    }
+
+    pub fn load_multiple_with_options(
+        paths: &[PathBuf],
+        project_name_override: Option<&str>,
+    ) -> Result<Self> {
         if paths.is_empty() {
             return Err(anyhow!("no compose file given"));
         }
@@ -373,19 +397,26 @@ impl ComposeProject {
         let compose: ComposeFile = serde_yaml::from_str(&merged)
             .map_err(|e| anyhow!("Failed to parse YAML compose file: {}", e))?;
 
-        let project_name = std::env::var("COMPOSE_PROJECT_NAME")
-            .ok()
-            .filter(|s| !s.is_empty())
+        // Precedence, matching Docker Compose: -p/--project-name, then
+        // COMPOSE_PROJECT_NAME, then the top-level name in the file, then
+        // the directory name.
+        let project_name = project_name_override
+            .map(|s| s.to_string())
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                std::env::var("COMPOSE_PROJECT_NAME")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+            })
+            .or_else(|| compose.name.clone().filter(|s| !s.trim().is_empty()))
             .or_else(|| {
                 project_dir
                     .file_name()
                     .and_then(|n| n.to_str())
-                    .map(|s| {
-                        s.trim_start_matches(|c: char| !c.is_ascii_alphanumeric())
-                            .to_string()
-                    })
-                    .filter(|s| !s.is_empty())
+                    .map(|s| s.to_string())
             })
+            .map(|s| normalize_project_name(&s))
+            .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "compose".to_string());
 
         Ok(Self {
@@ -529,11 +560,58 @@ impl ComposeProject {
         Ok(created)
     }
 
+    /// Profiles activated through COMPOSE_PROFILES (comma separated).
+    pub fn profiles_from_env() -> Vec<String> {
+        std::env::var("COMPOSE_PROFILES")
+            .map(|v| {
+                v.split(',')
+                    .map(|p| p.trim().to_string())
+                    .filter(|p| !p.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     /// Resolve which services `compose up` should start (Docker parity: includes dependencies).
     pub fn services_for_up(&self, requested: &[String], no_deps: bool) -> Result<Vec<String>> {
+        self.services_for_up_with_profiles(requested, no_deps, &Self::profiles_from_env())
+    }
+
+    pub fn services_for_up_with_profiles(
+        &self,
+        requested: &[String],
+        no_deps: bool,
+        active_profiles: &[String],
+    ) -> Result<Vec<String>> {
         let order = self.dependency_order()?;
         if requested.is_empty() {
-            return Ok(order);
+            // A service with profiles only starts when one of its profiles
+            // is active, or when an enabled service depends on it.
+            let mut needed: HashSet<String> = self
+                .compose
+                .services
+                .iter()
+                .filter(|(_, cfg)| {
+                    cfg.profiles.is_empty()
+                        || cfg.profiles.iter().any(|p| active_profiles.contains(p))
+                })
+                .map(|(name, _)| name.clone())
+                .collect();
+            if !no_deps {
+                let mut stack: Vec<String> = needed.iter().cloned().collect();
+                while let Some(svc) = stack.pop() {
+                    if let Some(cfg) = self.compose.services.get(&svc) {
+                        if let Some(deps) = &cfg.depends_on {
+                            for dep in deps.dependency_names() {
+                                if needed.insert(dep.clone()) {
+                                    stack.push(dep);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            return Ok(order.into_iter().filter(|s| needed.contains(s)).collect());
         }
         for name in requested {
             if !self.compose.services.contains_key(name) {
@@ -561,6 +639,117 @@ impl ComposeProject {
         }
 
         Ok(order.into_iter().filter(|s| needed.contains(s)).collect())
+    }
+
+    fn dependency_container(&self, dep: &str) -> Option<ContainerRecord> {
+        let store = ContainerStore::new();
+        if let Some(cname) = self
+            .compose
+            .services
+            .get(dep)
+            .and_then(|cfg| cfg.container_name.clone())
+        {
+            if let Some(rec) = store.find(&cname) {
+                return Some(rec);
+            }
+        }
+        store
+            .find(&format!("{}-{}-1", self.name, dep))
+            .or_else(|| store.find(&format!("{}_{}_1", self.name, dep)))
+    }
+
+    /// Honour depends_on long syntax conditions before a service starts.
+    fn wait_for_dependency_conditions(&self, svc_name: &str, svc: &ServiceConfig) -> Result<()> {
+        let Some(deps) = &svc.depends_on else {
+            return Ok(());
+        };
+        for (dep, condition) in deps.conditions() {
+            match condition.as_str() {
+                "service_started" => {}
+                "service_completed_successfully" | "service_healthy" => {
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+                    let none_since = std::time::Instant::now();
+                    loop {
+                        let rec = self.dependency_container(&dep).ok_or_else(|| {
+                            anyhow!(
+                                "Service '{}' depends on '{}' with condition {}, but '{}' has no container",
+                                svc_name,
+                                dep,
+                                condition,
+                                dep
+                            )
+                        })?;
+                        use crate::storage::ContainerStatus;
+                        match (&rec.status, condition.as_str()) {
+                            (ContainerStatus::Exited(0), "service_completed_successfully") => {
+                                break;
+                            }
+                            (ContainerStatus::Exited(code), _) => {
+                                return Err(anyhow!(
+                                    "Service '{}' did not start: dependency '{}' exited with code {} (condition {})",
+                                    svc_name,
+                                    dep,
+                                    code,
+                                    condition
+                                ));
+                            }
+                            (ContainerStatus::Failed(err), _) => {
+                                return Err(anyhow!(
+                                    "Service '{}' did not start: dependency '{}' failed: {} (condition {})",
+                                    svc_name,
+                                    dep,
+                                    err,
+                                    condition
+                                ));
+                            }
+                            _ => {}
+                        }
+                        if condition == "service_healthy" {
+                            use crate::health::HealthStatus;
+                            match rec.health_status {
+                                HealthStatus::Healthy => break,
+                                HealthStatus::Unhealthy => {
+                                    return Err(anyhow!(
+                                        "Service '{}' did not start: dependency '{}' is unhealthy",
+                                        svc_name,
+                                        dep
+                                    ));
+                                }
+                                HealthStatus::None
+                                    if none_since.elapsed()
+                                        > std::time::Duration::from_secs(15) =>
+                                {
+                                    return Err(anyhow!(
+                                        "Service '{}' did not start: dependency '{}' has no healthcheck to become healthy",
+                                        svc_name,
+                                        dep
+                                    ));
+                                }
+                                _ => {}
+                            }
+                        }
+                        if std::time::Instant::now() >= deadline {
+                            return Err(anyhow!(
+                                "Service '{}' did not start: timed out waiting for dependency '{}' condition {}",
+                                svc_name,
+                                dep,
+                                condition
+                            ));
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(200));
+                    }
+                }
+                other => {
+                    return Err(anyhow!(
+                        "Service '{}' depends on '{}' with unknown condition '{}'",
+                        svc_name,
+                        dep,
+                        other
+                    ));
+                }
+            }
+        }
+        Ok(())
     }
 
     async fn resolve_service_image(
@@ -610,12 +799,51 @@ impl ComposeProject {
         no_deps: bool,
         scale_overrides: &HashMap<String, u32>,
     ) -> Result<()> {
+        self.up_with_profiles_and_scale(
+            detach,
+            build,
+            services,
+            no_deps,
+            &Self::profiles_from_env(),
+            scale_overrides,
+        )
+        .await
+    }
+
+    pub async fn up_with_profiles(
+        &self,
+        detach: bool,
+        build: bool,
+        services: &[String],
+        no_deps: bool,
+        active_profiles: &[String],
+    ) -> Result<()> {
+        self.up_with_profiles_and_scale(
+            detach,
+            build,
+            services,
+            no_deps,
+            active_profiles,
+            &HashMap::new(),
+        )
+        .await
+    }
+
+    pub async fn up_with_profiles_and_scale(
+        &self,
+        detach: bool,
+        build: bool,
+        services: &[String],
+        no_deps: bool,
+        active_profiles: &[String],
+        scale_overrides: &HashMap<String, u32>,
+    ) -> Result<()> {
         for svc_name in scale_overrides.keys() {
             if !self.compose.services.contains_key(svc_name) {
                 return Err(anyhow!("no such service: {}", svc_name));
             }
         }
-        let order = self.services_for_up(services, no_deps)?;
+        let order = self.services_for_up_with_profiles(services, no_deps, active_profiles)?;
         let replica_counts: HashMap<String, u32> = order
             .iter()
             .map(|svc_name| {
@@ -758,6 +986,7 @@ impl ComposeProject {
 
         for svc_name in order {
             let svc = self.compose.services.get(&svc_name).unwrap();
+            self.wait_for_dependency_conditions(&svc_name, svc)?;
             let image_name = self
                 .resolve_service_image(root_dir, &svc_name, svc, build, is_reup)
                 .await?;
@@ -1104,7 +1333,7 @@ impl ComposeProject {
     }
 
     pub async fn create_containers(&self) -> Result<()> {
-        let order = self.dependency_order()?;
+        let order = self.services_for_up(&[], false)?;
         let _ = self.ensure_networks()?;
         for svc_name in order {
             let svc = self.compose.services.get(&svc_name).unwrap();
