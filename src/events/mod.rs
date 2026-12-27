@@ -568,6 +568,57 @@ pub fn matches_all_filters(event: &ContainerEvent, filters: &[String]) -> Result
                 "event" | "action" | "status" => "event".to_string(),
                 other => other.to_string(),
             };
+            const KNOWN_KEYS: &[&str] = &[
+                "event",
+                "type",
+                "container",
+                "image",
+                "volume",
+                "pod",
+                "network",
+                "artifact",
+                "label",
+                "scope",
+                "daemon",
+                "plugin",
+                "secret",
+                "config",
+                "node",
+                "service",
+                "swarm",
+            ];
+            if !KNOWN_KEYS.contains(&key.as_str()) {
+                return Err(anyhow!(
+                    "failed to parse event filters: invalid filter {:?}: unknown filter key {:?}",
+                    filt,
+                    key
+                ));
+            }
+            if key == "type" {
+                const KNOWN_TYPES: &[&str] = &[
+                    "container",
+                    "image",
+                    "volume",
+                    "network",
+                    "pod",
+                    "system",
+                    "artifact",
+                    "secret",
+                    "config",
+                    "node",
+                    "service",
+                    "swarm",
+                    "plugin",
+                    "daemon",
+                ];
+                if !KNOWN_TYPES.contains(&v.trim()) {
+                    return Err(anyhow!(
+                        "failed to parse event filters: invalid filter {:?}: unknown event type {:?}",
+                        filt,
+                        v.trim()
+                    ));
+                }
+            }
             grouped.entry(key).or_default().push(v.trim().to_string());
         } else {
             return Err(anyhow!(
@@ -844,6 +895,21 @@ impl EventManager {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn invalid_event_filters_error() {
+        let ev = ContainerEvent::new(
+            "container",
+            "start",
+            "abc",
+            "c1",
+            std::collections::HashMap::new(),
+        );
+        assert!(matches_all_filters(&ev, &["bogus=x".to_string()]).is_err());
+        assert!(matches_all_filters(&ev, &["type=bogus".to_string()]).is_err());
+        assert!(matches_all_filters(&ev, &["type=container".to_string()]).unwrap());
+        assert!(!matches_all_filters(&ev, &["type=image".to_string()]).unwrap());
+    }
+
     use super::*;
 
     #[test]

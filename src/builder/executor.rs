@@ -137,6 +137,11 @@ impl ImageBuilder {
             .get("__BOXR_SECRETS")
             .and_then(|s| serde_json::from_str(s).ok())
             .unwrap_or_default();
+        let ssh_vec: Vec<String> = opts
+            .build_args
+            .get("__BOXR_SSH")
+            .and_then(|s| serde_json::from_str(s).ok())
+            .unwrap_or_default();
         let build_contexts_vec: Vec<String> = opts
             .build_args
             .get("__BOXR_BUILD_CONTEXTS")
@@ -1369,7 +1374,11 @@ impl ImageBuilder {
                     }
                     let effective_network = step_network.clone().or_else(|| build_network.clone());
                     let effective_cmd = effective_cmd_slice.to_string();
-                    let has_cache_mount = run_mount_flags.iter().any(|m| m.contains("type=cache"));
+                    let has_cache_mount = run_mount_flags.iter().any(|m| {
+                        m.contains("type=cache")
+                            || m.contains("type=secret")
+                            || m.contains("type=ssh")
+                    });
                     let has_bind_mount = run_mount_flags
                         .iter()
                         .any(|m| parse_run_mount_flag(m).mount_type == "bind");
@@ -1457,10 +1466,60 @@ impl ImageBuilder {
                         }
 
                         let mut injected_secrets: Vec<PathBuf> = Vec::new();
+                        let mut secret_env_vars: Vec<(String, String)> = Vec::new();
+                        let mut ssh_mounts: Vec<(PathBuf, String)> = Vec::new();
                         for mflag in &run_mount_flags {
+                            if mflag.contains("type=ssh") {
+                                let mut ssh_id = "default".to_string();
+                                let mut ssh_target = None;
+                                for kv in mflag.split(',') {
+                                    if let Some(id_v) = kv.strip_prefix("id=") {
+                                        ssh_id = id_v.to_string();
+                                    } else if let Some(t_v) = kv
+                                        .strip_prefix("target=")
+                                        .or_else(|| kv.strip_prefix("dst="))
+                                    {
+                                        ssh_target = Some(t_v.to_string());
+                                    }
+                                }
+                                // Resolve --ssh id[=socket] entries; a bare
+                                // id (or default) uses SSH_AUTH_SOCK.
+                                let mut socket: Option<PathBuf> = None;
+                                for entry in &ssh_vec {
+                                    let (eid, epath) = match entry.split_once('=') {
+                                        Some((i, p)) => (i, Some(p.to_string())),
+                                        None => (entry.as_str(), None),
+                                    };
+                                    if eid == ssh_id {
+                                        socket = Some(PathBuf::from(
+                                            epath
+                                                .or_else(|| std::env::var("SSH_AUTH_SOCK").ok())
+                                                .unwrap_or_default(),
+                                        ));
+                                    }
+                                }
+                                let socket = socket.filter(|p| !p.as_os_str().is_empty());
+                                match socket {
+                                    Some(p) if p.exists() => {
+                                        let dest = ssh_target.unwrap_or_else(|| {
+                                            "/run/buildkit/ssh_agent.0".to_string()
+                                        });
+                                        ssh_mounts.push((p, dest));
+                                    }
+                                    _ => {
+                                        return Err(anyhow!(
+                                            "RUN --mount=type=ssh,id={} requires an SSH agent socket: pass --ssh {} or --ssh {}=<socket> with SSH_AUTH_SOCK set",
+                                            ssh_id,
+                                            ssh_id,
+                                            ssh_id
+                                        ));
+                                    }
+                                }
+                            }
                             if mflag.contains("type=secret") {
                                 let mut sec_id = String::new();
                                 let mut sec_target = None;
+                                let mut sec_env = None;
                                 for kv in mflag.split(',') {
                                     if let Some(id_v) = kv.strip_prefix("id=") {
                                         sec_id = id_v.to_string();
@@ -1469,6 +1528,8 @@ impl ImageBuilder {
                                         .or_else(|| kv.strip_prefix("dst="))
                                     {
                                         sec_target = Some(t_v.to_string());
+                                    } else if let Some(e_v) = kv.strip_prefix("env=") {
+                                        sec_env = Some(e_v.to_string());
                                     }
                                 }
                                 if !sec_id.is_empty() {
@@ -1498,14 +1559,22 @@ impl ImageBuilder {
                                             }
                                         }
                                         if match_id {
-                                            if let Some(sf) = src_file {
-                                                if let Ok(bytes) = fs::read(&sf) {
-                                                    let _ = fs::write(&dest_p, bytes);
-                                                    injected_secrets.push(dest_p.clone());
-                                                }
+                                            let value: Option<Vec<u8>> = if let Some(sf) = src_file
+                                            {
+                                                fs::read(&sf).ok()
                                             } else if let Some(en) = env_name {
-                                                if let Ok(val) = std::env::var(&en) {
-                                                    let _ = fs::write(&dest_p, val.as_bytes());
+                                                std::env::var(&en).ok().map(|v| v.into_bytes())
+                                            } else {
+                                                None
+                                            };
+                                            if let Some(bytes) = value {
+                                                if let Some(env_var) = &sec_env {
+                                                    secret_env_vars.push((
+                                                        env_var.clone(),
+                                                        String::from_utf8_lossy(&bytes).to_string(),
+                                                    ));
+                                                } else {
+                                                    let _ = fs::write(&dest_p, bytes);
                                                     injected_secrets.push(dest_p.clone());
                                                 }
                                             }
@@ -1567,6 +1636,18 @@ impl ImageBuilder {
                                 spec.process.env.push(format!("{}={}", k, v));
                             }
                         }
+                        for (k, v) in &secret_env_vars {
+                            spec.process
+                                .env
+                                .retain(|e| !e.starts_with(&format!("{}=", k)));
+                            spec.process.env.push(format!("{}={}", k, v));
+                        }
+                        if let Some((_, dest)) = ssh_mounts.first() {
+                            spec.process
+                                .env
+                                .retain(|e| !e.starts_with("SSH_AUTH_SOCK="));
+                            spec.process.env.push(format!("SSH_AUTH_SOCK={}", dest));
+                        }
                         if let Some(ul_s) = &ulimits_raw {
                             let ulimits_vec: Vec<String> = ul_s
                                 .split(',')
@@ -1618,6 +1699,13 @@ impl ImageBuilder {
                                     ..Default::default()
                                 });
                             }
+                        }
+                        for (socket, dest) in &ssh_mounts {
+                            default_mounts.push(crate::volume::MountSpec {
+                                source: socket.clone(),
+                                destination: dest.clone(),
+                                ..Default::default()
+                            });
                         }
                         // Mount points created only for a RUN bind or
                         // tmpfs mount must not leak into the committed

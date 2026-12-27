@@ -45,7 +45,8 @@ impl FilesystemDiff {
         {
             return true;
         }
-        rel_str == "/.containerenv"
+        (file_name.starts_with("boxr-exec-") && file_name.ends_with(".sock"))
+            || rel_str == "/.containerenv"
             || rel_str == "/run/.containerenv"
             || rel_str == "/.oldroot"
             || rel_str == "/etc/resolv.conf"

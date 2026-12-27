@@ -167,6 +167,7 @@ impl ContainerCopy {
         cont: &ContainerRecord,
         raw_path: &str,
         for_write: bool,
+        follow_final_link: bool,
     ) -> Result<ResolvedContainerTarget> {
         let bundle_path = PathBuf::from(&cont.bundle_path);
         let cont_rootfs = bundle_path.join("rootfs");
@@ -221,7 +222,7 @@ impl ContainerCopy {
             let rel_curr = curr_path.strip_prefix("/").unwrap_or(&curr_path);
             let host_cand = cont_rootfs.join(rel_curr).join(&comp);
             if let Ok(meta) = fs::symlink_metadata(&host_cand) {
-                if meta.file_type().is_symlink() {
+                if meta.file_type().is_symlink() && (follow_final_link || !queue.is_empty()) {
                     symlink_hops += 1;
                     if symlink_hops > 40 {
                         return Err(anyhow!("Too many levels of symbolic links"));
@@ -323,10 +324,16 @@ impl ContainerCopy {
     }
 
     pub fn copy(src: &str, dest: &str) -> Result<()> {
-        Self::copy_with_options(src, dest, true, false)
+        Self::copy_with_options(src, dest, true, false, false)
     }
 
-    pub fn copy_with_options(src: &str, dest: &str, archive: bool, overwrite: bool) -> Result<()> {
+    pub fn copy_with_options(
+        src: &str,
+        dest: &str,
+        archive: bool,
+        overwrite: bool,
+        follow_link: bool,
+    ) -> Result<()> {
         if src == "/dev/stdin" {
             return Ok(());
         }
@@ -351,7 +358,7 @@ impl ContainerCopy {
         }
 
         if is_src_cont && is_dest_cont {
-            return Self::copy_container_to_container(&store, src, dest, overwrite);
+            return Self::copy_container_to_container(&store, src, dest, overwrite, follow_link);
         }
 
         if is_src_cont {
@@ -363,8 +370,8 @@ impl ContainerCopy {
                 )
             })?;
 
-            let target = Self::resolve_in_container(&cont, container_path, false)?;
-            if fs::symlink_metadata(&target.host_path).is_err() || !target.host_path.exists() {
+            let target = Self::resolve_in_container(&cont, container_path, false, follow_link)?;
+            if fs::symlink_metadata(&target.host_path).is_err() {
                 return Err(anyhow!(
                     "{:?} could not be found on container {}: no such file or directory",
                     container_path,
@@ -380,6 +387,7 @@ impl ContainerCopy {
                 dest,
                 "",
                 overwrite,
+                follow_link,
             )?;
             Ok(())
         } else if is_dest_cont {
@@ -392,11 +400,11 @@ impl ContainerCopy {
             })?;
 
             let host_src = PathBuf::from(src);
-            if fs::symlink_metadata(&host_src).is_err() || !host_src.exists() {
+            if fs::symlink_metadata(&host_src).is_err() {
                 return Err(anyhow!("{:?} could not be found on the host", src));
             }
 
-            let target = Self::resolve_in_container(&cont, container_path, true)?;
+            let target = Self::resolve_in_container(&cont, container_path, true, true)?;
             let bundle_path = PathBuf::from(&cont.bundle_path);
             let cont_rootfs = bundle_path.join("rootfs");
             let guard = TempWritableGuard(&cont_rootfs);
@@ -408,6 +416,7 @@ impl ContainerCopy {
                 &target,
                 container_path,
                 overwrite,
+                follow_link,
             );
             restore_writable_guard(guard);
             res
@@ -425,6 +434,7 @@ impl ContainerCopy {
         target: &ResolvedContainerTarget,
         dest_container_arg: &str,
         overwrite: bool,
+        follow_link: bool,
     ) -> Result<()> {
         let src_meta = fs::symlink_metadata(src_path)?;
         let trailing_slash = dest_container_arg.ends_with('/')
@@ -462,6 +472,7 @@ impl ContainerCopy {
             dest_container_arg,
             err_prefix,
             overwrite,
+            follow_link,
         ) {
             #[cfg(target_os = "linux")]
             if e.to_string().contains("Permission denied") {
@@ -577,7 +588,7 @@ impl ContainerCopy {
                 container_query
             )
         })?;
-        let target = Self::resolve_in_container(&cont, container_path, true)?;
+        let target = Self::resolve_in_container(&cont, container_path, true, true)?;
         match fs::metadata(&target.host_path) {
             Ok(m) if m.is_dir() => {}
             _ => {
@@ -700,8 +711,8 @@ impl ContainerCopy {
                 container_query
             )
         })?;
-        let target = Self::resolve_in_container(&cont, container_path, false)?;
-        if !target.host_path.exists() {
+        let target = Self::resolve_in_container(&cont, container_path, false, true)?;
+        if fs::symlink_metadata(&target.host_path).is_err() {
             return Err(anyhow!(
                 "{:?} could not be found on container {}: no such file or directory",
                 container_path,
@@ -764,6 +775,7 @@ impl ContainerCopy {
         src: &str,
         dest: &str,
         overwrite: bool,
+        follow_link: bool,
     ) -> Result<()> {
         let (src_query, src_path) = src.split_once(':').unwrap();
         let (dest_query, dest_path) = dest.split_once(':').unwrap();
@@ -783,8 +795,8 @@ impl ContainerCopy {
             )
         })?;
 
-        let src_target = Self::resolve_in_container(&src_cont, src_path, false)?;
-        if fs::symlink_metadata(&src_target.host_path).is_err() || !src_target.host_path.exists() {
+        let src_target = Self::resolve_in_container(&src_cont, src_path, false, follow_link)?;
+        if fs::symlink_metadata(&src_target.host_path).is_err() {
             return Err(anyhow!(
                 "{:?} could not be found on container {}: no such file or directory",
                 src_path,
@@ -792,7 +804,7 @@ impl ContainerCopy {
             ));
         }
 
-        let dest_target = Self::resolve_in_container(&dest_cont, dest_path, true)?;
+        let dest_target = Self::resolve_in_container(&dest_cont, dest_path, true, true)?;
         let dest_bundle = PathBuf::from(&dest_cont.bundle_path);
         let dest_rootfs = dest_bundle.join("rootfs");
         let guard = TempWritableGuard(&dest_rootfs);
@@ -804,6 +816,7 @@ impl ContainerCopy {
             &dest_target,
             dest_path,
             overwrite,
+            follow_link,
         );
         restore_writable_guard(guard);
         res
@@ -816,7 +829,41 @@ impl ContainerCopy {
         dst_arg: &str,
         err_prefix: &str,
         overwrite: bool,
+        follow_link: bool,
     ) -> Result<()> {
+        let src_link_meta = fs::symlink_metadata(src)?;
+        if src_link_meta.file_type().is_symlink() && !follow_link {
+            // Copy the symlink itself, matching Docker/Podman cp without
+            // --follow-link.
+            let dst_clean = dst_arg.split(':').last().unwrap_or(dst_arg);
+            let dst_force_dir = dst_clean == "."
+                || dst_clean == "/"
+                || dst_clean.ends_with('/')
+                || dst_clean.ends_with("/.");
+            let target_file = if dst.is_dir() || dst_force_dir {
+                let file_name = src
+                    .file_name()
+                    .ok_or_else(|| anyhow!("invalid source filename"))?;
+                dst.join(file_name)
+            } else {
+                dst.to_path_buf()
+            };
+            if let Some(parent) = target_file.parent() {
+                let guard = TempWritableGuard(parent);
+                let _ = fs::create_dir_all(parent);
+                restore_writable_guard(guard);
+            }
+            if fs::symlink_metadata(&target_file).is_ok() {
+                let _ = fs::remove_file(&target_file);
+                let _ = fs::remove_dir_all(&target_file);
+            }
+            let link_target = fs::read_link(src)?;
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(&link_target, &target_file)?;
+            #[cfg(not(unix))]
+            fs::copy(src, &target_file)?;
+            return Ok(());
+        }
         let src_meta = fs::metadata(src)?;
         let src_trimmed = src_arg.trim_end_matches('/');
         let src_contents_only = src_arg == "." || src_arg.ends_with("/.") || src_trimmed.is_empty();
@@ -825,7 +872,13 @@ impl ContainerCopy {
             if let Ok(dst_meta) = fs::symlink_metadata(dst) {
                 if dst_meta.is_dir() {
                     if src_contents_only {
-                        return Self::copy_dir_contents(src, dst, err_prefix, overwrite);
+                        return Self::copy_dir_contents(
+                            src,
+                            dst,
+                            err_prefix,
+                            overwrite,
+                            follow_link,
+                        );
                     }
                     let dir_name = Path::new(src_trimmed)
                         .file_name()
@@ -844,7 +897,13 @@ impl ContainerCopy {
                             let _ = fs::remove_file(&sub_dst);
                         }
                     }
-                    return Self::copy_dir_contents(src, &sub_dst, &sub_prefix, overwrite);
+                    return Self::copy_dir_contents(
+                        src,
+                        &sub_dst,
+                        &sub_prefix,
+                        overwrite,
+                        follow_link,
+                    );
                 } else {
                     if !overwrite {
                         let dst_clean = dst_arg.split(':').last().unwrap_or(dst_arg);
@@ -858,10 +917,10 @@ impl ContainerCopy {
                         ));
                     }
                     let _ = fs::remove_file(dst);
-                    return Self::copy_dir_contents(src, dst, err_prefix, overwrite);
+                    return Self::copy_dir_contents(src, dst, err_prefix, overwrite, follow_link);
                 }
             } else {
-                return Self::copy_dir_contents(src, dst, err_prefix, overwrite);
+                return Self::copy_dir_contents(src, dst, err_prefix, overwrite, follow_link);
             }
         } else {
             let dst_clean = dst_arg.split(':').last().unwrap_or(dst_arg);
@@ -910,7 +969,13 @@ impl ContainerCopy {
         Ok(())
     }
 
-    fn copy_dir_contents(src: &Path, dst: &Path, err_prefix: &str, overwrite: bool) -> Result<()> {
+    fn copy_dir_contents(
+        src: &Path,
+        dst: &Path,
+        err_prefix: &str,
+        overwrite: bool,
+        follow_link: bool,
+    ) -> Result<()> {
         if let Some(parent) = dst.parent() {
             let g = TempWritableGuard(parent);
             let _ = fs::create_dir_all(dst);
@@ -949,7 +1014,22 @@ impl ContainerCopy {
                         let _ = fs::remove_file(&sub_dst);
                     }
                 }
-                Self::copy_dir_contents(&sub_src, &sub_dst, &sub_prefix, overwrite)?;
+                Self::copy_dir_contents(&sub_src, &sub_dst, &sub_prefix, overwrite, follow_link)?;
+            } else if meta.file_type().is_symlink() && follow_link {
+                if sub_src.is_dir() {
+                    Self::copy_dir_contents(
+                        &sub_src,
+                        &sub_dst,
+                        &sub_prefix,
+                        overwrite,
+                        follow_link,
+                    )?;
+                } else {
+                    if fs::symlink_metadata(&sub_dst).is_ok() {
+                        let _ = fs::remove_file(&sub_dst);
+                    }
+                    fs::copy(&sub_src, &sub_dst)?;
+                }
             } else if meta.file_type().is_symlink() {
                 #[cfg(unix)]
                 if let Ok(link_target) = fs::read_link(&sub_src) {
@@ -979,7 +1059,7 @@ impl ContainerCopy {
     }
 
     fn copy_path(src: &Path, dst: &Path) -> Result<()> {
-        Self::copy_item(src, ".", dst, "", "", true)
+        Self::copy_item(src, ".", dst, "", "", true, false)
     }
 }
 
@@ -1052,6 +1132,48 @@ mod tests {
                     .contains("Path traversal rejected")
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_copy_item_preserves_symlink_without_follow_link() {
+        let temp = tempdir().unwrap();
+        let target = temp.path().join("real.txt");
+        fs::write(&target, b"real").unwrap();
+        let link = temp.path().join("link.txt");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let dst = temp.path().join("copied.txt");
+        ContainerCopy::copy_item(&link, "link.txt", &dst, "copied.txt", "", true, false).unwrap();
+        assert!(fs::symlink_metadata(&dst).unwrap().file_type().is_symlink());
+        assert_eq!(fs::read_link(&dst).unwrap(), target);
+        // With follow_link the contents are copied as a regular file.
+        let dst2 = temp.path().join("followed.txt");
+        ContainerCopy::copy_item(&link, "link.txt", &dst2, "followed.txt", "", true, true).unwrap();
+        assert!(
+            !fs::symlink_metadata(&dst2)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(fs::read_to_string(&dst2).unwrap(), "real");
+        // A dangling symlink copies as a symlink without follow_link.
+        let dangling = temp.path().join("dangling.txt");
+        std::os::unix::fs::symlink("/nonexistent/target", &dangling).unwrap();
+        let dst3 = temp.path().join("dangling-copy.txt");
+        ContainerCopy::copy_item(
+            &dangling,
+            "dangling.txt",
+            &dst3,
+            "dangling-copy.txt",
+            "",
+            true,
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read_link(&dst3).unwrap(),
+            PathBuf::from("/nonexistent/target")
+        );
     }
 
     #[test]

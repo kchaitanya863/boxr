@@ -621,6 +621,8 @@ pub struct ServiceConfig {
     pub expose: Option<Vec<String>>,
     pub cap_add: Option<Vec<String>>,
     pub cap_drop: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub develop: Option<ComposeDevelop>,
     pub domainname: Option<String>,
     pub tmpfs: Option<CommandOrList>,
     pub ulimits: Option<HashMap<String, UlimitConfig>>,
@@ -631,6 +633,26 @@ pub struct ServiceConfig {
     pub mem_limit: Option<serde_yaml::Value>,
     pub cpus: Option<serde_yaml::Value>,
     pub stop_grace_period: Option<String>,
+}
+
+/// Service `develop:` section (Docker Compose watch).
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct ComposeDevelop {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub watch: Option<Vec<ComposeWatchRule>>,
+}
+
+/// One `develop.watch` rule: sync, sync+restart, or rebuild on change.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct ComposeWatchRule {
+    pub action: String,
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ignore: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initial_sync: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -810,6 +832,36 @@ impl EnvironmentConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn develop_watch_rules_parse_and_serialize() {
+        let yaml = r#"
+services:
+  web:
+    image: alpine:latest
+    develop:
+      watch:
+        - action: sync
+          path: ./src
+          target: /app
+        - action: rebuild
+          path: ./Dockerfile
+"#;
+        let compose: ComposeFile = serde_yaml::from_str(yaml).unwrap();
+        let watch = compose.services["web"]
+            .develop
+            .as_ref()
+            .unwrap()
+            .watch
+            .as_ref()
+            .unwrap();
+        assert_eq!(watch.len(), 2);
+        assert_eq!(watch[0].action, "sync");
+        assert_eq!(watch[0].target.as_deref(), Some("/app"));
+        let out = serde_yaml::to_string(&compose).unwrap();
+        assert!(out.contains("develop"), "{out}");
+        assert!(out.contains("watch"), "{out}");
+    }
 
     #[test]
     fn env_file_long_form_parses_with_required() {
