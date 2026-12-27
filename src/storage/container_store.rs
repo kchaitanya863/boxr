@@ -513,6 +513,11 @@ impl ContainerStore {
                             make_tree_writable(&bundle);
                             let _ = fs::remove_dir_all(&bundle);
                         }
+                        // Files owned by subordinate uids can only be removed from inside the user namespace.
+                        #[cfg(target_os = "linux")]
+                        if bundle.exists() {
+                            let _ = crate::runtime::linux::remove_cri_bundle(&bundle);
+                        }
                     }
                 }
 

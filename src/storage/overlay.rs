@@ -28,6 +28,13 @@ impl OverlayDriver {
         fs::create_dir_all(&work_dir)?;
         fs::create_dir_all(&merged_dir)?;
 
+        if let Some(img_dir) = base_rootfs.parent() {
+            let src_chown = img_dir.join("chown_meta.json");
+            if src_chown.exists() {
+                let _ = fs::copy(&src_chown, bundle_dir.join("chown_meta.json"));
+            }
+        }
+
         // Try mounting native OverlayFS if on Linux
         #[cfg(target_os = "linux")]
         {
@@ -61,13 +68,6 @@ impl OverlayDriver {
 
         // Fallback: safe CoW copy tree isolating container writes from base image layers
         Self::create_hardlink_tree(base_rootfs, &merged_dir)?;
-        if let Some(img_dir) = base_rootfs.parent() {
-            let src_chown = img_dir.join("chown_meta.json");
-            if src_chown.exists() {
-                let _ = fs::copy(&src_chown, bundle_dir.join("chown_meta.json"));
-            }
-        }
-
         Ok(OverlayBundle {
             lower_dir: base_rootfs.to_path_buf(),
             upper_dir,
