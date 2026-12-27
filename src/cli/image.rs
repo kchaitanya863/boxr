@@ -519,7 +519,7 @@ pub enum ComposeSubcommand {
     Down(ComposeDownArgs),
     Ps(ComposePsArgs),
     Logs(ComposeLogsArgs),
-    Config,
+    Config(ComposeConfigArgs),
     Restart(ComposeRestartArgs),
     Exec(ComposeExecArgs),
     Build(ComposeBuildArgs),
@@ -610,6 +610,17 @@ pub struct ComposePsArgs {
     pub services: bool,
     #[arg(long = "status")]
     pub status: Vec<String>,
+}
+
+#[derive(Args, Debug, Default)]
+#[command(help_template = crate::cli::PODMAN_LEAF_HELP)]
+pub struct ComposeConfigArgs {
+    /// Output format: yaml (default) or json
+    #[arg(long = "format")]
+    pub format: Option<String>,
+    /// Only validate the configuration, print nothing
+    #[arg(short = 'q', long = "quiet")]
+    pub quiet: bool,
 }
 
 #[derive(Args, Debug, Default)]

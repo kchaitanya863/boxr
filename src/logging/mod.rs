@@ -617,6 +617,24 @@ pub fn read_log_output(
     read_log_output_opts(path, since, until, tail, false)
 }
 
+/// Reject unparseable `--since` / `--until` values. Silently ignoring a
+/// typo would print the full log as if no time filter was given.
+pub fn validate_logs_time_filters(since: Option<&str>, until: Option<&str>) -> Result<()> {
+    if let Some(s) = since {
+        parse_logs_time_filter(s)
+            .map_err(|_| anyhow!("invalid --since value {:?}: not a timestamp or duration", s))?;
+    }
+    if let Some(u) = until {
+        if parse_follow_until_timeout(u).is_none() && parse_logs_time_filter(u).is_err() {
+            return Err(anyhow!(
+                "invalid --until value {:?}: not a timestamp or duration",
+                u
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub fn read_log_output_opts(
     path: &Path,
     since: Option<&str>,
@@ -624,6 +642,7 @@ pub fn read_log_output_opts(
     tail: Option<usize>,
     timestamps: bool,
 ) -> Result<String> {
+    validate_logs_time_filters(since, until)?;
     if is_k8s_log_path(path) || path.to_string_lossy().contains("-ctr.log") {
         let entries = filter_k8s_entries_opts(read_k8s_log_entries(path)?, since, until);
         if timestamps {
@@ -692,6 +711,7 @@ pub fn stream_k8s_container_logs(
     timestamps: bool,
     mut is_running: impl FnMut() -> bool,
 ) -> Result<()> {
+    validate_logs_time_filters(since, until)?;
     let print_lines = |lines: &[Vec<u8>]| -> Result<()> {
         if lines.is_empty() {
             return Ok(());
@@ -884,5 +904,15 @@ mod tests {
     fn test_parse_logs_relative_since() {
         let dt = parse_logs_time_filter("-1s").unwrap();
         assert!(dt < Utc::now());
+    }
+
+    #[test]
+    fn test_validate_logs_time_filters_rejects_garbage() {
+        assert!(validate_logs_time_filters(Some("bogus"), None).is_err());
+        assert!(validate_logs_time_filters(None, Some("bogus")).is_err());
+        assert!(validate_logs_time_filters(Some("1h"), None).is_ok());
+        assert!(validate_logs_time_filters(None, Some("2999-01-01T00:00:00Z")).is_ok());
+        assert!(validate_logs_time_filters(None, Some("3s")).is_ok());
+        assert!(validate_logs_time_filters(None, None).is_ok());
     }
 }
