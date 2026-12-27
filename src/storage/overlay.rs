@@ -253,7 +253,7 @@ impl OverlayDriver {
                             fs::hard_link(first_to, &to)
                                 .context("preserving container-local hardlink")?;
                         } else {
-                            fs::copy(&from, &to).context("copying rootfs file")?;
+                            Self::copy_rootfs_file(&from, &to, &meta)?;
                             Self::preserve_file_timestamps(&from, &to, &meta);
                             seen_inodes.insert(key, to.clone());
                         }
@@ -262,12 +262,12 @@ impl OverlayDriver {
                 }
                 #[cfg(unix)]
                 if !linked {
-                    fs::copy(&from, &to).context("copying rootfs file")?;
+                    Self::copy_rootfs_file(&from, &to, &meta)?;
                     Self::preserve_file_timestamps(&from, &to, &meta);
                 }
                 #[cfg(not(unix))]
                 {
-                    fs::copy(&from, &to).context("copying rootfs file")?;
+                    Self::copy_rootfs_file(&from, &to, &meta)?;
                     Self::preserve_file_timestamps(&from, &to, &meta);
                 }
             }
@@ -279,6 +279,44 @@ impl OverlayDriver {
             mode |= 0o700;
             let _ = fs::set_permissions(dst, fs::Permissions::from_mode(mode));
         }
+        Ok(())
+    }
+
+    /// Copy a regular rootfs file into a private inode. Image files such as
+    /// `etc/shadow` can have mode 0000, which the rootless owner cannot read,
+    /// so owner read is added to the source only for the duration of the copy
+    /// and the exact original mode is restored afterwards.
+    #[cfg(unix)]
+    fn copy_rootfs_file(from: &Path, to: &Path, meta: &fs::Metadata) -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let original_mode = meta.permissions().mode() & 0o7777;
+        let widened = original_mode & 0o400 == 0;
+        if widened {
+            // Best effort: if it fails, the copy below reports the real error.
+            let _ = fs::set_permissions(from, fs::Permissions::from_mode(original_mode | 0o400));
+        }
+        let copied = fs::copy(from, to);
+        let restored = if widened {
+            fs::set_permissions(from, fs::Permissions::from_mode(original_mode))
+        } else {
+            Ok(())
+        };
+        copied.with_context(|| {
+            format!("copying rootfs file {} to {}", from.display(), to.display())
+        })?;
+        restored.with_context(|| format!("restoring mode of rootfs file {}", from.display()))?;
+        if widened {
+            fs::set_permissions(to, fs::Permissions::from_mode(original_mode))
+                .with_context(|| format!("setting mode of rootfs file {}", to.display()))?;
+        }
+        Ok(())
+    }
+
+    #[cfg(not(unix))]
+    fn copy_rootfs_file(from: &Path, to: &Path, _meta: &fs::Metadata) -> Result<()> {
+        fs::copy(from, to).with_context(|| {
+            format!("copying rootfs file {} to {}", from.display(), to.display())
+        })?;
         Ok(())
     }
 
@@ -374,6 +412,37 @@ mod tests {
         );
         fs::write(destination.join("two"), b"container changes")?;
         assert_eq!(fs::read(source.join("one"))?, b"image content");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rootfs_copy_handles_mode_zero_files() -> Result<()> {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let temp = tempdir()?;
+        let source = temp.path().join("image");
+        let destination = temp.path().join("container");
+        fs::create_dir_all(source.join("etc"))?;
+        let shadow = source.join("etc/shadow");
+        fs::write(&shadow, b"root:*:::\n")?;
+        fs::set_permissions(&shadow, fs::Permissions::from_mode(0o000))?;
+
+        let result = OverlayDriver::create_hardlink_tree(&source, &destination);
+        let dest_shadow = destination.join("etc/shadow");
+        let src_mode = fs::metadata(&shadow)?.permissions().mode() & 0o7777;
+        let dest_meta = fs::metadata(&dest_shadow);
+        // Make both readable so assertions and tempdir cleanup work.
+        fs::set_permissions(&shadow, fs::Permissions::from_mode(0o600))?;
+        result?;
+        let dest_meta = dest_meta?;
+        assert_eq!(src_mode, 0o000, "source mode must be restored");
+        assert_eq!(dest_meta.permissions().mode() & 0o7777, 0o000);
+        assert_ne!(dest_meta.ino(), fs::metadata(&shadow)?.ino());
+
+        fs::set_permissions(&dest_shadow, fs::Permissions::from_mode(0o600))?;
+        assert_eq!(fs::read(&dest_shadow)?, b"root:*:::\n");
+        fs::write(&dest_shadow, b"changed")?;
+        assert_eq!(fs::read(&shadow)?, b"root:*:::\n");
         Ok(())
     }
 
