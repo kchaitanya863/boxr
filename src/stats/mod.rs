@@ -234,6 +234,8 @@ impl StatsCollector {
                 ".Name",
                 ".AVGCPU",
                 ".CPU",
+                ".CPUPerc",
+                ".Container",
                 ".MemUsage",
                 ".MemUsageBytes",
                 ".MemLimit",
@@ -388,6 +390,8 @@ impl StatsCollector {
                         line = line.replace("{{.MemPerc}}", &format!("{:.2}%", s.mem_percentage));
                         line = line.replace("{{.MEM}}", &format!("{:.2}%", s.mem_percentage));
                         line = line.replace("{{.CPU}}", &format!("{:.2}%", s.cpu_percentage));
+                        line = line.replace("{{.CPUPerc}}", &format!("{:.2}%", s.cpu_percentage));
+                        line = line.replace("{{.Container}}", &s.name);
                         line = line.replace("{{.AVGCPU}}", &format!("{:.2}%", s.cpu_percentage));
                         line = line.replace("{{.NetIO}}", "0B / 0B");
                         line = line.replace("{{.BlockIO}}", "0B / 0B");
