@@ -150,6 +150,16 @@ pub fn parse_restart_policy(input: &str) -> Result<RestartPolicy> {
     }
 }
 
+/// Delay before the next restart attempt, given how many restarts have
+/// already happened. Without a backoff a crash-looping container restarts
+/// several times per second and floods logs; Docker starts at 100 ms and
+/// doubles the delay between attempts.
+pub fn restart_backoff_delay(restarts_so_far: u32) -> std::time::Duration {
+    let shift = restarts_so_far.min(6);
+    let millis = 100u64.saturating_mul(1u64 << shift).min(5_000);
+    std::time::Duration::from_millis(millis)
+}
+
 /// Open/Closed & Dependency Inversion: Container health probe abstraction
 pub trait HealthProbe: Send + Sync {
     fn check_health(
@@ -438,6 +448,26 @@ mod tests {
         assert_eq!(
             parse_restart_policy("on-failure:5").unwrap(),
             RestartPolicy::OnFailure { max_retries: 5 }
+        );
+    }
+
+    #[test]
+    fn restart_backoff_doubles_and_caps() {
+        assert_eq!(
+            restart_backoff_delay(0),
+            std::time::Duration::from_millis(100)
+        );
+        assert_eq!(
+            restart_backoff_delay(1),
+            std::time::Duration::from_millis(200)
+        );
+        assert_eq!(
+            restart_backoff_delay(3),
+            std::time::Duration::from_millis(800)
+        );
+        assert_eq!(
+            restart_backoff_delay(20),
+            std::time::Duration::from_millis(5_000)
         );
     }
 

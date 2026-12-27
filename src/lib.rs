@@ -2227,7 +2227,7 @@ pub async fn run_cli(cli: Cli) -> Result<i32> {
                                 .created_at
                                 .format("%Y-%m-%d %H:%M:%S%.9f +0000 UTC")
                                 .to_string();
-                            let mut line = fmt.clone();
+                            let mut line = fmt.to_string();
                             line = line.replace("{{.Repository}}", &repo);
                             line = line.replace("{{.Tag}}", &tag);
                             line = line.replace("{{.Digest}}", &dig);
@@ -5646,6 +5646,9 @@ pub async fn run_container_with_output(
         annotations.insert("boxr.init".to_string(), "true".to_string());
         annotations.insert("io.podman.annotations.init".to_string(), "TRUE".to_string());
     }
+    if args.shm_size.is_some() {
+        annotations.insert("boxr.shm_size_explicit".to_string(), "true".to_string());
+    }
     if let Some(ic) = &args.init_ctr {
         annotations.insert("boxr.init_ctr".to_string(), ic.clone());
     }
@@ -7006,6 +7009,7 @@ pub async fn run_container_with_output(
             };
 
             if should_restart {
+                std::thread::sleep(health::restart_backoff_delay(restart_count));
                 restart_count += 1;
                 let _ = container_store.increment_restart_count(&container_id);
                 let _ = runtime::oci_hooks::run_hooks_from_bundle(&bundle_dir, "prestart");
@@ -7285,6 +7289,24 @@ fn prepare_detached_restart(container_id: &str, bundle_path: &Path, stored_exit:
         _ => false,
     };
     if !should_restart {
+        return false;
+    }
+    // Back off before restarting so a crash loop does not spin. Wake
+    // early and give up if the user stops the container meanwhile.
+    let delay = health::restart_backoff_delay(c.restart_count);
+    let deadline = std::time::Instant::now() + delay;
+    while std::time::Instant::now() < deadline {
+        if bundle_path.join("manual_stop").exists() {
+            return false;
+        }
+        if let Some(current) = store.find(container_id) {
+            if matches!(current.status, ContainerStatus::Stopping) {
+                return false;
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    if bundle_path.join("manual_stop").exists() {
         return false;
     }
     let _ = runtime::oci_hooks::run_hooks_from_bundle(bundle_path, "poststop");
@@ -9939,6 +9961,53 @@ pub fn inspect_target(args: &cli::InspectArgs) -> Result<()> {
                     })
                     .collect();
 
+                let mut mounts_inspect = mounts_inspect;
+                let mut host_tmpfs = serde_json::Map::new();
+                let mut shm_size_bytes: i64 = 0;
+                if let Some(spec_ref) = &spec {
+                    for m in &spec_ref.mounts {
+                        let opts: Vec<String> = m.options.clone().unwrap_or_default();
+                        if m.destination == "/dev/shm" {
+                            if let Some(sz) = opts.iter().find_map(|o| o.strip_prefix("size=")) {
+                                shm_size_bytes = cgroups::ResourceLimits::parse_memory(sz)
+                                    .map(|b| b as i64)
+                                    .unwrap_or(0);
+                            }
+                            continue;
+                        }
+                        if m.mount_type != "tmpfs" || m.destination == "/dev" {
+                            continue;
+                        }
+                        if saved_mounts
+                            .iter()
+                            .any(|sm| sm.destination == m.destination)
+                        {
+                            continue;
+                        }
+                        let read_only = opts.iter().any(|o| o == "ro");
+                        host_tmpfs.insert(m.destination.clone(), serde_json::json!(opts.join(",")));
+                        mounts_inspect.push(serde_json::json!({
+                            "Type": "tmpfs",
+                            "Name": "",
+                            "Source": "",
+                            "Src": "",
+                            "Destination": m.destination,
+                            "Dst": m.destination,
+                            "Driver": "",
+                            "Mode": "",
+                            "Options": opts,
+                            "RW": !read_only,
+                            "Propagation": "rprivate",
+                            "SubPath": "",
+                        }));
+                    }
+                }
+                let host_tmpfs_val = if host_tmpfs.is_empty() {
+                    serde_json::Value::Null
+                } else {
+                    serde_json::Value::Object(host_tmpfs)
+                };
+
                 let host_binds: Vec<String> = saved_mounts
                     .iter()
                     .map(|m| {
@@ -10254,6 +10323,8 @@ pub fn inspect_target(args: &cli::InspectArgs) -> Result<()> {
                         "AutoRemove": bundle_auto_remove(&bundle_path)
                             || bundle_auto_remove_image(&bundle_path),
                         "AutoRemoveImage": bundle_auto_remove_image(&bundle_path),
+                        "ShmSize": shm_size_bytes,
+                        "Tmpfs": host_tmpfs_val,
                     },
                     "ExecIDs": active_exec_ids_for_bundle(&bundle_path),
                     "NetworkSettings": {
@@ -15735,7 +15806,11 @@ pub async fn handle_compose(args: ComposeArgs) -> Result<()> {
                 detach: opts.detach,
                 latest: false,
                 interactive: !opts.detach && (opts.interactive || !opts.no_tty),
-                tty: !opts.detach && !opts.no_tty,
+                // Allocating a TTY when stdin is a pipe turns every newline
+                // into CRLF, which breaks scripts reading compose exec output.
+                tty: !opts.detach
+                    && !opts.no_tty
+                    && std::io::IsTerminal::is_terminal(&std::io::stdin()),
                 privileged: opts.privileged,
                 env_file: opts.env_file.clone(),
                 detach_keys: None,
@@ -15804,10 +15879,78 @@ pub async fn handle_compose(args: ComposeArgs) -> Result<()> {
         ComposeSubcommand::Events => {
             events::EventManager::stream_events(None, None)?;
         }
-        ComposeSubcommand::Images => {
-            for svc in project.compose.services.values() {
-                if let Some(img) = &svc.image {
-                    println!("{}", img);
+        ComposeSubcommand::Images(opts) => {
+            let containers = project.ps().unwrap_or_default();
+            let image_store = ImageStore::new();
+            let mut service_names: Vec<&String> = project.compose.services.keys().collect();
+            service_names.sort();
+            let mut rows: Vec<serde_json::Value> = Vec::new();
+            for svc_name in service_names {
+                if !opts.services.is_empty() && !opts.services.iter().any(|s| s == svc_name) {
+                    continue;
+                }
+                let svc = &project.compose.services[svc_name];
+                // Build services run the project image even when the compose
+                // file names no image; svc.image alone misses those.
+                let image_name = svc
+                    .image
+                    .clone()
+                    .unwrap_or_else(|| format!("{}_{}:latest", project.name, svc_name));
+                let (repository, tag) = match image_name.rsplit_once(':') {
+                    Some((repo, tag)) if !repo.is_empty() && !tag.contains('/') => {
+                        (repo.to_string(), tag.to_string())
+                    }
+                    _ => (image_name.clone(), "latest".to_string()),
+                };
+                let record = find_image_with_shortname(&image_store, &image_name, None);
+                let image_id = record.as_ref().map(|r| r.id.clone()).unwrap_or_default();
+                let size = record
+                    .as_ref()
+                    .map(|r| human_size_si(r.size_bytes.max(0) as u64))
+                    .unwrap_or_default();
+                let container = containers
+                    .iter()
+                    .find(|c| {
+                        c.name == format!("{}-{}-1", project.name, svc_name)
+                            || c.name == format!("{}_{}_1", project.name, svc_name)
+                    })
+                    .map(|c| c.name.clone())
+                    .unwrap_or_default();
+                rows.push(serde_json::json!({
+                    "Container": container,
+                    "Repository": repository,
+                    "Tag": tag,
+                    "ImageID": image_id,
+                    "Size": size,
+                }));
+            }
+            if opts.quiet {
+                for row in &rows {
+                    if let Some(id) = row["ImageID"].as_str().filter(|s| !s.is_empty()) {
+                        println!("{}", id);
+                    }
+                }
+            } else if opts
+                .format
+                .as_deref()
+                .is_some_and(|f| f.trim().eq_ignore_ascii_case("json"))
+            {
+                println!("{}", serde_json::to_string(&rows)?);
+            } else {
+                println!(
+                    "{:<28} {:<28} {:<12} {:<14} {}",
+                    "CONTAINER", "REPOSITORY", "TAG", "IMAGE ID", "SIZE"
+                );
+                for row in &rows {
+                    let id = row["ImageID"].as_str().unwrap_or_default();
+                    println!(
+                        "{:<28} {:<28} {:<12} {:<14} {}",
+                        row["Container"].as_str().unwrap_or_default(),
+                        row["Repository"].as_str().unwrap_or_default(),
+                        row["Tag"].as_str().unwrap_or_default(),
+                        &id[..12.min(id.len())],
+                        row["Size"].as_str().unwrap_or_default()
+                    );
                 }
             }
         }
@@ -16014,7 +16157,11 @@ pub fn handle_volume(args: VolumeSubcommands) -> Result<()> {
                 for v in &vols {
                     println!("{}", v.name);
                 }
-            } else if let Some(fmt) = &ls_args.format {
+            } else if let Some(fmt) = ls_args
+                .format
+                .as_deref()
+                .filter(|f| !f.trim().eq_ignore_ascii_case("table"))
+            {
                 if !fmt.eq_ignore_ascii_case("json") {
                     validate_template_known_fields(
                         fmt.trim().strip_prefix("table ").unwrap_or(fmt.trim()),
@@ -16643,8 +16790,30 @@ pub fn handle_network(args: NetworkSubcommands) -> Result<()> {
                 for n in &nets {
                     println!("{}", n.name);
                 }
-            } else if let Some(fmt) = &ls_args.format {
-                if !fmt.trim().eq_ignore_ascii_case("json") {
+            } else if let Some(fmt) = ls_args
+                .format
+                .as_deref()
+                .filter(|f| !f.trim().eq_ignore_ascii_case("table"))
+            {
+                if fmt.trim().eq_ignore_ascii_case("json") {
+                    let rows: Vec<serde_json::Value> = nets
+                        .iter()
+                        .map(|n| {
+                            serde_json::json!({
+                                "ID": n.id,
+                                "Id": n.id,
+                                "Name": n.name,
+                                "Driver": n.driver,
+                                "Scope": "local",
+                                "Internal": n.internal,
+                                "IPv6": n.enable_ipv6,
+                                "Labels": n.labels,
+                                "CreatedAt": n.created_at.to_rfc3339(),
+                            })
+                        })
+                        .collect();
+                    println!("{}", serde_json::to_string(&rows)?);
+                } else {
                     validate_template_known_fields(
                         fmt.trim().strip_prefix("table ").unwrap_or(fmt.trim()),
                         &[
@@ -16659,31 +16828,31 @@ pub fn handle_network(args: NetworkSubcommands) -> Result<()> {
                         ],
                         "network ls",
                     )?;
-                }
-                for n in &nets {
-                    let mut line = fmt.clone();
-                    let id = if ls_args.no_trunc {
-                        n.id.clone()
-                    } else {
-                        n.id[..12.min(n.id.len())].to_string()
-                    };
-                    line = line.replace("{{.ID}}", &id);
-                    line = line.replace("{{ .ID }}", &id);
-                    line = line.replace("{{.Name}}", &n.name);
-                    line = line.replace("{{ .Name }}", &n.name);
-                    line = line.replace("{{.Driver}}", &n.driver);
-                    line = line.replace("{{ .Driver }}", &n.driver);
-                    line = line.replace("{{.Scope}}", "local");
-                    line = line.replace("{{ .Scope }}", "local");
-                    line = line.replace("{{.Internal}}", &n.internal.to_string());
-                    line = line.replace("{{ .Internal }}", &n.internal.to_string());
-                    line = line.replace("{{.IPv6}}", &n.enable_ipv6.to_string());
-                    line = line.replace("{{ .IPv6 }}", &n.enable_ipv6.to_string());
-                    line = line.replace("{{.Labels}}", &ps_labels_string(&n.labels));
-                    line = line.replace("{{ .Labels }}", &ps_labels_string(&n.labels));
-                    line = line.replace("{{.CreatedAt}}", &n.created_at.to_rfc3339());
-                    line = line.replace("{{ .CreatedAt }}", &n.created_at.to_rfc3339());
-                    println!("{}", line);
+                    for n in &nets {
+                        let mut line = fmt.to_string();
+                        let id = if ls_args.no_trunc {
+                            n.id.clone()
+                        } else {
+                            n.id[..12.min(n.id.len())].to_string()
+                        };
+                        line = line.replace("{{.ID}}", &id);
+                        line = line.replace("{{ .ID }}", &id);
+                        line = line.replace("{{.Name}}", &n.name);
+                        line = line.replace("{{ .Name }}", &n.name);
+                        line = line.replace("{{.Driver}}", &n.driver);
+                        line = line.replace("{{ .Driver }}", &n.driver);
+                        line = line.replace("{{.Scope}}", "local");
+                        line = line.replace("{{ .Scope }}", "local");
+                        line = line.replace("{{.Internal}}", &n.internal.to_string());
+                        line = line.replace("{{ .Internal }}", &n.internal.to_string());
+                        line = line.replace("{{.IPv6}}", &n.enable_ipv6.to_string());
+                        line = line.replace("{{ .IPv6 }}", &n.enable_ipv6.to_string());
+                        line = line.replace("{{.Labels}}", &ps_labels_string(&n.labels));
+                        line = line.replace("{{ .Labels }}", &ps_labels_string(&n.labels));
+                        line = line.replace("{{.CreatedAt}}", &n.created_at.to_rfc3339());
+                        line = line.replace("{{ .CreatedAt }}", &n.created_at.to_rfc3339());
+                        println!("{}", line);
+                    }
                 }
             } else {
                 if !ls_args.noheading {
@@ -18456,7 +18625,12 @@ pub fn list_containers(args: PsArgs, command_name: &str) -> Result<()> {
         return Ok(());
     }
 
-    if let Some(fmt) = &args.format {
+    // A bare `--format table` means the default table, not a template.
+    let effective_ps_format = args
+        .format
+        .as_deref()
+        .filter(|f| !f.trim().eq_ignore_ascii_case("table"));
+    if let Some(fmt) = effective_ps_format {
         if fmt.trim() != "json" && !fmt.contains("\"\\n\"") {
             validate_template_known_fields(
                 fmt.trim()
@@ -20306,6 +20480,9 @@ async fn create_only_container_after_pod_prep(
     if args.init {
         annotations.insert("boxr.init".to_string(), "true".to_string());
         annotations.insert("io.podman.annotations.init".to_string(), "TRUE".to_string());
+    }
+    if args.shm_size.is_some() {
+        annotations.insert("boxr.shm_size_explicit".to_string(), "true".to_string());
     }
     if let Some(ic) = &args.init_ctr {
         annotations.insert("boxr.init_ctr".to_string(), ic.clone());
@@ -24066,11 +24243,38 @@ fn print_pod_table(pods: &[pod::PodRecord], ls_args: &PodLsArgs) {
         }
         return;
     }
-    if let Some(fmt) = &ls_args.format {
+    if let Some(fmt) = ls_args
+        .format
+        .as_deref()
+        .filter(|f| !f.trim().eq_ignore_ascii_case("table"))
+    {
+        if fmt.trim().eq_ignore_ascii_case("json") {
+            let rows: Vec<serde_json::Value> = pods
+                .iter()
+                .map(|p| {
+                    serde_json::json!({
+                        "ID": p.id,
+                        "Id": p.id,
+                        "Name": p.name,
+                        "Status": p.status,
+                        "Created": p.created_at.to_rfc3339(),
+                        "InfraID": p.infra_container_id,
+                        "InfraId": p.infra_container_id,
+                        "Containers": p.containers,
+                        "Labels": p.labels,
+                    })
+                })
+                .collect();
+            println!(
+                "{}",
+                serde_json::to_string(&rows).unwrap_or_else(|_| "[]".to_string())
+            );
+            return;
+        }
         let (is_table, body_fmt) = if let Some(rest) = fmt.trim().strip_prefix("table ") {
             (true, rest.trim())
         } else {
-            (false, fmt.as_str())
+            (false, fmt)
         };
         if is_table && !ls_args.noheading {
             let mut hdr = body_fmt

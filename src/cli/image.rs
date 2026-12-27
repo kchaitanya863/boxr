@@ -529,7 +529,7 @@ pub enum ComposeSubcommand {
     Cp(ComposeCpArgs),
     Create,
     Events,
-    Images,
+    Images(ComposeImagesArgs),
     Kill(ComposeServiceArgs),
     Ls,
     Pause(ComposeServiceArgs),
@@ -704,6 +704,21 @@ pub struct ComposeExecArgs {
 
     #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
     pub command: Vec<String>,
+}
+
+#[derive(Args, Debug, Default)]
+#[command(help_template = crate::cli::PODMAN_LEAF_HELP)]
+pub struct ComposeImagesArgs {
+    /// Only display image IDs
+    #[arg(short = 'q', long = "quiet")]
+    pub quiet: bool,
+
+    /// Format the output: table (default) or json
+    #[arg(long = "format")]
+    pub format: Option<String>,
+
+    /// Service names to list images for (default: all services)
+    pub services: Vec<String>,
 }
 
 #[derive(Args, Debug, Default)]

@@ -2414,6 +2414,19 @@ fn wait_foreground_child_with_sigproxy(
     }
 }
 
+/// Allow unprivileged ping sockets in the container network namespace.
+/// The full gid range cannot be written from a user namespace (the high
+/// gid is unmapped and the write fails), so fall back to ranges the
+/// namespace can represent. Returns true when a range was written.
+fn write_ping_group_range(path: &Path) -> bool {
+    for range in ["0 2147483647\n", "0 65535\n", "0 0\n"] {
+        if fs::write(path, range).is_ok() {
+            return true;
+        }
+    }
+    false
+}
+
 /// Outlives the `podman run -d` CLI process; handles restart policy and `--rm`.
 pub fn run_detached_wait(args: &[String]) -> Result<i32> {
     if args.len() < 2 {
@@ -3042,7 +3055,7 @@ pub fn run_trampoline(args: &[String]) -> Result<i32> {
                 }
 
                 // If using pasta, notify parent that netns has been unshared so pasta can attach
-                let _ = fs::write("/proc/sys/net/ipv4/ping_group_range", "0 2147483647\n");
+                let _ = write_ping_group_range(Path::new("/proc/sys/net/ipv4/ping_group_range"));
                 if use_pasta {
                     let _ = child_sock.write_all(b"netok");
                     let mut go_buf = [0u8; 5];
@@ -6732,7 +6745,7 @@ fn run_container_child(
             .is_some_and(|a| a.contains_key("boxr.shm_size_systemd"));
 
     let ping_target = proc_path.join("sys/net/ipv4/ping_group_range");
-    if fs::write(&ping_target, "0 2147483647\n").is_err() && ping_target.exists() {
+    if !write_ping_group_range(&ping_target) && ping_target.exists() {
         let fake_ping = bundle_path.join("sysctl_net_ipv4_ping_group_range");
         if fs::write(&fake_ping, "0\t2147483647\n").is_ok() {
             let _ = mount(
@@ -6744,7 +6757,7 @@ fn run_container_child(
             );
         }
     }
-    let _ = fs::write("/proc/sys/net/ipv4/ping_group_range", "0 2147483647\n");
+    let _ = write_ping_group_range(Path::new("/proc/sys/net/ipv4/ping_group_range"));
     if let Ok(sysctl_raw) = fs::read_to_string(bundle_path.join("sysctl.json")) {
         if let Ok(sysctls) = serde_json::from_str::<Vec<String>>(&sysctl_raw) {
             for entry in sysctls {
@@ -7149,16 +7162,9 @@ fn run_container_child(
                 let _ = fs::create_dir_all(&parent_shm);
                 Some(parent_shm)
             });
+        let mut own_shm = false;
         if ipc_mode_ann == Some("host") {
             let _ = bind_mount_path(Path::new("/dev/shm"), &shm_path, false);
-        } else if let Some(host_shm) = spec
-            .annotations
-            .as_ref()
-            .and_then(|a| a.get("boxr.ipc_shm_path"))
-        {
-            let host_shm_path = Path::new(host_shm);
-            let _ = fs::create_dir_all(host_shm_path);
-            let _ = bind_mount_path(host_shm_path, &shm_path, false);
         } else if let Some(src_shm) = shared_ipc_shm {
             #[cfg(unix)]
             {
@@ -7172,16 +7178,30 @@ fn run_container_child(
                 MsFlags::MS_BIND,
                 None::<&str>,
             );
+        } else if let Some(host_shm) = spec
+            .annotations
+            .as_ref()
+            .and_then(|a| a.get("boxr.ipc_shm_path"))
+            .filter(|p| Path::new(p) != bundle_path.join("shm"))
+        {
+            // A recorded shm path outside this bundle is a donor or pod
+            // directory shared with other containers; bind it as is.
+            let host_shm_path = Path::new(host_shm);
+            let _ = fs::create_dir_all(host_shm_path);
+            let _ = bind_mount_path(host_shm_path, &shm_path, false);
         } else {
-            let own_shm = bundle_path.join("shm");
-            let _ = fs::create_dir_all(&own_shm);
+            // Own shm directory, capped below when private or when an
+            // explicit --shm-size was requested.
+            own_shm = true;
+            let own_shm_dir = bundle_path.join("shm");
+            let _ = fs::create_dir_all(&own_shm_dir);
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
-                let _ = fs::set_permissions(&own_shm, fs::Permissions::from_mode(0o1777));
+                let _ = fs::set_permissions(&own_shm_dir, fs::Permissions::from_mode(0o1777));
             }
             let _ = mount(
-                Some(&own_shm),
+                Some(&own_shm_dir),
                 &shm_path,
                 None::<&str>,
                 MsFlags::MS_BIND,
@@ -7215,17 +7235,27 @@ fn run_container_child(
                 )
             });
         }
-        if let Some(custom_shm_kb) = spec
-            .mounts
-            .iter()
-            .find(|m| m.destination == "/dev/shm")
-            .and_then(|m| m.options.as_ref())
-            .and_then(|opts| opts.iter().find_map(|o| o.strip_prefix("size=")))
-            .filter(|sz| *sz != "65536k")
-            .and_then(|sz| crate::cgroups::ResourceLimits::parse_memory(sz).ok())
-            .map(|b| b / 1024)
-        {
-            let aligned_kb = (custom_shm_kb / 4) * 4;
+        // Cap /dev/shm with a tmpfs for private IPC and for an explicit
+        // --shm-size. Default shareable IPC keeps the shared bundle
+        // directory so pod members and --ipc container joiners share the
+        // same shm, as in rootless Podman; a tmpfs mounted inside the
+        // donor mount namespace cannot be bind-mounted by a joiner.
+        let explicit_shm = spec.annotations.as_ref().is_some_and(|a| {
+            a.get("boxr.shm_size_explicit")
+                .map(|v| v == "true")
+                .unwrap_or(false)
+        });
+        if own_shm && (explicit_shm || ipc_mode_ann == Some("private")) {
+            let shm_kb = spec
+                .mounts
+                .iter()
+                .find(|m| m.destination == "/dev/shm")
+                .and_then(|m| m.options.as_ref())
+                .and_then(|opts| opts.iter().find_map(|o| o.strip_prefix("size=")))
+                .and_then(|sz| crate::cgroups::ResourceLimits::parse_memory(sz).ok())
+                .map(|b| b / 1024)
+                .unwrap_or(65536);
+            let aligned_kb = (shm_kb / 4) * 4;
             let opts_str = format!("mode=1777,size={}k", aligned_kb.max(4));
             let _ = mount(
                 Some("shm"),
