@@ -2669,7 +2669,9 @@ fn parse_group_add_gids_with_rootfs(
             }
             if let Ok(gid) = part.parse::<u32>() {
                 gids.push(gid);
-            } else if let Ok(gid) = lookup_group_gid(&group_content, part) {
+            } else {
+                let gid = lookup_group_gid(&group_content, part)
+                    .map_err(|e| cli::usage_errors::usage_error(e.to_string()))?;
                 gids.push(gid);
             }
         }
@@ -4521,6 +4523,240 @@ async fn prepare_run_pod(args: &mut RunArgs) -> Result<Option<String>> {
 /// Reject flag values boxr cannot honour instead of silently ignoring
 /// them, so a typo does not look like a capability, runtime, GPU, or
 /// sysctl is in effect (issue #557).
+
+/// Expand one `--expose` value into normalized `port/proto` entries.
+/// A range expands to one entry per port, like Docker and Podman.
+fn expand_expose_spec(spec: &str) -> Result<Vec<String>> {
+    let spec = spec.trim();
+    let (port_part, proto) = match spec.split_once('/') {
+        Some((p, pr)) => (p.trim(), pr.trim().to_ascii_lowercase()),
+        None => (spec, "tcp".to_string()),
+    };
+    if !matches!(proto.as_str(), "tcp" | "udp" | "sctp") {
+        cli::usage_errors::bail_usage!(format!(
+            "invalid expose protocol {:?} in {:?}: must be tcp, udp, or sctp",
+            proto, spec
+        ));
+    }
+    let parse_port = |v: &str| -> Result<u32> {
+        let n: u32 = v.trim().parse().map_err(|_| {
+            cli::usage_errors::usage_error(format!(
+                "invalid expose port {:?} in {:?}",
+                v.trim(),
+                spec
+            ))
+        })?;
+        if !(1..=65535).contains(&n) {
+            cli::usage_errors::bail_usage!(format!(
+                "invalid expose port {} in {:?}: must be between 1 and 65535",
+                n, spec
+            ));
+        }
+        Ok(n)
+    };
+    let (start, end) = match port_part.split_once('-') {
+        Some((a, b)) => (parse_port(a)?, parse_port(b)?),
+        None => {
+            let n = parse_port(port_part)?;
+            (n, n)
+        }
+    };
+    if start > end {
+        cli::usage_errors::bail_usage!(format!(
+            "invalid expose range {:?}: start port is greater than end port",
+            spec
+        ));
+    }
+    Ok((start..=end).map(|n| format!("{}/{}", n, proto)).collect())
+}
+
+fn expand_expose_specs(specs: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for spec in specs {
+        match expand_expose_spec(spec) {
+            Ok(entries) => {
+                for e in entries {
+                    if !out.contains(&e) {
+                        out.push(e);
+                    }
+                }
+            }
+            Err(_) => {
+                // Validation runs before creation; keep the raw value here
+                // so this helper stays total for internal callers.
+                let norm = if spec.contains('/') {
+                    spec.to_ascii_lowercase()
+                } else {
+                    format!("{}/tcp", spec)
+                };
+                if !out.contains(&norm) {
+                    out.push(norm);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Highest CPU or NUMA node index the host reports online, when known.
+fn host_online_max(path: &str) -> Option<u32> {
+    let content = fs::read_to_string(path).ok()?;
+    let mut max: Option<u32> = None;
+    for part in content.trim().split(',') {
+        let part = part.trim();
+        if let Some((_, end)) = part.split_once('-') {
+            if let Ok(e) = end.trim().parse::<u32>() {
+                max = Some(max.map_or(e, |m: u32| m.max(e)));
+            }
+        } else if let Ok(n) = part.parse::<u32>() {
+            max = Some(max.map_or(n, |m: u32| m.max(n)));
+        }
+    }
+    max
+}
+
+fn validate_cpuset_value(flag: &str, value: &str) -> Result<()> {
+    let value = value.trim();
+    if value.is_empty() {
+        cli::usage_errors::bail_usage!(format!("invalid {} value: must not be empty", flag));
+    }
+    let online_max = if flag == "--cpuset-cpus" {
+        host_online_max("/sys/devices/system/cpu/online")
+    } else {
+        host_online_max("/sys/devices/system/node/online")
+    };
+    for part in value.split(',') {
+        let part = part.trim();
+        let (start, end) = match part.split_once('-') {
+            Some((a, b)) => {
+                let start: u32 = a.trim().parse().map_err(|_| {
+                    cli::usage_errors::usage_error(format!("invalid {} value {:?}", flag, value))
+                })?;
+                let end: u32 = b.trim().parse().map_err(|_| {
+                    cli::usage_errors::usage_error(format!("invalid {} value {:?}", flag, value))
+                })?;
+                (start, end)
+            }
+            None => {
+                let n: u32 = part.parse().map_err(|_| {
+                    cli::usage_errors::usage_error(format!("invalid {} value {:?}", flag, value))
+                })?;
+                (n, n)
+            }
+        };
+        if start > end {
+            cli::usage_errors::bail_usage!(format!(
+                "invalid {} value {:?}: range start is greater than range end",
+                flag, value
+            ));
+        }
+        if let Some(max) = online_max {
+            if end > max {
+                cli::usage_errors::bail_usage!(format!(
+                    "invalid {} value {:?}: {} is not available on this host",
+                    flag, value, end
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_volume_option_tokens(spec: &str) -> Result<()> {
+    // Forms: dest, dest:opts, src:dest, src:dest:opts. The options segment
+    // is the last colon segment when the destination segment is absolute
+    // and the segment itself contains no path separator.
+    let parts: Vec<&str> = spec.split(':').collect();
+    let opts = if parts.len() >= 3 {
+        let dest = parts[parts.len() - 2].trim();
+        let last = parts[parts.len() - 1].trim();
+        if dest.starts_with('/') && !last.contains('/') && !last.is_empty() {
+            Some(last)
+        } else {
+            None
+        }
+    } else if parts.len() == 2 {
+        let first = parts[0].trim();
+        let last = parts[1].trim();
+        if first.starts_with('/') && !last.starts_with('/') && !last.is_empty() {
+            Some(last)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let Some(opts) = opts else {
+        return Ok(());
+    };
+    const KNOWN: &[&str] = &[
+        "ro",
+        "rw",
+        "z",
+        "Z",
+        "O",
+        "U",
+        "idmap",
+        "copy",
+        "copyup",
+        "nocopy",
+        "nocreate",
+        "cached",
+        "delegated",
+        "consistent",
+        "noexec",
+        "exec",
+        "nosuid",
+        "suid",
+        "nodev",
+        "dev",
+        "private",
+        "rprivate",
+        "shared",
+        "rshared",
+        "slave",
+        "rslave",
+        "unbindable",
+        "runbindable",
+        "bind",
+        "rbind",
+        "chown",
+        "tmpcopyup",
+        "notmpcopyup",
+        "relatime",
+        "noatime",
+        "strictatime",
+    ];
+    for token in opts.split(',') {
+        let token = token.trim();
+        if token.is_empty() || KNOWN.contains(&token) {
+            continue;
+        }
+        if let Some((key, _)) = token.split_once('=') {
+            if matches!(
+                key.trim(),
+                "idmap"
+                    | "upperdir"
+                    | "workdir"
+                    | "consistency"
+                    | "subpath"
+                    | "volume-subpath"
+                    | "volume-label"
+                    | "size"
+                    | "mode"
+                    | "uid"
+                    | "gid"
+                    | "chown"
+                    | "U"
+            ) {
+                continue;
+            }
+        }
+        cli::usage_errors::bail_usage!(format!("invalid volume option {:?} in {:?}", token, spec));
+    }
+    Ok(())
+}
+
 fn validate_run_flag_values(args: &RunArgs) -> Result<()> {
     let known_caps = security::CapabilityProfile::all_known_caps();
     for (flag, caps) in [("--cap-add", &args.cap_add), ("--cap-drop", &args.cap_drop)] {
@@ -4611,6 +4847,63 @@ fn validate_run_flag_values(args: &RunArgs) -> Result<()> {
                 weight
             ));
         }
+    }
+    for spec in &args.expose {
+        expand_expose_spec(spec)?;
+    }
+    if let Some(cpus) = &args.cpuset_cpus {
+        validate_cpuset_value("--cpuset-cpus", cpus)?;
+    }
+    if let Some(mems) = &args.cpuset_mems {
+        validate_cpuset_value("--cpuset-mems", mems)?;
+    }
+    if let Some(adj) = args.oom_score_adj {
+        if !(-1000..=1000).contains(&adj) {
+            cli::usage_errors::bail_usage!(format!(
+                "invalid oom-score-adj {}: must be between -1000 and 1000",
+                adj
+            ));
+        }
+    }
+    if let Some(sd) = args
+        .sdnotify
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+    {
+        if !matches!(sd, "container" | "conmon" | "healthy" | "ignore") {
+            cli::usage_errors::bail_usage!(format!(
+                "invalid sdnotify policy {:?}: must be container, conmon, healthy, or ignore",
+                sd
+            ));
+        }
+    }
+    if let Some(iv) = args
+        .image_volume
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+    {
+        if !matches!(iv, "bind" | "tmpfs" | "anonymous" | "ignore") {
+            cli::usage_errors::bail_usage!(format!(
+                "invalid image-volume value {:?}: must be bind, tmpfs, anonymous, or ignore",
+                iv
+            ));
+        }
+    }
+    for ann in &args.annotations {
+        match ann.split_once('=') {
+            Some((key, _)) if !key.trim().is_empty() => {}
+            _ => {
+                cli::usage_errors::bail_usage!(format!(
+                    "invalid annotation {:?}: must be in the form key=value",
+                    ann
+                ));
+            }
+        }
+    }
+    for spec in &args.volumes {
+        validate_volume_option_tokens(spec)?;
     }
     Ok(())
 }
@@ -6169,12 +6462,7 @@ pub async fn run_container_with_output(
             }
         }
     }
-    for ep in &args.expose {
-        let norm = if ep.contains('/') {
-            ep.to_ascii_lowercase()
-        } else {
-            format!("{}/tcp", ep)
-        };
+    for norm in expand_expose_specs(&args.expose) {
         if !merged_exposed_ports.contains(&norm) {
             merged_exposed_ports.push(norm);
         }
@@ -6611,7 +6899,7 @@ pub async fn run_container_with_output(
         ContainerStatus::Running
     };
 
-    let mut combined_exposed = args.expose.clone();
+    let mut combined_exposed = expand_expose_specs(&args.expose);
     if let Some(img) = &image_record {
         if let Some(cfg) = &img.config.config {
             if let Some(exp) = &cfg.exposed_ports {
@@ -8433,6 +8721,14 @@ pub fn stop_containers(args: &cli::StopArgs) -> Result<()> {
         next.containers = containers;
         return stop_containers(&next);
     }
+    if let Some(t) = args.time {
+        if t < -1 {
+            cli::usage_errors::exit_usage_error(format!(
+                "invalid stop time {}: must be -1 or greater",
+                t
+            ));
+        }
+    }
     let timeout = match args.time {
         None => None,
         Some(-1) => None,
@@ -9237,7 +9533,7 @@ pub fn exec_container(args: &ExecArgs) -> Result<i32> {
         quiet: false,
         capture_output: None,
     };
-    let exec_user = resolve_exec_user_spec(&bundle_path, args.user.as_deref());
+    let exec_user = resolve_exec_user_spec(&bundle_path, args.user.as_deref())?;
     let preserve_fds = args.resolved_preserve_fds();
     let bundle_labels = load_container_labels_from_bundle(&rec.bundle_path);
     let cont_priv = bundle_labels
@@ -9327,18 +9623,29 @@ pub fn exec_container(args: &ExecArgs) -> Result<i32> {
     Ok(code)
 }
 
-fn resolve_exec_user_spec(bundle_path: &Path, explicit: Option<&str>) -> Option<String> {
+fn resolve_exec_user_spec(bundle_path: &Path, explicit: Option<&str>) -> Result<Option<String>> {
     if let Some(u) = explicit {
-        return Some(u.to_string());
+        // Resolve against the container rootfs so an unknown or malformed
+        // user errors here instead of silently running as root.
+        let rootfs = bundle_path.join("rootfs");
+        let (uid, gid) = resolve_user_spec_in_rootfs(&rootfs, u)
+            .map_err(|e| cli::usage_errors::usage_error(e.to_string()))?;
+        return Ok(Some(format!("{}:{}", uid, gid)));
     }
-    let content = fs::read_to_string(bundle_path.join("config.json")).ok()?;
-    let spec: Spec = serde_json::from_str(&content).ok()?;
+    let content = match fs::read_to_string(bundle_path.join("config.json")) {
+        Ok(c) => c,
+        Err(_) => return Ok(None),
+    };
+    let spec: Spec = match serde_json::from_str(&content) {
+        Ok(sp) => sp,
+        Err(_) => return Ok(None),
+    };
     let uid = spec.process.user.uid;
     let gid = spec.process.user.gid;
     if uid == 0 && gid == 0 {
-        return None;
+        return Ok(None);
     }
-    Some(format!("{}:{}", uid, gid))
+    Ok(Some(format!("{}:{}", uid, gid)))
 }
 
 fn merge_exec_environment(
@@ -14960,6 +15267,59 @@ fn resolve_dockerfile_in_context(context_dir: &Path, file: &str) -> PathBuf {
 }
 
 pub async fn build_image(args: BuildArgs) -> Result<()> {
+    if let Some(fmt) = args
+        .format
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+    {
+        if !matches!(fmt, "docker" | "oci") {
+            cli::usage_errors::exit_usage_error(format!(
+                "invalid build format {:?}: must be docker or oci",
+                fmt
+            ));
+        }
+    }
+    if let Some(prog) = args
+        .progress
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+    {
+        if !matches!(prog, "auto" | "plain" | "tty" | "rawjson" | "quiet") {
+            cli::usage_errors::exit_usage_error(format!(
+                "invalid build progress {:?}: must be auto, plain, or tty",
+                prog
+            ));
+        }
+    }
+    if let Some(out_opt) = &args.output {
+        if out_opt != "-" {
+            if let Some(type_part) = out_opt
+                .split(',')
+                .find_map(|part| part.trim().strip_prefix("type="))
+            {
+                let out_type = type_part.trim();
+                if !matches!(
+                    out_type,
+                    "local" | "tar" | "oci" | "docker" | "image" | "cache"
+                ) {
+                    cli::usage_errors::exit_usage_error(format!(
+                        "invalid build output type {:?}: must be local, tar, oci, docker, or image",
+                        out_type
+                    ));
+                }
+            }
+        }
+    }
+    for tag in args.tags.iter().chain(args.manifest.iter()) {
+        if tag.contains('@') || crate::oci::reference::ImageReference::parse(tag).is_err() {
+            cli::usage_errors::exit_usage_error(format!(
+                "invalid tag {:?}: invalid reference format",
+                tag
+            ));
+        }
+    }
     if args.squash && args.squash_all {
         cli::usage_errors::exit_usage_error("cannot specify --squash-all with --squash");
     }
@@ -18107,9 +18467,20 @@ fn run_system_check(repair: bool, force: bool, max: Option<&str>) -> Result<()> 
 pub fn list_images(args: cli::ImagesArgs) -> Result<()> {
     check_corrupted_vfs_images(&storage::boxr_home());
     for f in &args.filter {
-        if let Some((k, _)) = f.split_once('=') {
+        if let Some((k, v)) = f.split_once('=') {
             let key = k.trim().strip_suffix('!').unwrap_or(k.trim());
             validate_image_filter_key(key)?;
+            if matches!(key, "dangling" | "readonly" | "intermediate" | "manifest")
+                && !matches!(
+                    v.trim().to_ascii_lowercase().as_str(),
+                    "true" | "false" | "1" | "0"
+                )
+            {
+                cli::usage_errors::exit_usage_error(format!(
+                    "invalid {} filter {:?}: must be true or false",
+                    key, v
+                ));
+            }
         } else {
             cli::usage_errors::exit_usage_error(format!(
                 "invalid image filter \"{}\": must be in the format \"filter=value or filter!=value\"",
@@ -18145,6 +18516,24 @@ pub fn list_images(args: cli::ImagesArgs) -> Result<()> {
             })
             .map(|img| img.created_at)
     };
+
+    for f in &args.filter {
+        let parsed = if let Some((k, v)) = f.split_once("!=") {
+            Some((k.trim(), v.trim()))
+        } else if let Some((k, v)) = f.split_once('=') {
+            Some((k.trim().strip_suffix('!').unwrap_or(k.trim()), v.trim()))
+        } else {
+            None
+        };
+        if let Some((key, v)) = parsed {
+            if matches!(key, "before" | "since" | "after") && find_ref_time(v).is_none() {
+                cli::usage_errors::exit_usage_error(format!(
+                    "no image with name or ID {:?} found: no such image",
+                    v
+                ));
+            }
+        }
+    }
 
     let has_inter_filter = args
         .filter
@@ -18699,6 +19088,23 @@ pub fn list_containers(args: PsArgs, command_name: &str) -> Result<()> {
             if k_trim == "status" || k_trim == "status!" {
                 validate_ps_status_value(v);
             }
+            if k_trim == "exited" && v.trim().parse::<i32>().is_err() {
+                cli::usage_errors::exit_usage_error(format!(
+                    "invalid exited filter {:?}: must be a numeric exit code",
+                    v
+                ));
+            }
+            if k_trim == "health"
+                && !matches!(
+                    v.trim().to_ascii_lowercase().as_str(),
+                    "healthy" | "unhealthy" | "starting" | "none"
+                )
+            {
+                cli::usage_errors::exit_usage_error(format!(
+                    "invalid health filter {:?}: must be healthy, unhealthy, starting, or none",
+                    v
+                ));
+            }
         }
     }
 
@@ -18781,6 +19187,34 @@ pub fn list_containers(args: PsArgs, command_name: &str) -> Result<()> {
                     ports: Vec::new(),
                     exposed_ports: Vec::new(),
                 });
+            }
+        }
+    }
+
+    for f in &args.filter {
+        if let Some((k, v)) = f.split_once('=') {
+            let k_trim = k.trim();
+            let v_trim = v.trim();
+            if k_trim == "before" || k_trim == "since" {
+                let known = containers
+                    .iter()
+                    .any(|c| c.name == v_trim || c.id == v_trim || c.id.starts_with(v_trim));
+                if !known {
+                    cli::usage_errors::exit_usage_error(format!(
+                        "no container with name or ID {:?} found: no such container",
+                        v_trim
+                    ));
+                }
+            }
+            if k_trim == "ancestor" {
+                let known = find_image_with_shortname(&i_store, v_trim, None).is_some()
+                    || containers.iter().any(|c| c.image.contains(v_trim));
+                if !known {
+                    cli::usage_errors::exit_usage_error(format!(
+                        "no image with name or ID {:?} found: no such image",
+                        v_trim
+                    ));
+                }
             }
         }
     }
@@ -21648,12 +22082,7 @@ async fn create_only_container_after_pod_prep(
             }
         }
     }
-    for ep in &args.expose {
-        let norm = if ep.contains('/') {
-            ep.to_ascii_lowercase()
-        } else {
-            format!("{}/tcp", ep)
-        };
+    for norm in expand_expose_specs(&args.expose) {
         if !merged_exposed_ports.contains(&norm) {
             merged_exposed_ports.push(norm);
         }
@@ -21774,7 +22203,7 @@ async fn create_only_container_after_pod_prep(
         Some(h) => ContainerStore::with_home(h.to_path_buf()),
         None => ContainerStore::new(),
     };
-    let mut combined_exposed = args.expose.clone();
+    let mut combined_exposed = expand_expose_specs(&args.expose);
     if let Some(cfg) = &image_record.config.config {
         if let Some(exp) = &cfg.exposed_ports {
             for k in exp.keys() {
@@ -22078,6 +22507,12 @@ pub async fn restart_container(args: &cli::RestartArgs) -> Result<()> {
         return Box::pin(restart_container(&next)).await;
     }
 
+    if args.time < -1 {
+        cli::usage_errors::exit_usage_error(format!(
+            "invalid restart time {}: must be -1 or greater",
+            args.time
+        ));
+    }
     let timeout = match args.time {
         -1 => None,
         0 => Some(0),
@@ -25231,8 +25666,16 @@ fn apply_run_secrets(
                 source = Some(trimmed.to_string());
             }
         } else {
-            for part in entry.split(',') {
+            for (idx, part) in entry.split(',').enumerate() {
                 let p = part.trim();
+                // Podman form: the secret name comes first, then comma
+                // options, as in `mysecret,type=env,target=MYSECRET`.
+                if idx == 0 && !p.contains('=') {
+                    if !p.is_empty() {
+                        source = Some(p.to_string());
+                    }
+                    continue;
+                }
                 let Some((k, v)) = p.split_once('=') else {
                     cli::usage_errors::bail_usage!(format!(
                         "option {} must be in form option=value: parsing secret",
@@ -25240,7 +25683,7 @@ fn apply_run_secrets(
                     ));
                 };
                 match k.trim() {
-                    "source" | "src" => source = Some(v.trim().to_string()),
+                    "source" | "src" | "secret" | "id" => source = Some(v.trim().to_string()),
                     "type" => {
                         let tv = v.trim();
                         if tv != "mount" && tv != "env" {
@@ -29366,6 +29809,39 @@ pub async fn handle_pod(args: PodSubcommands, output_policy: &CliOutputPolicy) -
                 pod,
             } = create_args;
             let pod_name = name.or(pod);
+            if let Some(pname) = &pod_name {
+                let normalized = ContainerStore::normalize_container_name(pname);
+                if normalized.is_empty()
+                    || !normalized
+                        .chars()
+                        .all(|c| c.is_alphanumeric() || c == '_' || c == '-' || c == '.')
+                {
+                    cli::usage_errors::exit_usage_error(format!(
+                        "Invalid pod name '{}': must be alphanumeric, '_', '-', or '.'",
+                        pname
+                    ));
+                }
+            }
+            if let Some(hn) = &hostname {
+                let hn = hn.trim();
+                let valid = !hn.is_empty()
+                    && hn.len() <= 253
+                    && hn.split('.').all(|label| {
+                        !label.is_empty()
+                            && label.len() <= 63
+                            && !label.starts_with('-')
+                            && !label.ends_with('-')
+                            && label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+                    });
+                if !valid {
+                    cli::usage_errors::exit_usage_error(format!("invalid pod hostname {:?}", hn));
+                }
+            }
+            if let Some(rp) = &restart {
+                if let Err(e) = health::parse_restart_policy(rp) {
+                    cli::usage_errors::exit_usage_error(e.to_string());
+                }
+            }
             if replace && pod_name.is_none() {
                 cli::usage_errors::exit_usage_error("cannot replace pod without --name being set");
             }
@@ -35593,6 +36069,55 @@ pub async fn handle_manifest(
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn cycle22_expose_validation_and_expansion() {
+        assert_eq!(
+            expand_expose_spec("8080").unwrap(),
+            vec!["8080/tcp".to_string()]
+        );
+        assert_eq!(
+            expand_expose_spec("8000-8002/udp").unwrap(),
+            vec![
+                "8000/udp".to_string(),
+                "8001/udp".to_string(),
+                "8002/udp".to_string()
+            ]
+        );
+        assert!(expand_expose_spec("abc").is_err());
+        assert!(expand_expose_spec("99999").is_err());
+        assert!(expand_expose_spec("0").is_err());
+        assert!(expand_expose_spec("80/bogusproto").is_err());
+        assert!(expand_expose_spec("8002-8000").is_err());
+    }
+
+    #[test]
+    fn cycle22_cpuset_and_volume_option_validation() {
+        assert!(validate_cpuset_value("--cpuset-cpus", "0").is_ok());
+        assert!(validate_cpuset_value("--cpuset-cpus", "abc").is_err());
+        assert!(validate_cpuset_value("--cpuset-cpus", "3-1").is_err());
+        assert!(validate_cpuset_value("--cpuset-mems", "abc").is_err());
+        assert!(validate_volume_option_tokens("/tmp:/mnt:ro,Z").is_ok());
+        assert!(validate_volume_option_tokens("named:/mnt:nocopy").is_ok());
+        assert!(validate_volume_option_tokens("/mnt").is_ok());
+        assert!(validate_volume_option_tokens("/tmp:/mnt:bogusopt").is_err());
+    }
+
+    #[test]
+    fn cycle22_group_add_unknown_group_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("etc")).unwrap();
+        std::fs::write(dir.path().join("etc/group"), "wheel:x:10:\n").unwrap();
+        assert_eq!(
+            parse_group_add_gids(&["wheel".to_string()], Some(dir.path())).unwrap(),
+            vec![10]
+        );
+        assert_eq!(
+            parse_group_add_gids(&["12345".to_string()], Some(dir.path())).unwrap(),
+            vec![12345]
+        );
+        assert!(parse_group_add_gids(&["bogus-group-xyz".to_string()], Some(dir.path())).is_err());
+    }
     use super::*;
     use crate::oci::image::ImageConfig;
 
