@@ -4,7 +4,34 @@ use crate::cli::{ComposeFileMount, RunArgs};
 use crate::network::NetworkStore;
 use anyhow::{Context, Result, anyhow};
 use std::fs;
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
+
+/// Resolves a relative bind source (".", "..", "./x", "../x", or another
+/// dot-prefixed path such as ".hidden") against the project directory and
+/// lexically normalizes it, so no ".." component remains. Dot-prefixed
+/// sources are already treated as host paths, not named volumes, by the
+/// caller and by volume resolution.
+pub(crate) fn resolve_relative_bind_source(root_dir: &Path, src: &str) -> Option<String> {
+    if !src.starts_with(".") {
+        return None;
+    }
+    let base = if root_dir.is_absolute() {
+        root_dir.to_path_buf()
+    } else {
+        std::env::current_dir().ok()?.join(root_dir)
+    };
+    let mut out = PathBuf::new();
+    for comp in base.join(src).components() {
+        match comp {
+            Component::ParentDir => {
+                out.pop();
+            }
+            Component::CurDir => {}
+            other => out.push(other.as_os_str()),
+        }
+    }
+    Some(out.to_string_lossy().into_owned())
+}
 
 pub(crate) fn resolve_cdi_device_mounts(device_id: &str) -> Vec<String> {
     let mut mounts = Vec::new();
@@ -257,6 +284,8 @@ impl ComposeProject {
                 if let Some((src, dest)) = v.split_once(':') {
                     if !src.starts_with('/') && !src.starts_with('.') && !src.starts_with('~') {
                         vol_vec.push(format!("{}:{}", self.scoped_volume_name(src), dest));
+                    } else if let Some(abs) = resolve_relative_bind_source(root_dir, src) {
+                        vol_vec.push(format!("{}:{}", abs, dest));
                     } else {
                         vol_vec.push(v.clone());
                     }
@@ -639,6 +668,61 @@ mod tests {
         let mut project = ComposeProject::from_str(yaml, "argtest").unwrap();
         project.compose_file_path = dir.join("compose.yaml");
         project
+    }
+
+    #[test]
+    fn resolve_relative_bind_source_cases() {
+        let root = Path::new("/srv/proj/app");
+        let r = |s| resolve_relative_bind_source(root, s);
+        assert_eq!(r("../data").as_deref(), Some("/srv/proj/data"));
+        assert_eq!(r("../../data").as_deref(), Some("/srv/data"));
+        assert_eq!(r("./data").as_deref(), Some("/srv/proj/app/data"));
+        assert_eq!(r("./a/../b").as_deref(), Some("/srv/proj/app/b"));
+        assert_eq!(r(".").as_deref(), Some("/srv/proj/app"));
+        assert_eq!(r("..").as_deref(), Some("/srv/proj"));
+        assert_eq!(r("../my..data").as_deref(), Some("/srv/proj/my..data"));
+        assert_eq!(r(".hidden").as_deref(), Some("/srv/proj/app/.hidden"));
+        assert_eq!(r("..data").as_deref(), Some("/srv/proj/app/..data"));
+        assert_eq!(r("../../../../../x").as_deref(), Some("/x"));
+        assert_eq!(r("/abs/../x"), None);
+        assert_eq!(r("named"), None);
+        assert_eq!(r("~/x"), None);
+        let rel = resolve_relative_bind_source(Path::new("a"), "../b").unwrap();
+        assert_eq!(Path::new(&rel), std::env::current_dir().unwrap().join("b"));
+    }
+
+    #[test]
+    fn relative_bind_volumes_resolve_against_project_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let proj_dir = dir.path().join("proj");
+        let yaml = r#"
+services:
+  app:
+    image: alpine:latest
+    volumes:
+      - ../data:/data
+      - ./local:/local:ro
+      - /abs/path:/abs
+      - named:/n
+"#;
+        let project = project_from(yaml, &proj_dir);
+        let svc = &project.compose.services["app"];
+        let args = project
+            .build_service_run_args("app", svc, "argtest-app-1", "alpine:latest", true)
+            .unwrap();
+        assert_eq!(
+            args.volumes[0],
+            format!("{}:/data", dir.path().join("data").display())
+        );
+        assert_eq!(
+            args.volumes[1],
+            format!("{}:/local:ro", proj_dir.join("local").display())
+        );
+        assert_eq!(args.volumes[2], "/abs/path:/abs");
+        assert_eq!(
+            args.volumes[3],
+            format!("{}:/n", project.scoped_volume_name("named"))
+        );
     }
 
     #[test]
