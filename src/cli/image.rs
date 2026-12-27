@@ -186,6 +186,9 @@ pub struct LoginArgs {
     pub compat_auth_file: Option<String>,
     #[arg(long = "secret")]
     pub secret: Option<String>,
+    /// Print the username currently logged in to the registry
+    #[arg(long = "get-login")]
+    pub get_login: bool,
     #[arg(value_name = "REGISTRY")]
     pub server: Option<String>,
 }
