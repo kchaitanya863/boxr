@@ -64,6 +64,7 @@ pub fn service_config_hash(args: &crate::cli::RunArgs) -> String {
         "init": args.init,
         "memory": args.memory,
         "cpus": args.cpus,
+        "shm_size": args.shm_size,
         "log_driver": args.log_driver,
         "log_opt": args.log_opt,
         "health_cmd": args.health_cmd,
