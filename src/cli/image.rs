@@ -519,7 +519,7 @@ pub enum ComposeSubcommand {
     Down(ComposeDownArgs),
     Ps(ComposePsArgs),
     Logs(ComposeLogsArgs),
-    Config,
+    Config(ComposeConfigArgs),
     Restart(ComposeRestartArgs),
     Exec(ComposeExecArgs),
     Build(ComposeBuildArgs),
@@ -563,6 +563,32 @@ pub struct ComposeWatchArgs {
     pub no_up: bool,
     /// Services to watch (default: all with develop.watch rules)
     pub services: Vec<String>,
+}
+
+#[derive(Args, Debug, Default)]
+#[command(help_template = crate::cli::PODMAN_LEAF_HELP)]
+pub struct ComposeConfigArgs {
+    /// Print service names, one per line
+    #[arg(long = "services")]
+    pub services: bool,
+    /// Print volume names, one per line
+    #[arg(long = "volumes")]
+    pub volumes: bool,
+    /// Print image names used by services, one per line
+    #[arg(long = "images")]
+    pub images: bool,
+    /// Only validate the configuration, print nothing
+    #[arg(short = 'q', long = "quiet")]
+    pub quiet: bool,
+    /// Output format: yaml (default) or json
+    #[arg(long = "format")]
+    pub format: Option<String>,
+    /// Do not interpolate environment variables
+    #[arg(long = "no-interpolate")]
+    pub no_interpolate: bool,
+    /// Do not normalize the configuration
+    #[arg(long = "no-normalize")]
+    pub no_normalize: bool,
 }
 
 #[derive(Args, Debug, Default)]

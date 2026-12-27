@@ -223,6 +223,9 @@ impl SystemManager {
                 }
                 return Ok(());
             }
+            if let Some(first) = rows.first() {
+                crate::validate_go_template_fields(fmt, &to_podman_json(first), "system df")?;
+            }
             for r in &rows {
                 let doc = to_podman_json(r);
                 let mut line = fmt.clone();
@@ -388,6 +391,8 @@ impl SystemManager {
         build: bool,
         filters: &[String],
     ) -> Result<u64> {
+        crate::validate_filter_keys(filters, &["label", "until"])?;
+        let until_cutoff = crate::until_filter_cutoff(filters);
         if external && (all_images || prune_volumes || build || !filters.is_empty()) {
             crate::cli::usage_errors::exit_usage_error(
                 "--external cannot be combined with other options",
@@ -466,6 +471,11 @@ impl SystemManager {
             if !matches_labels(&c_labels) {
                 continue;
             }
+            if let Some(cutoff) = until_cutoff {
+                if c.created_at >= cutoff {
+                    continue;
+                }
+            }
             if !matches!(c.status, ContainerStatus::Running) {
                 let size = dir_size(&std::path::PathBuf::from(&c.bundle_path));
                 reclaimed += size;
@@ -499,6 +509,11 @@ impl SystemManager {
                     .unwrap_or_default();
                 if !matches_labels(&img_labels) {
                     continue;
+                }
+                if let Some(cutoff) = until_cutoff {
+                    if img.created_at >= cutoff {
+                        continue;
+                    }
                 }
                 if !is_used {
                     let is_untagged = img.tag == "<none>"
@@ -538,6 +553,7 @@ impl SystemManager {
                 && net.name != "podman"
                 && net.containers.is_empty()
                 && matches_labels(&net.labels)
+                && until_cutoff.is_none_or(|cutoff| net.created_at < cutoff)
             {
                 let _ = n_store.remove(&net.name);
             }
