@@ -721,6 +721,32 @@ mod tests {
     }
 
     #[test]
+    fn top_level_network_and_volume_name_parse() {
+        let yaml = r#"
+services:
+  app:
+    image: alpine:latest
+networks:
+  front:
+    name: c8frontnet2
+  plain:
+volumes:
+  data:
+    name: c8datanamed2
+    external: true
+  plain:
+"#;
+        let compose: ComposeFile = serde_yaml::from_str(yaml).unwrap();
+        let net = compose.networks["front"].as_ref().unwrap();
+        assert_eq!(net.name.as_deref(), Some("c8frontnet2"));
+        let vol = compose.volumes["data"].as_ref().unwrap();
+        assert_eq!(vol.name.as_deref(), Some("c8datanamed2"));
+        assert_eq!(vol.external, Some(true));
+        assert!(compose.networks["plain"].is_none());
+        assert!(compose.volumes["plain"].is_none());
+    }
+
+    #[test]
     fn command_strings_reject_unmatched_quotes() {
         let command = CommandOrList::String("echo 'unfinished".to_string());
         assert!(command.to_vec().is_err());

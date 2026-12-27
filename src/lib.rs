@@ -1626,7 +1626,8 @@ pub async fn run_cli(cli: Cli) -> Result<i32> {
             }
         }
         Commands::Builder(args) => match args.command {
-            BuilderAction::Prune(_) => {
+            BuilderAction::Prune(prune_args) => {
+                validate_filter_keys(&prune_args.filter, &["until"])?;
                 let count = builder::BuildCache::prune()?;
                 println!("Total reclaimed build cache entries: {}", count);
                 Ok(0)
@@ -2423,6 +2424,16 @@ pub async fn run_cli(cli: Cli) -> Result<i32> {
             untag_image(&args.image, &args.tags)?;
             Ok(0)
         }
+    }
+}
+
+/// Resolve the special `--add-host` value `host-gateway` to the gateway
+/// address; any other value is passed through unchanged.
+fn resolve_add_host_ip<'a>(ip: &'a str, host_gateway_ip: &'a str) -> &'a str {
+    if ip.eq_ignore_ascii_case("host-gateway") {
+        host_gateway_ip
+    } else {
+        ip
     }
 }
 
@@ -10315,6 +10326,7 @@ pub fn inspect_target(args: &cli::InspectArgs) -> Result<()> {
                     if fmt == "{{json .}}" {
                         println!("{}", serde_json::to_string_pretty(res)?);
                     } else {
+                        validate_go_template_fields(fmt, res, "inspect")?;
                         println!("{}", apply_inspect_format_template(fmt, res));
                     }
                 }
@@ -10349,6 +10361,7 @@ pub fn inspect_target(args: &cli::InspectArgs) -> Result<()> {
                 if fmt == "{{json .}}" {
                     println!("{}", serde_json::to_string_pretty(res)?);
                 } else {
+                    validate_go_template_fields(fmt, res, "inspect")?;
                     println!("{}", apply_inspect_format_template(fmt, res));
                 }
             }
@@ -11779,6 +11792,15 @@ pub fn attach_container(args: &cli::AttachArgs) -> Result<()> {
     Ok(())
 }
 
+/// Error message when `kill` targets a container that cannot receive a
+/// signal because it is not running (Docker and Podman both fail here).
+fn kill_not_running_error(status: &ContainerStatus, target: &str) -> Option<String> {
+    match status {
+        ContainerStatus::Running | ContainerStatus::Paused => None,
+        _ => Some(format!("container {} is not running", target)),
+    }
+}
+
 pub fn kill_container(args: &cli::KillArgs) -> Result<()> {
     if !args.cidfile.is_empty() && (args.all || args.latest) {
         cli::usage_errors::exit_usage_error(
@@ -11861,6 +11883,9 @@ pub fn kill_container(args: &cli::KillArgs) -> Result<()> {
         let Some(cont) = list.into_iter().next() else {
             cli::usage_errors::exit_usage_error("no containers to kill");
         };
+        if let Some(msg) = kill_not_running_error(&cont.status, &cont.id) {
+            cli::usage_errors::exit_usage_error(msg);
+        }
         let bundle_path = PathBuf::from(&cont.bundle_path);
         let _ = fs::write(bundle_path.join("stopped_by_user"), "1");
         let _ = fs::write(bundle_path.join("manual_stop"), "1");
@@ -11886,6 +11911,9 @@ pub fn kill_container(args: &cli::KillArgs) -> Result<()> {
                 target
             ));
         };
+        if let Some(msg) = kill_not_running_error(&cont.status, target) {
+            cli::usage_errors::exit_usage_error(msg);
+        }
 
         let bundle_path = PathBuf::from(&cont.bundle_path);
         let _ = fs::write(bundle_path.join("stopped_by_user"), "1");
@@ -12374,6 +12402,26 @@ fn write_prebuilt_resolv_and_hosts(
             }
         }
     }
+    // Address that the special add-host value "host-gateway" resolves to:
+    // the bridge gateway on a custom network, otherwise the same address
+    // used for host.containers.internal below.
+    let host_gateway_ip = if let Some(net_rec) = &custom_bridge_net {
+        if net_rec.gateway.is_empty() {
+            "169.254.1.2".to_string()
+        } else {
+            net_rec.gateway.clone()
+        }
+    } else if let Some(cfg_ip) = containers_conf_toml_value("host_containers_internal_ip") {
+        cfg_ip
+            .trim()
+            .trim_matches('"')
+            .trim_matches('\'')
+            .to_string()
+    } else if net_mode == network::pasta::NetworkMode::Host {
+        "127.0.0.1".to_string()
+    } else {
+        "169.254.1.2".to_string()
+    };
     for entry in &args.add_host {
         let clean = entry.trim().trim_matches('"');
         if let Some((host_part, ip_part)) = clean.split_once(':') {
@@ -12381,7 +12429,8 @@ fn write_prebuilt_resolv_and_hosts(
             for n in names.split_whitespace() {
                 known_names.insert(n.to_string());
             }
-            hosts_lines.push(format!("{}{}{}", ip_part.trim(), sep, names));
+            let resolved_ip = resolve_add_host_ip(ip_part.trim(), &host_gateway_ip);
+            hosts_lines.push(format!("{}{}{}", resolved_ip, sep, names));
         }
     }
     if base_hosts_raw.is_some() {
@@ -14739,6 +14788,341 @@ pub async fn build_image(args: BuildArgs) -> Result<()> {
     Ok(())
 }
 
+/// Service name for a compose container: the service whose container_name
+/// matches, or the segment after the project prefix in the generated name
+/// (`<project>-<service>-1` / `<project>_<service>_1`).
+fn compose_service_for_container(project: &compose::ComposeProject, c: &ContainerRecord) -> String {
+    for (svc_name, svc) in &project.compose.services {
+        if svc.container_name.as_deref() == Some(c.name.as_str()) {
+            return svc_name.clone();
+        }
+    }
+    for sep in ['-', '_'] {
+        let prefix = format!("{}{}", project.name, sep);
+        if let Some(rest) = c.name.strip_prefix(&prefix) {
+            let svc = rest
+                .rsplit_once(sep)
+                .filter(|(_, replica)| replica.chars().all(|ch| ch.is_ascii_digit()))
+                .map(|(svc, _)| svc)
+                .unwrap_or(rest);
+            if project.compose.services.contains_key(svc) {
+                return svc.to_string();
+            }
+        }
+    }
+    String::new()
+}
+
+fn compose_ps_state(c: &ContainerRecord) -> &'static str {
+    match c.status {
+        ContainerStatus::Running => "running",
+        ContainerStatus::Stopping => "stopping",
+        ContainerStatus::Exited(_) => "exited",
+        ContainerStatus::Created => "created",
+        ContainerStatus::Initialized => "created",
+        ContainerStatus::Paused => "paused",
+        ContainerStatus::Failed(_) => "dead",
+    }
+}
+
+fn compose_ps_ports(c: &ContainerRecord) -> String {
+    c.ports
+        .iter()
+        .map(|p| {
+            let host_ip = p.host_ip.as_deref().unwrap_or("0.0.0.0");
+            format!(
+                "{}:{}->{}/{}",
+                host_ip, p.host_port, p.container_port, p.protocol
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn compose_ps_json_entry(
+    project: &compose::ComposeProject,
+    c: &ContainerRecord,
+) -> serde_json::Value {
+    serde_json::json!({
+        "ID": c.id,
+        "Name": c.name,
+        "Service": compose_service_for_container(project, c),
+        "Project": project.name,
+        "Image": c.image,
+        "Command": c.command.join(" "),
+        "State": compose_ps_state(c),
+        "Status": c.status.to_string(),
+        "Health": c.health_status.to_string(),
+        "Ports": compose_ps_ports(c),
+        "CreatedAt": c.created_at.to_rfc3339(),
+    })
+}
+
+fn apply_compose_ps_format_template(
+    project: &compose::ComposeProject,
+    fmt: &str,
+    c: &ContainerRecord,
+) -> String {
+    let mut line = fmt.to_string();
+    let replacements: [(&str, String); 11] = [
+        ("{{.ID}}", c.id[..12.min(c.id.len())].to_string()),
+        ("{{.Name}}", c.name.clone()),
+        ("{{.Service}}", compose_service_for_container(project, c)),
+        ("{{.Project}}", project.name.clone()),
+        ("{{.Image}}", c.image.clone()),
+        ("{{.Command}}", c.command.join(" ")),
+        ("{{.State}}", compose_ps_state(c).to_string()),
+        ("{{.Status}}", c.status.to_string()),
+        ("{{.Health}}", c.health_status.to_string()),
+        ("{{.Ports}}", compose_ps_ports(c)),
+        ("{{.CreatedAt}}", c.created_at.to_rfc3339()),
+    ];
+    for (pat, val) in &replacements {
+        line = line.replace(pat, val);
+        let spaced = format!("{{{{ {} }}}}", &pat[2..pat.len() - 2]);
+        line = line.replace(&spaced, val);
+    }
+    line
+}
+
+/// After substitution, a leftover `{{...}}` placeholder names a field the
+/// command does not provide. Error instead of printing it literally, so a
+/// typo cannot pass for real output.
+pub(crate) fn reject_unresolved_template_fields(line: &str, command: &str) -> Result<()> {
+    if let Some(start) = line.find("{{") {
+        if let Some(rel_end) = line[start..].find("}}") {
+            let token = line[start + 2..start + rel_end].trim();
+            let field = token.trim_start_matches('.');
+            return Err(anyhow!(
+                "template: {}:1: executing {:?} at <{}>: can't evaluate field {}",
+                command,
+                command,
+                token,
+                field
+            ));
+        }
+        return Err(anyhow!("template: {}:1: unclosed action", command));
+    }
+    Ok(())
+}
+
+const TEMPLATE_FUNCTIONS: &[&str] = &[
+    "and",
+    "call",
+    "html",
+    "index",
+    "slice",
+    "js",
+    "len",
+    "not",
+    "or",
+    "print",
+    "printf",
+    "println",
+    "urlquery",
+    "eq",
+    "ne",
+    "lt",
+    "le",
+    "gt",
+    "ge",
+    "json",
+    "join",
+    "split",
+    "lower",
+    "upper",
+    "title",
+    "trim",
+    "contains",
+    "hasPrefix",
+    "hasSuffix",
+    "replace",
+];
+
+/// Extract the `{{...}}` action bodies from a template, erroring on an
+/// unclosed action instead of printing it literally.
+pub(crate) fn template_actions(template: &str, command: &str) -> Result<Vec<String>> {
+    let mut actions = Vec::new();
+    let mut rest = template;
+    while let Some(start) = rest.find("{{") {
+        let after = &rest[start + 2..];
+        let Some(end) = after.find("}}") else {
+            return Err(anyhow!("template: {}:1: unclosed action", command));
+        };
+        let body = after[..end]
+            .trim()
+            .trim_start_matches('-')
+            .trim_end_matches('-')
+            .trim()
+            .to_string();
+        actions.push(body);
+        rest = &after[end + 2..];
+    }
+    Ok(actions)
+}
+
+fn template_field_error(command: &str, token: &str, field: &str) -> anyhow::Error {
+    anyhow!(
+        "template: {}:1: executing {:?} at <{}>: can't evaluate field {}",
+        command,
+        command,
+        token,
+        field
+    )
+}
+
+/// Validate a template against a JSON document (inspect, info, version,
+/// system df): unknown struct fields, unknown functions, and unclosed
+/// actions error instead of rendering empty. Map lookups (labels,
+/// annotations, and similar) and paths through null values stay lenient,
+/// matching Go template behavior for maps and nil pointers.
+pub(crate) fn validate_go_template_fields(
+    template: &str,
+    value: &serde_json::Value,
+    command: &str,
+) -> Result<()> {
+    const MAP_FIELDS: &[&str] = &[
+        "Labels",
+        "Annotations",
+        "ExposedPorts",
+        "Volumes",
+        "Networks",
+        "Options",
+        "Endpoints",
+        "Containers",
+        "PortBindings",
+        "Ports",
+        "Devices",
+        "IPAM",
+        "Config",
+        "labels",
+        "annotations",
+        "options",
+    ];
+    for action in template_actions(template, command)? {
+        let token = action.trim();
+        if token.is_empty()
+            || token == "."
+            || token.starts_with("if ")
+            || token.starts_with("else")
+            || token == "end"
+            || token.starts_with("range ")
+            || token.starts_with("with ")
+            || token.starts_with("template ")
+            || token.starts_with("block ")
+            || token.starts_with("define ")
+            || token.contains(":=")
+            || token.starts_with('"')
+            || token.starts_with('(')
+            || token.starts_with('$')
+        {
+            continue;
+        }
+        // Function calls: validate the first field-path argument, if any.
+        let first_word = token.split_whitespace().next().unwrap_or("");
+        let path_token: &str = if !first_word.starts_with('.') {
+            if !TEMPLATE_FUNCTIONS.contains(&first_word) {
+                return Err(anyhow!(
+                    "template: {}:1: function {:?} not defined",
+                    command,
+                    first_word
+                ));
+            }
+            match token.split_whitespace().find(|w| w.starts_with('.')) {
+                Some(w) => w.trim_end_matches(|c| c == ')' || c == ','),
+                None => continue,
+            }
+        } else {
+            first_word
+        };
+        let path = path_token.trim_start_matches('.');
+        if path.is_empty() {
+            continue;
+        }
+        let mut curr = value;
+        let mut prev_segment = "";
+        for segment in path.split('.') {
+            if segment.is_empty() || segment == "Format" {
+                break;
+            }
+            if MAP_FIELDS.contains(&prev_segment) {
+                break;
+            }
+            match curr {
+                serde_json::Value::Object(_) => match lookup_json_field(curr, segment) {
+                    Some(next) => {
+                        curr = next;
+                        prev_segment = segment;
+                    }
+                    None => {
+                        return Err(template_field_error(
+                            command,
+                            &format!(".{}", path),
+                            segment,
+                        ));
+                    }
+                },
+                // Null, array, or scalar: deeper access renders empty in
+                // the existing evaluator; do not invent an error for it.
+                _ => break,
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Validate a template against a fixed field list (ps, network ls, volume
+/// ls, history, compose ps), where rendering is string substitution and a
+/// leftover placeholder would otherwise print literally.
+pub(crate) fn validate_template_known_fields(
+    template: &str,
+    known_fields: &[&str],
+    command: &str,
+) -> Result<()> {
+    for action in template_actions(template, command)? {
+        let token = action.trim();
+        if token.is_empty()
+            || token == "."
+            || token.starts_with("if ")
+            || token.starts_with("else")
+            || token == "end"
+            || token.starts_with("range ")
+            || token.starts_with("with ")
+            || token.contains(":=")
+            || token.starts_with('"')
+            || token.starts_with('(')
+            || token.starts_with('$')
+        {
+            continue;
+        }
+        let first_word = token.split_whitespace().next().unwrap_or("");
+        let path_token: &str = if !first_word.starts_with('.') {
+            if !TEMPLATE_FUNCTIONS.contains(&first_word) {
+                return Err(anyhow!(
+                    "template: {}:1: function {:?} not defined",
+                    command,
+                    first_word
+                ));
+            }
+            match token.split_whitespace().find(|w| w.starts_with('.')) {
+                Some(w) => w.trim_end_matches(|c| c == ')' || c == ','),
+                None => continue,
+            }
+        } else {
+            first_word
+        };
+        let path = path_token.trim_start_matches('.');
+        if path.is_empty() {
+            continue;
+        }
+        let head = path.split('.').next().unwrap_or(path);
+        if !known_fields.contains(&path) && !known_fields.contains(&head) {
+            return Err(template_field_error(command, &format!(".{}", path), head));
+        }
+    }
+    Ok(())
+}
+
 pub async fn handle_compose(args: ComposeArgs) -> Result<()> {
     let paths: Vec<PathBuf> = if args.file.is_empty() {
         compose::discover_compose_files()?
@@ -14787,13 +15171,34 @@ pub async fn handle_compose(args: ComposeArgs) -> Result<()> {
                     println!("{}", c.id);
                 }
             } else if let Some(fmt) = &ps_args.format {
-                for c in &containers {
-                    let mut line = fmt.clone();
-                    line = line.replace("{{.ID}}", &c.id[..12.min(c.id.len())]);
-                    line = line.replace("{{.Name}}", &c.name);
-                    line = line.replace("{{.Image}}", &c.image);
-                    line = line.replace("{{.Status}}", &c.status.to_string());
-                    println!("{}", line);
+                let fmt_trimmed = fmt.trim();
+                if fmt_trimmed.eq_ignore_ascii_case("json") {
+                    let rows: Vec<serde_json::Value> = containers
+                        .iter()
+                        .map(|c| compose_ps_json_entry(&project, c))
+                        .collect();
+                    println!("{}", serde_json::to_string_pretty(&rows)?);
+                } else if fmt_trimmed.eq_ignore_ascii_case("table") {
+                    println!(
+                        "{:<14} {:<24} {:<20} {:<16}",
+                        "CONTAINER ID", "NAME", "IMAGE", "STATUS"
+                    );
+                    for c in &containers {
+                        println!(
+                            "{:<14} {:<24} {:<20} {:<16}",
+                            &c.id[..12.min(c.id.len())],
+                            c.name,
+                            c.image,
+                            c.status.to_string()
+                        );
+                    }
+                } else {
+                    let body = fmt_trimmed.strip_prefix("table ").unwrap_or(fmt_trimmed);
+                    for c in &containers {
+                        let line = apply_compose_ps_format_template(&project, body, c);
+                        reject_unresolved_template_fields(&line, "compose ps")?;
+                        println!("{}", line);
+                    }
                 }
             } else {
                 println!(
@@ -14826,6 +15231,7 @@ pub async fn handle_compose(args: ComposeArgs) -> Result<()> {
                 let annotations = load_container_labels_from_bundle(&c.bundle_path);
                 let log_path = logging::resolve_container_log_path(&bundle_path, &annotations)
                     .unwrap_or_else(|| bundle_path.join("logs.txt"));
+                logging::validate_logs_time_filters(opts.since.as_deref(), opts.until.as_deref())?;
                 if log_path.exists() {
                     let tail = opts.tail.as_ref().and_then(|t| t.parse::<usize>().ok());
                     let text = logging::read_log_output_opts(
@@ -14855,8 +15261,26 @@ pub async fn handle_compose(args: ComposeArgs) -> Result<()> {
                 }
             }
         }
-        ComposeSubcommand::Config => {
-            println!("{}", serde_yaml::to_string(&project.compose)?);
+        ComposeSubcommand::Config(config_args) => {
+            // The project was already loaded and interpolated above, which
+            // is the validation --quiet asks for.
+            if config_args.quiet {
+                return Ok(());
+            }
+            match config_args.format.as_deref() {
+                None | Some("yaml") => {
+                    println!("{}", serde_yaml::to_string(&project.compose)?);
+                }
+                Some("json") => {
+                    println!("{}", serde_json::to_string_pretty(&project.compose)?);
+                }
+                Some(other) => {
+                    return Err(anyhow!(
+                        "invalid --format {:?}: valid values are \"yaml\" and \"json\"",
+                        other
+                    ));
+                }
+            }
         }
         ComposeSubcommand::Restart(opts) => {
             let containers = project.ps()?;
@@ -15152,12 +15576,26 @@ pub fn handle_volume(args: VolumeSubcommands) -> Result<()> {
             println!("{}", vol.name);
         }
         VolumeAction::Ls(ls_args) => {
+            validate_filter_keys(
+                &ls_args.filter,
+                &[
+                    "name", "driver", "scope", "opt", "label", "dangling", "until", "since",
+                    "after", "all",
+                ],
+            )?;
             let vols = store.list_filtered(&ls_args.filter);
             if ls_args.quiet && ls_args.format.is_none() {
                 for v in &vols {
                     println!("{}", v.name);
                 }
             } else if let Some(fmt) = &ls_args.format {
+                if !fmt.eq_ignore_ascii_case("json") {
+                    validate_template_known_fields(
+                        fmt.trim().strip_prefix("table ").unwrap_or(fmt.trim()),
+                        &["Name", "Driver", "Scope", "Mountpoint", "Labels"],
+                        "volume ls",
+                    )?;
+                }
                 if fmt.eq_ignore_ascii_case("json") {
                     let rows: Vec<serde_json::Value> =
                         vols.iter().map(|v| volume_ls_json_entry(v)).collect();
@@ -15236,6 +15674,7 @@ pub fn handle_volume(args: VolumeSubcommands) -> Result<()> {
                     println!();
                 } else {
                     for compat in &compat_list {
+                        validate_go_template_fields(fmt, compat, "volume inspect")?;
                         println!("{}", evaluate_go_template_conditionals(fmt, compat));
                     }
                 }
@@ -15247,6 +15686,13 @@ pub fn handle_volume(args: VolumeSubcommands) -> Result<()> {
             rm_volumes(&store, &rm_args)?;
         }
         VolumeAction::Prune(prune_args) => {
+            validate_filter_keys(
+                &prune_args.filter,
+                &[
+                    "name", "driver", "scope", "opt", "label", "dangling", "until", "since",
+                    "after", "all",
+                ],
+            )?;
             if prune_args.force && prune_args.dry_run {
                 crate::cli::usage_errors::exit_usage_error(
                     "--force and --dry-run cannot be used together",
@@ -15772,6 +16218,22 @@ pub fn handle_network(args: NetworkSubcommands) -> Result<()> {
                     println!("{}", n.name);
                 }
             } else if let Some(fmt) = &ls_args.format {
+                if !fmt.trim().eq_ignore_ascii_case("json") {
+                    validate_template_known_fields(
+                        fmt.trim().strip_prefix("table ").unwrap_or(fmt.trim()),
+                        &[
+                            "ID",
+                            "Name",
+                            "Driver",
+                            "Scope",
+                            "Internal",
+                            "IPv6",
+                            "Labels",
+                            "CreatedAt",
+                        ],
+                        "network ls",
+                    )?;
+                }
                 for n in &nets {
                     let mut line = fmt.clone();
                     let id = if ls_args.no_trunc {
@@ -15785,6 +16247,16 @@ pub fn handle_network(args: NetworkSubcommands) -> Result<()> {
                     line = line.replace("{{ .Name }}", &n.name);
                     line = line.replace("{{.Driver}}", &n.driver);
                     line = line.replace("{{ .Driver }}", &n.driver);
+                    line = line.replace("{{.Scope}}", "local");
+                    line = line.replace("{{ .Scope }}", "local");
+                    line = line.replace("{{.Internal}}", &n.internal.to_string());
+                    line = line.replace("{{ .Internal }}", &n.internal.to_string());
+                    line = line.replace("{{.IPv6}}", &n.enable_ipv6.to_string());
+                    line = line.replace("{{ .IPv6 }}", &n.enable_ipv6.to_string());
+                    line = line.replace("{{.Labels}}", &ps_labels_string(&n.labels));
+                    line = line.replace("{{ .Labels }}", &ps_labels_string(&n.labels));
+                    line = line.replace("{{.CreatedAt}}", &n.created_at.to_rfc3339());
+                    line = line.replace("{{ .CreatedAt }}", &n.created_at.to_rfc3339());
                     println!("{}", line);
                 }
             } else {
@@ -15978,6 +16450,7 @@ pub fn handle_network(args: NetworkSubcommands) -> Result<()> {
                     }
                 }
                 for compat in &compats {
+                    validate_go_template_fields(clean_fmt, compat, "network inspect")?;
                     println!("{}", evaluate_simple_template(clean_fmt, compat));
                 }
             } else {
@@ -16095,24 +16568,17 @@ pub fn handle_network(args: NetworkSubcommands) -> Result<()> {
             }
         }
         NetworkAction::Prune(prune_args) => {
-            let mut until_cutoff: Option<i64> = None;
-            for f in &prune_args.filter {
-                if let Some((k, v)) = f.split_once('=') {
-                    if k.trim() == "until" {
-                        if let Ok(ts) = v.trim().parse::<i64>() {
-                            until_cutoff = Some(if ts > 100_000_000_000 { ts / 1000 } else { ts });
-                        }
-                    }
-                }
-            }
+            validate_filter_keys(&prune_args.filter, &["label", "until"])?;
+            let until_cutoff = until_filter_cutoff(&prune_args.filter);
             let mut pruned = Vec::new();
             for net in store.list() {
                 if net.name != NetworkStore::DEFAULT_NETWORK
                     && net.name != "podman"
                     && net.containers.is_empty()
+                    && label_filters_match(&net.labels, &prune_args.filter)
                 {
                     if let Some(cutoff) = until_cutoff {
-                        if net.created_at.timestamp() > cutoff {
+                        if net.created_at >= cutoff {
                             continue;
                         }
                     }
@@ -17563,6 +18029,44 @@ pub fn list_containers(args: PsArgs, command_name: &str) -> Result<()> {
     }
 
     if let Some(fmt) = &args.format {
+        if fmt.trim() != "json" && !fmt.contains("\"\\n\"") {
+            validate_template_known_fields(
+                fmt.trim()
+                    .strip_prefix("table ")
+                    .or_else(|| fmt.trim().strip_prefix("table\t"))
+                    .unwrap_or(fmt.trim()),
+                &[
+                    "ID",
+                    "ImageID",
+                    "Image",
+                    "Command",
+                    "CreatedAt",
+                    "RunningFor",
+                    "Status",
+                    "State",
+                    "Ports",
+                    "Size",
+                    "Names",
+                    "Labels",
+                    "Label",
+                    "Pod",
+                    "PodName",
+                    "Networks",
+                    "Restarts",
+                    "Namespaces",
+                    "IPC",
+                    "UTS",
+                    "NET",
+                    "PIDNS",
+                    "CGROUP",
+                    "Cgroup",
+                    "MNT",
+                    "USER",
+                    "User",
+                ],
+                "ps",
+            )?;
+        }
         if fmt.contains(".Size") && !args.size {
             eprintln!("Warning: Size format requires --size option");
         }
@@ -18715,16 +19219,123 @@ fn remove_image_inner(
     Ok(())
 }
 
+/// Split a `--filter` expression into its key and value. Supports the
+/// `key=value` and `key!=value` forms; anything else is malformed.
+pub(crate) fn split_filter_expr(filter: &str) -> Option<(&str, &str, bool)> {
+    let f = filter.trim();
+    if let Some((k, v)) = f.split_once("!=") {
+        return Some((k.trim(), v.trim(), true));
+    }
+    let (k, v) = f.split_once('=')?;
+    Some((k.trim(), v.trim(), false))
+}
+
+/// Parse an `until=` filter value into a cutoff time. Accepts unix seconds
+/// (or milliseconds), RFC 3339 timestamps, and relative durations such as
+/// `24h`, `30m`, or `7d` meaning that long ago.
+pub(crate) fn parse_until_filter_cutoff(value: &str) -> Option<chrono::DateTime<Utc>> {
+    let v = value.trim();
+    if let Ok(ts) = v.parse::<i64>() {
+        let secs = if ts > 100_000_000_000 { ts / 1000 } else { ts };
+        return chrono::DateTime::from_timestamp(secs, 0);
+    }
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(v) {
+        return Some(dt.with_timezone(&Utc));
+    }
+    for (suffix, mult) in [("s", 1i64), ("m", 60), ("h", 3600), ("d", 86400)] {
+        if let Some(num) = v.strip_suffix(suffix) {
+            if let Ok(n) = num.trim().parse::<i64>() {
+                if n >= 0 {
+                    return Some(Utc::now() - chrono::Duration::seconds(n * mult));
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Validate `--filter` keys against the set a command actually implements.
+/// An unknown or malformed filter must error before the command acts,
+/// especially for prune commands where ignoring a typo deletes everything
+/// the filter was meant to spare. `until=` values are also checked so an
+/// unparseable cutoff cannot silently widen a prune.
+pub(crate) fn validate_filter_keys(filters: &[String], allowed: &[&str]) -> Result<()> {
+    for f in filters {
+        let Some((key, value, _negated)) = split_filter_expr(f) else {
+            return Err(anyhow!("invalid filter {:?}", f.trim()));
+        };
+        if !allowed.contains(&key) {
+            return Err(anyhow!("invalid filter {:?}", key));
+        }
+        if key == "until" && parse_until_filter_cutoff(value).is_none() {
+            return Err(anyhow!(
+                "invalid filter value for until: {:?} is not a timestamp or duration",
+                value
+            ));
+        }
+        if key == "dangling" && !matches!(value, "true" | "false" | "1" | "0") {
+            return Err(anyhow!(
+                "invalid filter value for dangling: {:?} is not a boolean",
+                value
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// The `until=` cutoff from a filter list, if one was given and parses.
+pub(crate) fn until_filter_cutoff(filters: &[String]) -> Option<chrono::DateTime<Utc>> {
+    filters.iter().find_map(|f| {
+        let (key, value, _) = split_filter_expr(f)?;
+        if key == "until" {
+            parse_until_filter_cutoff(value)
+        } else {
+            None
+        }
+    })
+}
+
+/// True when a label map satisfies every `label=` / `label!=` filter.
+pub(crate) fn label_filters_match(
+    labels: &std::collections::HashMap<String, String>,
+    filters: &[String],
+) -> bool {
+    for f in filters {
+        let Some((key, rest, negated)) = split_filter_expr(f) else {
+            continue;
+        };
+        if key != "label" && key != "annotation" {
+            continue;
+        }
+        let present = if let Some((k, v)) = rest.split_once('=') {
+            labels.get(k.trim()).is_some_and(|val| val == v.trim())
+        } else {
+            labels.contains_key(rest.trim())
+        };
+        if present == negated {
+            return false;
+        }
+    }
+    true
+}
+
 pub fn prune_containers() -> Result<()> {
     prune_containers_with_filter(&[])
 }
 
 pub fn prune_containers_with_filter(filters: &[String]) -> Result<()> {
+    validate_filter_keys(filters, &["label", "annotation", "until"])?;
+    let until_cutoff = until_filter_cutoff(filters);
     let c_store = ContainerStore::new();
     let containers = c_store.list();
     let mut deleted = Vec::new();
     for c in containers {
         if !matches!(c.status, ContainerStatus::Running) {
+            if let Some(cutoff) = until_cutoff {
+                if c.created_at >= cutoff {
+                    continue;
+                }
+            }
             let annotations = load_container_labels_from_bundle(&c.bundle_path);
             let mut ok = true;
             for f in filters {
@@ -18784,6 +19395,16 @@ pub fn prune_images(all: bool, external: bool) -> Result<()> {
 }
 
 pub fn prune_images_with_filter(all: bool, external: bool, filters: &[String]) -> Result<()> {
+    validate_filter_keys(filters, &["label", "until", "dangling"])?;
+    let until_cutoff = until_filter_cutoff(filters);
+    let dangling_filter = filters.iter().find_map(|f| {
+        let (key, value, _) = split_filter_expr(f)?;
+        if key == "dangling" {
+            Some(matches!(value, "true" | "1"))
+        } else {
+            None
+        }
+    });
     if external {
         if let Some(image) = storage::external::prune_one_external_container()? {
             let id = image
@@ -18838,8 +19459,18 @@ pub fn prune_images_with_filter(all: bool, external: bool, filters: &[String]) -
         if !filter_ok {
             continue;
         }
+        if let Some(cutoff) = until_cutoff {
+            if img.created_at >= cutoff {
+                continue;
+            }
+        }
         let is_untagged =
             img.tag == "<none>" || img.reference.is_empty() || img.reference == "<none>";
+        if let Some(want_dangling) = dangling_filter {
+            if is_untagged != want_dangling {
+                continue;
+            }
+        }
         let is_dangling_leaf = is_untagged && !i_store.has_children(&img.id);
         if all || is_dangling_leaf {
             let parent_id = i_store.get_parent(&img.id);
@@ -21092,6 +21723,21 @@ pub fn history_image(args: &cli::HistoryArgs) -> Result<()> {
             println!();
             return Ok(());
         }
+        validate_template_known_fields(
+            fmt.trim().strip_prefix("table ").unwrap_or(fmt.trim()),
+            &[
+                "ID",
+                "Id",
+                "Created",
+                "CreatedSince",
+                "CreatedAt",
+                "CreatedBy",
+                "Size",
+                "Tags",
+                "Comment",
+            ],
+            "history",
+        )?;
 
         for (id, created, created_by, comment, size, tags) in &history_items {
             let created_dt = chrono::DateTime::parse_from_rfc3339(created)
@@ -21871,6 +22517,7 @@ pub fn info_system(args: &cli::FormatArgs) -> Result<()> {
             println!("{}", serde_json::to_string_pretty(&bats_json)?);
             return Ok(());
         }
+        validate_go_template_fields(fmt, &doc, "info")?;
         let has_trim_right = normalized.ends_with("-}}") || normalized.ends_with("- }}");
         let rendered = render_info_format(fmt, &doc);
         if has_trim_right {
@@ -21945,6 +22592,7 @@ pub fn show_version(args: &cli::FormatArgs, policy: &CliOutputPolicy) -> Result<
         if version_format_is_invalid_json_template(fmt) {
             crate::cli::usage_errors::exit_usage_error("invalid template");
         }
+        validate_go_template_fields(fmt, &version_json, "version")?;
         let rendered = evaluate_simple_template(fmt.trim(), &version_json);
         if fmt.trim().starts_with("{{") && rendered.is_empty() && fmt.contains("json") {
             crate::cli::usage_errors::exit_usage_error("invalid template");
@@ -24811,8 +25459,13 @@ fn apply_volume_ls_format_template(template: &str, v: &volume::VolumeRecord) -> 
     line = line.replace("{{.Labels}}", &labels_flat);
     line = line.replace("{{ .Labels }}", &labels_flat);
     line = line.replace("{{.Name}}", &v.name);
+    line = line.replace("{{ .Name }}", &v.name);
     line = line.replace("{{.Driver}}", &v.driver);
+    line = line.replace("{{ .Driver }}", &v.driver);
     line = line.replace("{{.Scope}}", &v.scope);
+    line = line.replace("{{ .Scope }}", &v.scope);
+    line = line.replace("{{.Mountpoint}}", &v.mountpoint);
+    line = line.replace("{{ .Mountpoint }}", &v.mountpoint);
     line
 }
 
@@ -26305,6 +26958,7 @@ pub fn handle_secret(args: cli::SecretSubcommands) -> Result<()> {
                 }
             } else if let Some(fmt) = &format {
                 for (_, json) in &results {
+                    validate_go_template_fields(fmt, json, "secret inspect")?;
                     println!("{}", evaluate_go_template_conditionals(fmt, json));
                 }
             } else {
@@ -27635,6 +28289,7 @@ pub async fn handle_pod(args: PodSubcommands, output_policy: &CliOutputPolicy) -
             }
             if let Some(fmt) = &format {
                 for json in &jsons {
+                    validate_go_template_fields(fmt, json, "pod inspect")?;
                     println!("{}", apply_inspect_format_template(fmt, json));
                 }
             } else {
@@ -32099,6 +32754,70 @@ fn build_manifest_descriptors_for_source(
     vec![apply_platform_and_annotations(base, "linux", "amd64")]
 }
 
+/// Build an OCI image manifest from a locally stored image record: full
+/// config digest, the serialized config size, and one layer descriptor per
+/// rootfs diff_id. Layer sizes come from history entries when they line up
+/// with the diff_ids, otherwise the image size is split across layers.
+fn local_image_manifest_json(img: &ImageRecord) -> serde_json::Value {
+    let config_digest = if img.config_digest.starts_with("sha256:") && img.config_digest.len() == 71
+    {
+        img.config_digest.clone()
+    } else {
+        format!("sha256:{}", img.full_hex_id())
+    };
+    let config_size = serde_json::to_vec(&img.config)
+        .map(|b| b.len() as i64)
+        .unwrap_or(0);
+    let diff_ids: Vec<String> = img
+        .config
+        .rootfs
+        .as_ref()
+        .map(|r| r.diff_ids.clone())
+        .unwrap_or_default();
+    let history_sizes: Vec<i64> = img
+        .config
+        .history
+        .iter()
+        .filter(|h| !h.empty_layer.unwrap_or(false))
+        .map(|h| h.size.unwrap_or(0))
+        .collect();
+    let layer_sizes: Vec<i64> =
+        if history_sizes.len() == diff_ids.len() && history_sizes.iter().all(|s| *s > 0) {
+            history_sizes
+        } else if diff_ids.is_empty() {
+            Vec::new()
+        } else {
+            let total = (img.size_bytes - config_size).max(0);
+            let each = total / diff_ids.len() as i64;
+            let mut sizes = vec![each; diff_ids.len()];
+            if let Some(last) = sizes.last_mut() {
+                *last += total - each * diff_ids.len() as i64;
+            }
+            sizes
+        };
+    let layers: Vec<serde_json::Value> = diff_ids
+        .iter()
+        .zip(layer_sizes.iter())
+        .map(|(digest, size)| {
+            serde_json::json!({
+                "mediaType": "application/vnd.oci.image.layer.v1.tar",
+                "digest": digest,
+                "size": size,
+            })
+        })
+        .collect();
+    serde_json::json!({
+        "schemaVersion": 2,
+        "mediaType": "application/vnd.oci.image.manifest.v1+json",
+        "config": {
+            "mediaType": "application/vnd.oci.image.config.v1+json",
+            "size": config_size,
+            "digest": config_digest
+        },
+        "layers": layers
+    })
+}
+
 pub async fn handle_manifest(
     args: cli::ManifestSubcommands,
     global_auth: Option<&str>,
@@ -32134,16 +32853,46 @@ pub async fn handle_manifest(
                         println!("{}", serde_json::to_string_pretty(&manifest_json)?);
                         return Ok(());
                     }
-                    let manifest_json = serde_json::json!({
-                        "schemaVersion": 2,
-                        "mediaType": "application/vnd.oci.image.manifest.v1+json",
-                        "config": {
-                            "mediaType": "application/vnd.oci.image.config.v1+json",
-                            "size": img.size_bytes,
-                            "digest": format!("sha256:{}", img.id)
-                        },
-                        "layers": []
-                    });
+                    // A registry-backed image has a real manifest; fetch
+                    // and print it instead of fabricating one locally.
+                    // Locally built images fall through to a manifest
+                    // constructed from the stored record.
+                    let is_registry_image = !img.registry.is_empty()
+                        && img.registry != "localhost"
+                        && img.reference != "<none>";
+                    if is_registry_image {
+                        if let Ok(parsed) = ImageReference::parse(&format!(
+                            "{}/{}:{}",
+                            img.registry, img.reference, img.tag
+                        )) {
+                            let mut client = RegistryClient::for_registry(&parsed.registry);
+                            if let Ok((manifest, _, manifest_bytes)) =
+                                client.fetch_manifest(&parsed).await
+                            {
+                                if let Some(ref mt) = manifest.media_type {
+                                    if !mt.contains("manifest.list")
+                                        && !mt.contains("image.index")
+                                        && !cli::podman_globals::podman_global_options().remote
+                                    {
+                                        eprintln!(
+                                            "WARN[0000] The manifest type {} is not a manifest list but a single image.",
+                                            mt
+                                        );
+                                    }
+                                }
+                                match serde_json::from_slice::<serde_json::Value>(&manifest_bytes) {
+                                    Ok(doc) => {
+                                        println!("{}", serde_json::to_string_pretty(&doc)?);
+                                    }
+                                    Err(_) => {
+                                        println!("{}", serde_json::to_string_pretty(&manifest)?);
+                                    }
+                                }
+                                return Ok(());
+                            }
+                        }
+                    }
+                    let manifest_json = local_image_manifest_json(&img);
                     println!("{}", serde_json::to_string_pretty(&manifest_json)?);
                     return Ok(());
                 }
@@ -33203,6 +33952,34 @@ mod tests {
     use super::*;
     use crate::oci::image::ImageConfig;
 
+    #[test]
+    fn kill_rejects_non_running_containers() {
+        assert!(kill_not_running_error(&ContainerStatus::Running, "c").is_none());
+        assert!(kill_not_running_error(&ContainerStatus::Paused, "c").is_none());
+        for status in [
+            ContainerStatus::Created,
+            ContainerStatus::Initialized,
+            ContainerStatus::Exited(0),
+            ContainerStatus::Failed("boom".to_string()),
+        ] {
+            let msg = kill_not_running_error(&status, "c8k1").unwrap();
+            assert_eq!(msg, "container c8k1 is not running");
+        }
+    }
+
+    #[test]
+    fn add_host_host_gateway_resolves_to_gateway() {
+        assert_eq!(
+            resolve_add_host_ip("host-gateway", "169.254.1.2"),
+            "169.254.1.2"
+        );
+        assert_eq!(
+            resolve_add_host_ip("HOST-GATEWAY", "172.33.0.1"),
+            "172.33.0.1"
+        );
+        assert_eq!(resolve_add_host_ip("10.0.0.9", "169.254.1.2"), "10.0.0.9");
+    }
+
     fn test_image_record(tag: &str, manifest_digest: &str, rootfs_path: &str) -> ImageRecord {
         ImageRecord {
             id: "abc123def456".to_string(),
@@ -33473,5 +34250,152 @@ mod tests {
         assert!(names.iter().any(|n| n.ends_with("myfifo")), "{names:?}");
         assert!(!names.iter().any(|n| n.ends_with("mysock")), "{names:?}");
         assert_eq!(fifo_type, Some(tar::EntryType::Fifo));
+    }
+
+    #[test]
+    fn cycle16_validate_filter_keys_rejects_unknown_and_malformed() {
+        let allowed = ["label", "until", "dangling"];
+        assert!(validate_filter_keys(&["label=team=c16".to_string()], &allowed).is_ok());
+        assert!(validate_filter_keys(&["label!=team".to_string()], &allowed).is_ok());
+        assert!(validate_filter_keys(&["until=24h".to_string()], &allowed).is_ok());
+        assert!(validate_filter_keys(&["until=1700000000".to_string()], &allowed).is_ok());
+        assert!(validate_filter_keys(&["dangling=true".to_string()], &allowed).is_ok());
+        // A typo must error, not silently widen a prune.
+        assert!(validate_filter_keys(&["bogus=x".to_string()], &allowed).is_err());
+        assert!(validate_filter_keys(&["label".to_string()], &allowed).is_err());
+        assert!(validate_filter_keys(&["until=bogus".to_string()], &allowed).is_err());
+        assert!(validate_filter_keys(&["dangling=maybe".to_string()], &allowed).is_err());
+        assert!(validate_filter_keys(&["".to_string()], &allowed).is_err());
+    }
+
+    #[test]
+    fn cycle16_until_cutoff_parses_durations_and_timestamps() {
+        let day_ago = parse_until_filter_cutoff("24h").unwrap();
+        assert!(day_ago < Utc::now() - chrono::Duration::hours(23));
+        assert!(day_ago > Utc::now() - chrono::Duration::hours(25));
+        let ts = parse_until_filter_cutoff("1700000000").unwrap();
+        assert_eq!(ts.timestamp(), 1700000000);
+        let ms = parse_until_filter_cutoff("1700000000000").unwrap();
+        assert_eq!(ms.timestamp(), 1700000000);
+        assert!(parse_until_filter_cutoff("bogus").is_none());
+        let filters = vec!["label=a=b".to_string(), "until=1h".to_string()];
+        assert!(until_filter_cutoff(&filters).is_some());
+    }
+
+    #[test]
+    fn cycle16_label_filters_match_negation() {
+        let mut labels = HashMap::new();
+        labels.insert("team".to_string(), "c16".to_string());
+        assert!(label_filters_match(
+            &labels,
+            &["label=team=c16".to_string()]
+        ));
+        assert!(!label_filters_match(
+            &labels,
+            &["label=team=other".to_string()]
+        ));
+        assert!(label_filters_match(
+            &labels,
+            &["label!=team=other".to_string()]
+        ));
+        assert!(!label_filters_match(&labels, &["label!=team".to_string()]));
+        assert!(label_filters_match(&labels, &["until=1h".to_string()]));
+    }
+
+    #[test]
+    fn cycle16_template_validation_rejects_unknown_fields() {
+        let doc = serde_json::json!({
+            "Id": "abc",
+            "State": {"Status": "running", "Health": null},
+            "Config": {"Labels": {"team": "c16"}},
+        });
+        assert!(validate_go_template_fields("{{.Id}}", &doc, "inspect").is_ok());
+        assert!(validate_go_template_fields("{{.State.Status}}", &doc, "inspect").is_ok());
+        // Map access and null traversal stay lenient.
+        assert!(validate_go_template_fields("{{.Config.Labels.team}}", &doc, "inspect").is_ok());
+        assert!(validate_go_template_fields("{{.Config.Labels.missing}}", &doc, "inspect").is_ok());
+        assert!(validate_go_template_fields("{{.State.Health.Status}}", &doc, "inspect").is_ok());
+        assert!(
+            validate_go_template_fields("{{index .Config.Labels \"team\"}}", &doc, "inspect")
+                .is_ok()
+        );
+        // Unknown fields, functions, and unclosed actions error.
+        assert!(validate_go_template_fields("{{.Nope}}", &doc, "inspect").is_err());
+        assert!(validate_go_template_fields("{{.State.Nope}}", &doc, "inspect").is_err());
+        assert!(validate_go_template_fields("{{bogus}}", &doc, "inspect").is_err());
+        assert!(validate_go_template_fields("{{.Id}", &doc, "inspect").is_err());
+    }
+
+    #[test]
+    fn cycle16_template_known_fields_validation() {
+        let known = ["ID", "Name", "State"];
+        assert!(validate_template_known_fields("{{.ID}} {{.Name}}", &known, "ps").is_ok());
+        assert!(validate_template_known_fields("{{.Nope}}", &known, "ps").is_err());
+        assert!(validate_template_known_fields("{{bogus}}", &known, "ps").is_err());
+        assert!(validate_template_known_fields("{{.ID}", &known, "ps").is_err());
+        assert!(reject_unresolved_template_fields("abc {{.State}}", "compose ps").is_err());
+        assert!(reject_unresolved_template_fields("abc running", "compose ps").is_ok());
+    }
+
+    #[test]
+    fn cycle16_local_image_manifest_has_layers_and_full_config_digest() {
+        let mut img = test_image_record("latest", "sha256:manifest", "/tmp/rootfs");
+        img.config_digest =
+            "sha256:846446f1570e732233d3026bfa80b922f2b2dee4a2bc9f0bf57825171ef9bd49".to_string();
+        img.size_bytes = 3_873_817;
+        img.config.rootfs = Some(crate::oci::image::RootFsConfig {
+            fs_type: "layers".to_string(),
+            diff_ids: vec![
+                "sha256:192ef72f2d77ba1ab2ecf129e48326122398b53a3b67f8b5301e97c807a02eb3"
+                    .to_string(),
+            ],
+        });
+        let manifest = local_image_manifest_json(&img);
+        assert_eq!(
+            manifest["config"]["digest"],
+            "sha256:846446f1570e732233d3026bfa80b922f2b2dee4a2bc9f0bf57825171ef9bd49"
+        );
+        let config_size = manifest["config"]["size"].as_i64().unwrap();
+        assert!(
+            config_size > 0 && config_size < 10_000,
+            "config size {config_size}"
+        );
+        let layers = manifest["layers"].as_array().unwrap();
+        assert_eq!(layers.len(), 1);
+        assert_eq!(
+            layers[0]["digest"],
+            "sha256:192ef72f2d77ba1ab2ecf129e48326122398b53a3b67f8b5301e97c807a02eb3"
+        );
+        assert!(layers[0]["size"].as_i64().unwrap() > 3_000_000);
+    }
+
+    #[test]
+    fn cycle16_compose_ps_service_state_and_ports() {
+        let project = compose::ComposeProject::from_str(
+            "services:\n  web:\n    image: alpine:latest\n    container_name: myweb\n  db:\n    image: alpine:latest\n",
+            "comp1",
+        )
+        .unwrap();
+        let mut c = test_container_record(ContainerStatus::Running);
+        c.name = "myweb".to_string();
+        assert_eq!(compose_service_for_container(&project, &c), "web");
+        c.name = "comp1-db-1".to_string();
+        assert_eq!(compose_service_for_container(&project, &c), "db");
+        c.name = "comp1_db_1".to_string();
+        assert_eq!(compose_service_for_container(&project, &c), "db");
+        assert_eq!(compose_ps_state(&c), "running");
+        c.ports = vec![crate::network::PortMapping {
+            host_ip: Some("127.0.0.1".to_string()),
+            host_port: 18099,
+            container_port: 80,
+            protocol: "tcp".to_string(),
+        }];
+        assert_eq!(compose_ps_ports(&c), "127.0.0.1:18099->80/tcp");
+        let line = apply_compose_ps_format_template(
+            &project,
+            "{{.Service}} {{.State}} {{.Project}} {{.Ports}}",
+            &c,
+        );
+        assert_eq!(line, "db running comp1 127.0.0.1:18099->80/tcp");
     }
 }
