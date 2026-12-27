@@ -218,6 +218,7 @@ impl ImageBuilder {
 
         let mut base_diff_ids: Vec<String> = Vec::new();
         let mut added_layer_count: usize = 0;
+        let mut base_history_len: usize = 0;
 
         let mut current_rootfs = temp_dir.path().join("stage-0");
         fs::create_dir_all(&current_rootfs)?;
@@ -314,6 +315,7 @@ impl ImageBuilder {
                         current_parent_id = None;
                         base_full_hex_id = None;
                         current_history.clear();
+                        base_history_len = 0;
                     } else if let Some(prev_stage) = stages
                         .iter()
                         .find(|s| s.name.as_deref() == Some(image.as_str()))
@@ -321,6 +323,7 @@ impl ImageBuilder {
                         current_rootfs = prev_stage.rootfs.clone();
                         current_rootfs_is_shared = true;
                         current_config = prev_stage.config.clone();
+                        base_history_len = current_history.len();
                         cache_key = format!("from_stage_{}{}", image, stage_suffix);
                         from_scratch = false;
                     } else {
@@ -485,6 +488,7 @@ impl ImageBuilder {
                         current_parent_id = Some(base_record.id.clone());
                         base_full_hex_id = Some(base_record.full_hex_id());
                         current_history = base_record.config.history.clone();
+                        base_history_len = current_history.len();
                         cache_key = format!(
                             "from_{}_{}{}",
                             image, base_record.manifest_digest, stage_suffix
@@ -2212,11 +2216,13 @@ impl ImageBuilder {
         } else if can_write_cache {
             hex::encode(Sha256::digest(
                 format!(
-                    "final:{}:{}:{:?}:{:?}",
+                    "final:{}:{}:{:?}:{:?}:squash={}:squash_all={}",
                     cache_key,
                     current_parent_id.as_deref().unwrap_or("scratch"),
                     instructions.last(),
-                    cli_labels
+                    cli_labels,
+                    squash,
+                    squash_all
                 )
                 .as_bytes(),
             ))
@@ -2377,6 +2383,35 @@ impl ImageBuilder {
             v
         };
 
+        // Squashing collapses the layers built here into one, so the
+        // history must show a single squashed entry on top of the base
+        // image history instead of every instruction layer.
+        let final_history = if squash_all {
+            vec![crate::oci::image::HistoryEntry {
+                created: Some(created_at.to_rfc3339()),
+                created_by: Some("squash".to_string()),
+                comment: None,
+                empty_layer: Some(false),
+                size: None,
+            }]
+        } else if squash && current_history.len() > base_history_len {
+            let mut h: Vec<_> = current_history
+                .iter()
+                .take(base_history_len)
+                .cloned()
+                .collect();
+            h.push(crate::oci::image::HistoryEntry {
+                created: Some(created_at.to_rfc3339()),
+                created_by: Some("squash".to_string()),
+                comment: None,
+                empty_layer: Some(added_layer_count == 0),
+                size: None,
+            });
+            h
+        } else {
+            current_history.clone()
+        };
+
         let record = ImageRecord {
             id: random_id[..12].to_string(),
             reference,
@@ -2399,7 +2434,7 @@ impl ImageBuilder {
                         diff_ids: final_diff_ids,
                     })
                 },
-                history: current_history,
+                history: final_history,
             },
         };
 

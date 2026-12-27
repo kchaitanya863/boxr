@@ -138,6 +138,12 @@ impl VolumeStore {
         scope: &str,
         options: Option<HashMap<String, String>>,
     ) -> Result<VolumeRecord> {
+        if !matches!(driver, "local" | "image") {
+            return Err(anyhow!(
+                "volume driver {} not found: unknown driver",
+                driver
+            ));
+        }
         crate::storage::index_lock::with_index_lock(&self.index_file, || {
             let mut data = self.load_unlocked();
             let user_provided_name = matches!(name, Some(n) if !n.trim().is_empty());
