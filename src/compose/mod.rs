@@ -1566,19 +1566,6 @@ impl ComposeProject {
                                         net_mac = ep_cfg.mac_address.clone();
                                     }
                                 }
-                                if let Some(pre_ep) = net_store
-                                    .find(&scoped_net)
-                                    .and_then(|n| n.containers.get(&container_name).cloned())
-                                {
-                                    if net_ip.is_none() && !pre_ep.ipv4_address.is_empty() {
-                                        net_ip = Some(pre_ep.ipv4_address);
-                                    }
-                                    if net_mac.is_none() && !pre_ep.mac_address.is_empty() {
-                                        net_mac = Some(pre_ep.mac_address);
-                                    }
-                                }
-                                let _ =
-                                    net_store.disconnect_container(&scoped_net, &container_name);
                                 let _ = net_store.connect_container_with_details(
                                     &scoped_net,
                                     &created_c.id,
@@ -1594,7 +1581,6 @@ impl ComposeProject {
                                 );
                             }
                         } else {
-                            let _ = net_store.disconnect_container(&svc_net, &container_name);
                             let _ = net_store.connect_container_with_details(
                                 &svc_net,
                                 &created_c.id,
