@@ -645,6 +645,13 @@ impl VolumeStore {
     }
 
     pub fn prune_with_options(&self, all: bool, filters: &[String]) -> Result<Vec<String>> {
+        crate::validate_filter_keys(
+            filters,
+            &[
+                "name", "driver", "scope", "opt", "label", "dangling", "until", "since", "after",
+                "all",
+            ],
+        )?;
         let used_volume_names = self.collect_used_volume_names();
         let filter_all = filters.iter().any(|f| f == "all=true" || f == "all=1");
         let has_non_all_filter = filters.iter().any(|f| !f.starts_with("all="));
