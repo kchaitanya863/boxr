@@ -229,6 +229,12 @@ impl OverlayDriver {
                         }
                     }
                 }
+            } else if !ty.is_file() {
+                // Sockets, fifos, and device nodes cannot be copied as
+                // regular files. A running container rootfs contains
+                // internal sockets (for example the exec socket); skip
+                // special files like Docker and Podman do on commit.
+                continue;
             } else {
                 let meta = fs::metadata(&from)?;
                 match fs::remove_file(&to) {
