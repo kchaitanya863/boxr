@@ -7108,9 +7108,9 @@ pub async fn run_container_with_output(
             try_rmi_with_in_use_warning(&args.image, Some(&container_id), !auto_rm);
         }
         if auto_rm {
-            if let Some(cidfile) = &args.cidfile {
-                let _ = fs::remove_file(cidfile);
-            }
+            // The cidfile stays: scripts use it to learn the ID of a
+            // short-lived --rm container after it exits, matching
+            // Docker/Podman.
             prune_container_attached_volumes(bundle_dir.clone());
             let _ = network::NetworkStore::new()
                 .cleanup_container_endpoints(&container_id, &container_name);
@@ -9256,6 +9256,9 @@ pub fn exec_container(args: &ExecArgs) -> Result<i32> {
         let _ = fs::write("/proc/self/oom_score_adj", adj.to_string());
         saved
     });
+    // Exec sessions also inherit the container ulimits, like the init
+    // process; restore this process's limits afterwards.
+    let saved_ulimits = ulimit::apply_ulimits_from_bundle_saving(&bundle_path).unwrap_or_default();
     let mod_priv = cli::podman_globals::podman_global_options()
         .modules
         .iter()
@@ -9305,6 +9308,7 @@ pub fn exec_container(args: &ExecArgs) -> Result<i32> {
     if let Some(saved) = saved_oom_adj {
         let _ = fs::write("/proc/self/oom_score_adj", saved.to_string());
     }
+    ulimit::restore_ulimits(saved_ulimits);
     let code = res?;
     if args.detach && code == 0 {
         println!("{}", exec_id);
@@ -14902,6 +14906,41 @@ fn apply_image_config_volume_mounts(
     Ok(())
 }
 
+/// True when stdin bytes are a tar or gzip-compressed tar archive rather
+/// than Dockerfile text.
+fn stdin_looks_like_tar(bytes: &[u8]) -> bool {
+    if bytes.len() >= 2 && bytes[0] == 0x1f && bytes[1] == 0x8b {
+        return true;
+    }
+    if bytes.len() > 262 && &bytes[257..262] == b"ustar" {
+        return true;
+    }
+    // Older tar variants have no ustar magic; a valid header checksum
+    // and a readable first entry distinguish them from Dockerfile text.
+    let mut archive = tar::Archive::new(bytes);
+    match archive.entries() {
+        Ok(mut entries) => entries.next().is_some_and(|e| e.is_ok()),
+        Err(_) => false,
+    }
+}
+
+/// Extract a tar or gzip tar build context from stdin bytes into `dest`,
+/// refusing entries that would escape the destination.
+fn extract_stdin_tar_context(bytes: &[u8], dest: &Path) -> Result<()> {
+    let reader: Box<dyn std::io::Read> = if bytes.len() >= 2 && bytes[0] == 0x1f && bytes[1] == 0x8b
+    {
+        Box::new(flate2::read::GzDecoder::new(bytes))
+    } else {
+        Box::new(bytes)
+    };
+    let mut archive = tar::Archive::new(reader);
+    for entry in archive.entries()? {
+        let mut entry = entry?;
+        entry.unpack_in(dest)?;
+    }
+    Ok(())
+}
+
 fn resolve_dockerfile_in_context(context_dir: &Path, file: &str) -> PathBuf {
     let candidate = if Path::new(file).is_absolute() {
         PathBuf::from(file)
@@ -14982,17 +15021,28 @@ pub async fn build_image(args: BuildArgs) -> Result<()> {
         let mut stdin_bytes = Vec::new();
         std::io::stdin().read_to_end(&mut stdin_bytes)?;
         let td = tempfile::tempdir()?;
-        let df_path = td.path().join("Dockerfile");
-        fs::write(&df_path, &stdin_bytes)?;
-        let ctx = if args.path == "-" {
-            td.path().to_path_buf()
+        // `build -` with a tar (or gzip tar) on stdin uses the archive
+        // as the build context, like Docker/Podman; plain text on stdin
+        // is the Dockerfile itself.
+        if args.path == "-" && stdin_looks_like_tar(&stdin_bytes) {
+            extract_stdin_tar_context(&stdin_bytes, td.path())?;
+            let ctx = td.path().to_path_buf();
+            let df_path = resolve_dockerfile_in_context(&ctx, &args.file);
+            temp_stdin_dir = Some(td);
+            (ctx, df_path)
         } else {
-            PathBuf::from(&args.path)
-                .canonicalize()
-                .unwrap_or_else(|_| PathBuf::from("."))
-        };
-        temp_stdin_dir = Some(td);
-        (ctx, df_path)
+            let df_path = td.path().join("Dockerfile");
+            fs::write(&df_path, &stdin_bytes)?;
+            let ctx = if args.path == "-" {
+                td.path().to_path_buf()
+            } else {
+                PathBuf::from(&args.path)
+                    .canonicalize()
+                    .unwrap_or_else(|_| PathBuf::from("."))
+            };
+            temp_stdin_dir = Some(td);
+            (ctx, df_path)
+        }
     } else if args.file.starts_with("http://") || args.file.starts_with("https://") {
         let resp = reqwest::get(&args.file)
             .await
@@ -15605,15 +15655,43 @@ pub(crate) fn validate_go_template_fields(
         "annotations",
         "options",
     ];
+    // Track with/range scopes so field paths inside a block validate
+    // against the scoped value, not the root document.
+    let mut scopes: Vec<serde_json::Value> = vec![value.clone()];
     for action in template_actions(template, command)? {
         let token = action.trim();
+        if token == "end" {
+            if scopes.len() > 1 {
+                scopes.pop();
+            }
+            continue;
+        }
+        if let Some(rest) = token.strip_prefix("with ") {
+            let scope = scopes.last().unwrap();
+            let inner = resolve_template_arg(rest.trim(), scope).unwrap_or(serde_json::Value::Null);
+            scopes.push(inner);
+            continue;
+        }
+        if let Some(rest) = token.strip_prefix("range ") {
+            let scope = scopes.last().unwrap().clone();
+            let path = rest
+                .rsplit_once(":=")
+                .map(|(_, p)| p.trim())
+                .unwrap_or(rest.trim());
+            let inner = resolve_template_arg(path, &scope)
+                .and_then(|v| match v {
+                    serde_json::Value::Array(items) => items.into_iter().next(),
+                    serde_json::Value::Object(map) => map.into_values().next(),
+                    other => Some(other),
+                })
+                .unwrap_or(serde_json::Value::Null);
+            scopes.push(inner);
+            continue;
+        }
         if token.is_empty()
             || token == "."
             || token.starts_with("if ")
             || token.starts_with("else")
-            || token == "end"
-            || token.starts_with("range ")
-            || token.starts_with("with ")
             || token.starts_with("template ")
             || token.starts_with("block ")
             || token.starts_with("define ")
@@ -15645,7 +15723,8 @@ pub(crate) fn validate_go_template_fields(
         if path.is_empty() {
             continue;
         }
-        let mut curr = value;
+        let scope_value = scopes.last().unwrap().clone();
+        let mut curr = &scope_value;
         let mut prev_segment = "";
         for segment in path.split('.') {
             if segment.is_empty() || segment == "Format" {
@@ -27040,6 +27119,18 @@ fn format_container_ports_and_exposed(
 }
 
 fn apply_inspect_format_template(template: &str, value: &serde_json::Value) -> String {
+    // if/else and with blocks need structural evaluation before the
+    // token-by-token substitution below, which would otherwise render
+    // both branches and drop function results.
+    let has_end = template.contains("{{end}}") || template.contains("{{ end }}");
+    if has_end
+        && (template.contains("{{if ")
+            || template.contains("{{ if ")
+            || template.contains("{{with ")
+            || template.contains("{{ with "))
+    {
+        return evaluate_go_template_conditionals(template, value);
+    }
     for pat in ["{{json .RepoDigests}}", "{{ json .RepoDigests }}"] {
         if template.contains(pat) {
             if let Some(arr) = value.get("RepoDigests") {
@@ -27157,50 +27248,325 @@ fn apply_inspect_format_template(template: &str, value: &serde_json::Value) -> S
 fn evaluate_go_template_conditionals(template: &str, value: &serde_json::Value) -> String {
     let mut out = template.to_string();
     loop {
-        let Some(if_pos) = out.find("{{ if ").or_else(|| out.find("{{if ")) else {
+        // Find the first if or with block.
+        let candidates = [
+            out.find("{{ if ").map(|i| (i, "if")),
+            out.find("{{if ").map(|i| (i, "if")),
+            out.find("{{ with ").map(|i| (i, "with")),
+            out.find("{{with ").map(|i| (i, "with")),
+        ];
+        let Some((pos, kind)) = candidates.into_iter().flatten().min_by_key(|(i, _)| *i) else {
             break;
         };
-        let Some(end_pos_rel) = out[if_pos..]
-            .find("{{ end }}")
-            .or_else(|| out[if_pos..].find("{{end}}"))
-        else {
+        // Find the matching end, honoring nested if/with/range blocks.
+        let mut depth = 0usize;
+        let mut scan = pos;
+        let mut end_span: Option<(usize, usize)> = None;
+        while let Some(rel) = out[scan..].find("{{") {
+            let start = scan + rel;
+            let Some(close_rel) = out[start..].find("}}") else {
+                break;
+            };
+            let action = out[start + 2..start + close_rel].trim();
+            let action_end = start + close_rel + 2;
+            if action.starts_with("if ")
+                || action.starts_with("with ")
+                || action.starts_with("range ")
+            {
+                depth += 1;
+            } else if action == "end" {
+                depth -= 1;
+                if depth == 0 {
+                    end_span = Some((start, action_end));
+                    break;
+                }
+            }
+            scan = action_end;
+        }
+        let Some((end_start, end_end)) = end_span else {
             break;
         };
-        let end_tag_len = if out[if_pos + end_pos_rel..].starts_with("{{ end }}") {
-            9
-        } else {
-            7
-        };
-        let block = &out[if_pos..if_pos + end_pos_rel + end_tag_len];
+        let block = out[pos..end_end].to_string();
         let Some(cond_close) = block.find("}}") else {
             break;
         };
-        let cond_header = &block[2..cond_close].trim();
-        let cond_expr = cond_header
-            .strip_prefix("if ")
-            .unwrap_or(cond_header)
-            .trim();
-        let body = &block[cond_close + 2..block.len() - end_tag_len];
-        let (then_part, else_part) = if let Some(idx) = body.find("{{ else }}") {
-            (&body[..idx], &body[idx + 10..])
-        } else if let Some(idx) = body.find("{{else}}") {
-            (&body[..idx], &body[idx + 8..])
+        let header = block[2..cond_close].trim().to_string();
+        let body = block[cond_close + 2..block.len() - (end_end - end_start)].to_string();
+        // Split body at a top-level else (or else if) action.
+        let (then_part, else_part) = split_template_else(&body);
+        let rendered = if kind == "with" {
+            let path = header.strip_prefix("with").unwrap_or("").trim();
+            match resolve_template_arg(path, value) {
+                Some(inner) if template_value_truthy(&inner) => {
+                    apply_inspect_format_template(&then_part, &inner)
+                }
+                _ => apply_inspect_format_template(&else_part, value),
+            }
         } else {
-            (body, "")
+            let cond_expr = header.strip_prefix("if").unwrap_or("").trim();
+            let cond_val = evaluate_simple_template(&format!("{{{{ {} }}}}", cond_expr), value);
+            let truthy = !cond_val.is_empty()
+                && cond_val != "false"
+                && cond_val != "0"
+                && cond_val != "<nil>"
+                && cond_val != "[]"
+                && cond_val != "map[]";
+            if truthy {
+                apply_inspect_format_template(&then_part, value)
+            } else if let Some(else_if) = else_part.strip_prefix("\u{1}else-if:") {
+                // Rebuild as a nested if block and evaluate it.
+                apply_inspect_format_template(&format!("{{{{if {}}}}}{{{{end}}}}", else_if), value)
+            } else {
+                apply_inspect_format_template(&else_part, value)
+            }
         };
-        let cond_val = evaluate_simple_template(&format!("{{{{ {} }}}}", cond_expr), value);
-        let chosen = if !cond_val.is_empty()
-            && cond_val != "false"
-            && cond_val != "0"
-            && cond_val != "<nil>"
-        {
-            evaluate_go_template_multi(then_part, value)
-        } else {
-            evaluate_go_template_multi(else_part, value)
-        };
-        out.replace_range(if_pos..if_pos + end_pos_rel + end_tag_len, chosen.trim());
+        out.replace_range(pos..end_end, rendered.trim());
     }
-    evaluate_go_template_multi(&out, value)
+    // Any remaining plain actions go through the inspect evaluator, but
+    // avoid re-entering the conditional path when nothing changed.
+    if out.contains("{{") {
+        let mut result = String::new();
+        let mut rest = out.as_str();
+        while let Some(start) = rest.find("{{") {
+            result.push_str(&rest[..start]);
+            let Some(rel_end) = rest[start..].find("}}") else {
+                result.push_str(&rest[start..]);
+                rest = "";
+                break;
+            };
+            let token = &rest[start..start + rel_end + 2];
+            result.push_str(&evaluate_simple_template(token, value));
+            rest = &rest[start + rel_end + 2..];
+        }
+        result.push_str(rest);
+        result
+    } else {
+        out
+    }
+}
+
+/// Split an if/with body at its top-level else action. An else-if is
+/// returned with a marker prefix so the caller can rebuild it as a
+/// nested if block.
+fn split_template_else(body: &str) -> (String, String) {
+    let mut depth = 0usize;
+    let mut scan = 0usize;
+    while let Some(rel) = body[scan..].find("{{") {
+        let start = scan + rel;
+        let Some(close_rel) = body[start..].find("}}") else {
+            break;
+        };
+        let action = body[start + 2..start + close_rel].trim();
+        let action_end = start + close_rel + 2;
+        if action.starts_with("if ") || action.starts_with("with ") || action.starts_with("range ")
+        {
+            depth += 1;
+        } else if action == "end" {
+            depth = depth.saturating_sub(1);
+        } else if depth == 0 && (action == "else" || action.starts_with("else if ")) {
+            let then_part = body[..start].to_string();
+            let else_part = if let Some(cond) = action.strip_prefix("else if ") {
+                format!("\u{1}else-if:{} }}}}{}", cond, &body[action_end..])
+            } else {
+                body[action_end..].to_string()
+            };
+            return (then_part, else_part);
+        }
+        scan = action_end;
+    }
+    (body.to_string(), String::new())
+}
+
+fn template_value_truthy(v: &serde_json::Value) -> bool {
+    match v {
+        serde_json::Value::Null => false,
+        serde_json::Value::Bool(b) => *b,
+        serde_json::Value::Number(n) => n.as_f64().is_some_and(|f| f != 0.0),
+        serde_json::Value::String(s) => !s.is_empty(),
+        serde_json::Value::Array(a) => !a.is_empty(),
+        serde_json::Value::Object(o) => !o.is_empty(),
+    }
+}
+
+/// Split template function arguments, respecting quoted strings and
+/// parenthesized sub-expressions.
+fn split_template_args(rest: &str) -> Vec<String> {
+    let mut args = Vec::new();
+    let mut cur = String::new();
+    let mut in_quotes = false;
+    let mut escaped = false;
+    let mut paren_depth = 0usize;
+    for ch in rest.chars() {
+        if escaped {
+            cur.push(ch);
+            escaped = false;
+            continue;
+        }
+        match ch {
+            '\\' if in_quotes => {
+                cur.push(ch);
+                escaped = true;
+            }
+            '"' => {
+                cur.push(ch);
+                in_quotes = !in_quotes;
+            }
+            '(' if !in_quotes => {
+                cur.push(ch);
+                paren_depth += 1;
+            }
+            ')' if !in_quotes => {
+                cur.push(ch);
+                paren_depth = paren_depth.saturating_sub(1);
+            }
+            c if c.is_whitespace() && !in_quotes && paren_depth == 0 => {
+                if !cur.is_empty() {
+                    args.push(std::mem::take(&mut cur));
+                }
+            }
+            c => cur.push(c),
+        }
+    }
+    if !cur.is_empty() {
+        args.push(cur);
+    }
+    args
+}
+
+/// Resolve one template argument to a JSON value: quoted string, number,
+/// boolean, field path, or parenthesized sub-expression.
+fn resolve_template_arg(arg: &str, value: &serde_json::Value) -> Option<serde_json::Value> {
+    let arg = arg.trim();
+    if arg.len() >= 2 && arg.starts_with('"') && arg.ends_with('"') {
+        let inner = &arg[1..arg.len() - 1];
+        let unescaped = inner
+            .replace("\\n", "\n")
+            .replace("\\t", "\t")
+            .replace("\\\"", "\"")
+            .replace("\\\\", "\\");
+        return Some(serde_json::Value::String(unescaped));
+    }
+    if arg == "true" {
+        return Some(serde_json::Value::Bool(true));
+    }
+    if arg == "false" {
+        return Some(serde_json::Value::Bool(false));
+    }
+    if let Ok(n) = arg.parse::<i64>() {
+        return Some(serde_json::json!(n));
+    }
+    if let Ok(f) = arg.parse::<f64>() {
+        if arg.chars().any(|c| c.is_ascii_digit()) {
+            return Some(serde_json::json!(f));
+        }
+    }
+    if arg.starts_with('(') && arg.ends_with(')') {
+        let rendered = evaluate_simple_template(&arg[1..arg.len() - 1], value);
+        return Some(serde_json::Value::String(rendered));
+    }
+    if let Some(path) = arg.strip_prefix('.') {
+        if path.is_empty() {
+            return Some(value.clone());
+        }
+        return resolve_template_path(value, path);
+    }
+    None
+}
+
+fn template_arg_string(arg: &str, value: &serde_json::Value) -> String {
+    resolve_template_arg(arg, value)
+        .map(|v| format_template_value(&v))
+        .unwrap_or_default()
+}
+
+/// Minimal Go fmt.Sprintf for template printf: %s, %d, %v, %q, %f, %t,
+/// %% with optional flags, width, and precision.
+fn template_printf(format: &str, args: &[serde_json::Value]) -> String {
+    let mut out = String::new();
+    let chars: Vec<char> = format.chars().collect();
+    let mut i = 0usize;
+    let mut arg_idx = 0usize;
+    while i < chars.len() {
+        if chars[i] != '%' {
+            out.push(chars[i]);
+            i += 1;
+            continue;
+        }
+        if i + 1 < chars.len() && chars[i + 1] == '%' {
+            out.push('%');
+            i += 2;
+            continue;
+        }
+        let mut j = i + 1;
+        let mut left_align = false;
+        let mut zero_pad = false;
+        while j < chars.len() && matches!(chars[j], '-' | '+' | ' ' | '#' | '0') {
+            if chars[j] == '-' {
+                left_align = true;
+            }
+            if chars[j] == '0' {
+                zero_pad = true;
+            }
+            j += 1;
+        }
+        let mut width = String::new();
+        while j < chars.len() && chars[j].is_ascii_digit() {
+            width.push(chars[j]);
+            j += 1;
+        }
+        let mut precision: Option<usize> = None;
+        if j < chars.len() && chars[j] == '.' {
+            j += 1;
+            let mut prec = String::new();
+            while j < chars.len() && chars[j].is_ascii_digit() {
+                prec.push(chars[j]);
+                j += 1;
+            }
+            precision = prec.parse().ok();
+        }
+        if j >= chars.len() {
+            out.push('%');
+            break;
+        }
+        let verb = chars[j];
+        j += 1;
+        let arg = args.get(arg_idx);
+        arg_idx += 1;
+        let mut rendered = match (verb, arg) {
+            (_, None) => format!("%!{}(MISSING)", verb),
+            ('s' | 'v', Some(v)) => format_template_value(v),
+            ('q', Some(v)) => format!("{:?}", format_template_value(v)),
+            ('d', Some(v)) => v
+                .as_i64()
+                .map(|n| n.to_string())
+                .unwrap_or_else(|| format_template_value(v)),
+            ('f', Some(v)) => {
+                let f = v.as_f64().unwrap_or(0.0);
+                format!("{:.*}", precision.unwrap_or(6), f)
+            }
+            ('t', Some(v)) => template_value_truthy(v).to_string(),
+            _ => arg.map(format_template_value).unwrap_or_default(),
+        };
+        if let Some(prec) = precision {
+            if verb == 's' || verb == 'v' {
+                rendered = rendered.chars().take(prec).collect();
+            }
+        }
+        let width: usize = width.parse().unwrap_or(0);
+        if rendered.chars().count() < width {
+            let pad = width - rendered.chars().count();
+            if left_align {
+                rendered.push_str(&" ".repeat(pad));
+            } else if zero_pad && verb == 'd' {
+                rendered = format!("{}{}", "0".repeat(pad), rendered);
+            } else {
+                rendered = format!("{}{}", " ".repeat(pad), rendered);
+            }
+        }
+        out.push_str(&rendered);
+        i = j;
+    }
+    out
 }
 
 fn evaluate_go_template_multi(template: &str, value: &serde_json::Value) -> String {
@@ -27370,6 +27736,180 @@ fn evaluate_simple_template(template: &str, value: &serde_json::Value) -> String
             }
         }
         return "0".to_string();
+    }
+    // Standard Go template functions and the string helpers Podman
+    // exposes. These used to fall through to field-path resolution and
+    // render empty.
+    {
+        let first_word = cleaned.split_whitespace().next().unwrap_or("");
+        let rest = cleaned[first_word.len()..].trim();
+        match first_word {
+            "printf" => {
+                let args = split_template_args(rest);
+                if let Some((fmt_arg, value_args)) = args.split_first() {
+                    let fmt = template_arg_string(fmt_arg, value);
+                    let values: Vec<serde_json::Value> = value_args
+                        .iter()
+                        .map(|a| resolve_template_arg(a, value).unwrap_or(serde_json::Value::Null))
+                        .collect();
+                    return template_printf(&fmt, &values);
+                }
+                return String::new();
+            }
+            "print" | "println" => {
+                let args = split_template_args(rest);
+                let values: Vec<serde_json::Value> = args
+                    .iter()
+                    .map(|a| resolve_template_arg(a, value).unwrap_or(serde_json::Value::Null))
+                    .collect();
+                let mut out = String::new();
+                for (idx, v) in values.iter().enumerate() {
+                    if idx > 0
+                        && (first_word == "println"
+                            || (!values[idx - 1].is_string() && !v.is_string()))
+                    {
+                        out.push(' ');
+                    }
+                    out.push_str(&format_template_value(v));
+                }
+                if first_word == "println" {
+                    out.push('\n');
+                }
+                return out;
+            }
+            "eq" | "ne" | "lt" | "le" | "gt" | "ge" => {
+                let args = split_template_args(rest);
+                if args.len() >= 2 {
+                    let a = resolve_template_arg(&args[0], value);
+                    let b = resolve_template_arg(&args[1], value);
+                    let ord = match (&a, &b) {
+                        (Some(x), Some(y)) => {
+                            if let (Some(xn), Some(yn)) = (x.as_f64(), y.as_f64()) {
+                                xn.partial_cmp(&yn)
+                            } else {
+                                format_template_value(x).partial_cmp(&format_template_value(y))
+                            }
+                        }
+                        _ => None,
+                    };
+                    let result = match (first_word, ord) {
+                        ("eq", Some(std::cmp::Ordering::Equal)) => true,
+                        ("ne", Some(o)) => o != std::cmp::Ordering::Equal,
+                        ("lt", Some(std::cmp::Ordering::Less)) => true,
+                        ("le", Some(o)) => o != std::cmp::Ordering::Greater,
+                        ("gt", Some(std::cmp::Ordering::Greater)) => true,
+                        ("ge", Some(o)) => o != std::cmp::Ordering::Less,
+                        _ => false,
+                    };
+                    return result.to_string();
+                }
+                return "false".to_string();
+            }
+            "not" => {
+                let arg = split_template_args(rest)
+                    .into_iter()
+                    .next()
+                    .unwrap_or_default();
+                let truthy =
+                    resolve_template_arg(&arg, value).is_some_and(|v| template_value_truthy(&v));
+                return (!truthy).to_string();
+            }
+            "and" | "or" => {
+                let args = split_template_args(rest);
+                let mut chosen = serde_json::Value::Null;
+                for arg in &args {
+                    chosen = resolve_template_arg(arg, value).unwrap_or(serde_json::Value::Null);
+                    let truthy = template_value_truthy(&chosen);
+                    if (first_word == "and" && !truthy) || (first_word == "or" && truthy) {
+                        break;
+                    }
+                }
+                return format_template_value(&chosen);
+            }
+            "slice" => {
+                let args = split_template_args(rest);
+                if let Some((target_arg, index_args)) = args.split_first() {
+                    let target = resolve_template_arg(target_arg, value);
+                    let start: usize = index_args
+                        .first()
+                        .and_then(|a| template_arg_string(a, value).parse().ok())
+                        .unwrap_or(0);
+                    let end: Option<usize> = index_args
+                        .get(1)
+                        .and_then(|a| template_arg_string(a, value).parse().ok());
+                    return match target {
+                        Some(serde_json::Value::String(text)) => {
+                            let chars: Vec<char> = text.chars().collect();
+                            let end = end.unwrap_or(chars.len()).min(chars.len());
+                            let start = start.min(end);
+                            chars[start..end].iter().collect()
+                        }
+                        Some(serde_json::Value::Array(items)) => {
+                            let end = end.unwrap_or(items.len()).min(items.len());
+                            let start = start.min(end);
+                            items[start..end]
+                                .iter()
+                                .map(format_template_value)
+                                .collect::<Vec<_>>()
+                                .join(" ")
+                        }
+                        _ => String::new(),
+                    };
+                }
+                return String::new();
+            }
+            "upper" | "lower" | "title" | "trim" => {
+                let arg = split_template_args(rest)
+                    .into_iter()
+                    .next()
+                    .unwrap_or_default();
+                let text = template_arg_string(&arg, value);
+                return match first_word {
+                    "upper" => text.to_uppercase(),
+                    "lower" => text.to_lowercase(),
+                    "trim" => text.trim().to_string(),
+                    _ => text
+                        .split_whitespace()
+                        .map(|w| {
+                            let mut chars = w.chars();
+                            match chars.next() {
+                                Some(first) => {
+                                    first.to_uppercase().collect::<String>()
+                                        + &chars.as_str().to_lowercase()
+                                }
+                                None => String::new(),
+                            }
+                        })
+                        .collect::<Vec<_>>()
+                        .join(" "),
+                };
+            }
+            "contains" | "hasPrefix" | "hasSuffix" => {
+                let args = split_template_args(rest);
+                if args.len() >= 2 {
+                    let needle = template_arg_string(&args[0], value);
+                    let haystack = template_arg_string(&args[1], value);
+                    let result = match first_word {
+                        "contains" => haystack.contains(&needle),
+                        "hasPrefix" => haystack.starts_with(&needle),
+                        _ => haystack.ends_with(&needle),
+                    };
+                    return result.to_string();
+                }
+                return "false".to_string();
+            }
+            "replace" => {
+                let args = split_template_args(rest);
+                if args.len() >= 3 {
+                    let old = template_arg_string(&args[0], value);
+                    let new = template_arg_string(&args[1], value);
+                    let text = template_arg_string(&args[2], value);
+                    return text.replace(&old, &new);
+                }
+                return String::new();
+            }
+            _ => {}
+        }
     }
     let path = cleaned.trim_start_matches('.');
     let mut curr = value;
@@ -34749,9 +35289,25 @@ pub async fn handle_manifest(
                         entry["mediaType"] =
                             serde_json::json!("application/vnd.oci.image.index.v1+json");
                     }
+                    // The instance argument may be an image name, a short
+                    // digest, or a full digest; resolve it to the digest
+                    // stored in the manifest list.
+                    let resolved_inst = {
+                        let store = ImageStore::new();
+                        find_image_with_shortname(&store, inst_dig, None)
+                            .map(|i| format!("sha256:{}", i.full_hex_id()))
+                    };
                     if let Some(arr) = entry.get_mut("manifests").and_then(|m| m.as_array_mut()) {
                         for item in arr.iter_mut() {
-                            if item.get("digest").and_then(|d| d.as_str()) == Some(inst_dig) {
+                            let item_digest =
+                                item.get("digest").and_then(|d| d.as_str()).unwrap_or("");
+                            let matches = item_digest == inst_dig
+                                || resolved_inst.as_deref() == Some(item_digest)
+                                || item_digest.strip_prefix("sha256:").is_some_and(|hex| {
+                                    hex.starts_with(inst_dig.trim_start_matches("sha256:"))
+                                        && inst_dig.trim_start_matches("sha256:").len() >= 6
+                                });
+                            if matches {
                                 let plat = item
                                     .as_object_mut()
                                     .unwrap()
@@ -35621,6 +36177,36 @@ mod tests {
         assert_eq!(parse_env_file_line("# comment"), None);
         assert_eq!(parse_env_file_line("   "), None);
         assert_eq!(parse_env_file_line("BARE_KEY").as_deref(), Some("BARE_KEY"));
+    }
+
+    #[test]
+    fn cycle19_template_functions_and_conditionals() {
+        let v = serde_json::json!({
+            "Name": "c19t1",
+            "State": {"Running": true},
+            "Config": {"Hostname": "host19", "Env": ["A=1", "B=2"]}
+        });
+        let t = |tmpl: &str| apply_inspect_format_template(tmpl, &v);
+        assert_eq!(t("{{printf \"%s-%d\" .Name 42}}"), "c19t1-42");
+        assert_eq!(t("{{print .Name}}"), "c19t1");
+        assert_eq!(t("{{println .Name}}"), "c19t1\n");
+        assert_eq!(t("{{eq .Name \"c19t1\"}}"), "true");
+        assert_eq!(t("{{ne .Name \"other\"}}"), "true");
+        assert_eq!(t("{{slice .Name 1}}"), "19t1");
+        assert_eq!(t("{{upper .Name}}"), "C19T1");
+        assert_eq!(
+            t("{{if .State.Running}}running{{else}}stopped{{end}}"),
+            "running"
+        );
+        assert_eq!(t("{{if not .State.Running}}no{{else}}yes{{end}}"), "yes");
+        assert_eq!(
+            t("{{if eq .Name \"nope\"}}a{{else if .State.Running}}b{{else}}c{{end}}"),
+            "b"
+        );
+        assert_eq!(t("{{with .Config}}{{.Hostname}}{{end}}"), "host19");
+        assert_eq!(t("{{with .Missing}}x{{else}}fallback{{end}}"), "fallback");
+        // Validation scopes with blocks instead of erroring on .Hostname.
+        validate_go_template_fields("{{with .Config}}{{.Hostname}}{{end}}", &v, "inspect").unwrap();
     }
 
     #[test]

@@ -2537,12 +2537,30 @@ fn expand_build_vars(
         }
         if chars[i] == '$' && i + 1 < chars.len() {
             if chars[i + 1] == '{' {
-                if let Some(close) = chars[i + 2..].iter().position(|&c| c == '}') {
-                    let name: String = chars[i + 2..i + 2 + close].iter().collect();
-                    if let Some(val) = lookup(&name) {
-                        out.push_str(&val);
+                // Find the matching close brace, honoring nested ${...}
+                // in default/alternate words like ${A:-${B}}.
+                let mut depth = 1usize;
+                let mut close = None;
+                let mut j = i + 2;
+                while j < chars.len() {
+                    if chars[j] == '$' && j + 1 < chars.len() && chars[j + 1] == '{' {
+                        depth += 1;
+                        j += 2;
+                        continue;
                     }
-                    i += 2 + close + 1;
+                    if chars[j] == '}' {
+                        depth -= 1;
+                        if depth == 0 {
+                            close = Some(j);
+                            break;
+                        }
+                    }
+                    j += 1;
+                }
+                if let Some(close) = close {
+                    let expr: String = chars[i + 2..close].iter().collect();
+                    out.push_str(&expand_braced_build_var(&expr, arg_vars, env_list, &lookup));
+                    i = close + 1;
                     continue;
                 }
             } else if chars[i + 1].is_ascii_alphabetic() || chars[i + 1] == '_' {
@@ -2563,6 +2581,133 @@ fn expand_build_vars(
         i += 1;
     }
     out
+}
+
+/// Glob match for Dockerfile parameter expansion patterns (`*` and `?`),
+/// matching the whole candidate string.
+fn build_var_glob_match(pattern: &[char], text: &[char]) -> bool {
+    if pattern.is_empty() {
+        return text.is_empty();
+    }
+    match pattern[0] {
+        '*' => {
+            for skip in 0..=text.len() {
+                if build_var_glob_match(&pattern[1..], &text[skip..]) {
+                    return true;
+                }
+            }
+            false
+        }
+        '?' => !text.is_empty() && build_var_glob_match(&pattern[1..], &text[1..]),
+        c => !text.is_empty() && text[0] == c && build_var_glob_match(&pattern[1..], &text[1..]),
+    }
+}
+
+/// Expand one braced expression: `NAME`, or the shell parameter forms
+/// Dockerfiles support: `${NAME:-word}`, `${NAME-word}`, `${NAME:+word}`,
+/// `${NAME+word}`, `${NAME:=word}`, `${NAME=word}`, `${NAME:?word}`,
+/// `${NAME?word}`, `${NAME#pattern}`, `${NAME##pattern}`,
+/// `${NAME%pattern}`, and `${NAME%%pattern}`. The word part is itself
+/// expanded. Unknown forms expand to empty, as before.
+fn expand_braced_build_var(
+    expr: &str,
+    arg_vars: &HashMap<String, String>,
+    env_list: &Option<Vec<String>>,
+    lookup: &dyn Fn(&str) -> Option<String>,
+) -> String {
+    let name_end = expr
+        .char_indices()
+        .find(|(_, c)| !(c.is_ascii_alphanumeric() || *c == '_'))
+        .map(|(idx, _)| idx)
+        .unwrap_or(expr.len());
+    let (name, rest) = expr.split_at(name_end);
+    if name.is_empty() {
+        return String::new();
+    }
+    let value = lookup(name);
+    if rest.is_empty() {
+        return value.unwrap_or_default();
+    }
+    let expand_word = |word: &str| expand_build_vars(word, arg_vars, env_list);
+    for (op, colon) in [
+        (":-", true),
+        (":+", true),
+        (":=", true),
+        (":?", true),
+        ("-", false),
+        ("+", false),
+        ("=", false),
+        ("?", false),
+    ] {
+        if let Some(word) = rest.strip_prefix(op) {
+            let is_set = value.is_some();
+            let is_nonempty = value.as_deref().is_some_and(|v| !v.is_empty());
+            let use_word_for_default = if colon { !is_nonempty } else { !is_set };
+            return match op {
+                ":-" | "-" | ":=" | "=" => {
+                    if use_word_for_default {
+                        expand_word(word)
+                    } else {
+                        value.unwrap_or_default()
+                    }
+                }
+                ":+" | "+" => {
+                    let use_word = if colon { is_nonempty } else { is_set };
+                    if use_word {
+                        expand_word(word)
+                    } else {
+                        String::new()
+                    }
+                }
+                // :? and ? report an error in a shell; in a Dockerfile
+                // build the value (or empty) is the useful result here,
+                // matching how unset variables already expand.
+                _ => value.unwrap_or_default(),
+            };
+        }
+    }
+    let current = value.unwrap_or_default();
+    let current_chars: Vec<char> = current.chars().collect();
+    for (op, longest, prefix) in [
+        ("##", true, true),
+        ("%%", true, false),
+        ("#", false, true),
+        ("%", false, false),
+    ] {
+        if let Some(pattern) = rest.strip_prefix(op) {
+            let pattern = expand_word(pattern);
+            let pattern_chars: Vec<char> = pattern.chars().collect();
+            // Prefix removal: shortest match is the smallest cut,
+            // longest is the largest. Suffix removal is the reverse,
+            // since the suffix starts at the cut.
+            let mut best: Option<usize> = None;
+            for cut in 0..=current_chars.len() {
+                let candidate = if prefix {
+                    &current_chars[..cut]
+                } else {
+                    &current_chars[cut..]
+                };
+                if build_var_glob_match(&pattern_chars, candidate) {
+                    best = Some(match best {
+                        None => cut,
+                        Some(prev) => {
+                            if prefix == longest {
+                                prev.max(cut)
+                            } else {
+                                prev.min(cut)
+                            }
+                        }
+                    });
+                }
+            }
+            return match best {
+                Some(cut) if prefix => current_chars[cut..].iter().collect(),
+                Some(cut) => current_chars[..cut].iter().collect(),
+                None => current,
+            };
+        }
+    }
+    String::new()
 }
 
 /// Take ONBUILD triggers off a base image config so they run once, in the
@@ -3475,5 +3620,35 @@ mod cycle17_tests {
         assert_ne!(a, default);
         assert_eq!(default, default_again);
         assert!(a.to_string_lossy().contains("cache_mounts"));
+    }
+}
+
+#[cfg(test)]
+mod cycle19_tests {
+    use super::*;
+
+    #[test]
+    fn build_var_parameter_expansion() {
+        let args: HashMap<String, String> = HashMap::new();
+        let env = Some(vec![
+            "A=alpha".to_string(),
+            "EMPTY=".to_string(),
+            "PATHY=/usr/local/bin".to_string(),
+        ]);
+        let x = |input: &str| expand_build_vars(input, &args, &env);
+        assert_eq!(x("$A-beta"), "alpha-beta");
+        assert_eq!(x("${A}-gamma"), "alpha-gamma");
+        assert_eq!(x("${UNSET:-delta}"), "delta");
+        assert_eq!(x("${UNSET-dashdefault}"), "dashdefault");
+        assert_eq!(x("${EMPTY:-fallback}"), "fallback");
+        assert_eq!(x("${EMPTY-fallback}"), "");
+        assert_eq!(x("${A:+epsilon}"), "epsilon");
+        assert_eq!(x("${UNSET:+epsilon}"), "");
+        assert_eq!(x("${A#alp}"), "ha");
+        assert_eq!(x("${A%pha}"), "al");
+        assert_eq!(x("${PATHY##*/}"), "bin");
+        assert_eq!(x("${PATHY%/*}"), "/usr/local");
+        assert_eq!(x("${UNSET:-${A}}"), "alpha");
+        assert_eq!(x("${UNSET:-pre $A post}"), "pre alpha post");
     }
 }

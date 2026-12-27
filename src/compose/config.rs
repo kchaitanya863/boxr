@@ -468,6 +468,131 @@ where
     }
 }
 
+/// Convert one compose volume entry to short syntax. Long syntax maps
+/// (type/source/target/read_only plus bind, volume, and tmpfs options)
+/// become `source:target[:options]`; a tmpfs long entry becomes
+/// `tmpfs:target[:size=...]` for the run-args volume handling, and a
+/// volume with no source becomes the anonymous target path.
+fn volume_value_to_string(v: &serde_yaml::Value) -> std::result::Result<String, String> {
+    match v {
+        serde_yaml::Value::String(s) => Ok(s.clone()),
+        serde_yaml::Value::Mapping(m) => {
+            let get_str = |key: &str| -> Option<String> {
+                m.get(serde_yaml::Value::String(key.to_string()))
+                    .and_then(|val| match val {
+                        serde_yaml::Value::String(s) => Some(s.clone()),
+                        serde_yaml::Value::Number(n) => Some(n.to_string()),
+                        _ => None,
+                    })
+            };
+            let get_bool = |key: &str| -> bool {
+                m.get(serde_yaml::Value::String(key.to_string()))
+                    .and_then(|val| val.as_bool())
+                    .unwrap_or(false)
+            };
+            let target = get_str("target")
+                .ok_or_else(|| "compose volume long syntax requires a target".to_string())?;
+            let vol_type = get_str("type").unwrap_or_else(|| "volume".to_string());
+            let mut opts: Vec<String> = Vec::new();
+            if get_bool("read_only") {
+                opts.push("ro".to_string());
+            }
+            match vol_type.as_str() {
+                "tmpfs" => {
+                    if let Some(tmpfs) = m
+                        .get(serde_yaml::Value::String("tmpfs".to_string()))
+                        .and_then(|t| t.as_mapping())
+                    {
+                        if let Some(size) = tmpfs
+                            .get(serde_yaml::Value::String("size".to_string()))
+                            .and_then(|val| match val {
+                                serde_yaml::Value::String(s) => Some(s.clone()),
+                                serde_yaml::Value::Number(n) => Some(n.to_string()),
+                                _ => None,
+                            })
+                        {
+                            opts.push(format!("size={}", size));
+                        }
+                    }
+                    let mut out = format!("tmpfs:{}", target);
+                    if !opts.is_empty() {
+                        out.push(':');
+                        out.push_str(&opts.join(","));
+                    }
+                    Ok(out)
+                }
+                "bind" | "volume" | "npipe" | "cluster" => {
+                    if let Some(bind) = m
+                        .get(serde_yaml::Value::String("bind".to_string()))
+                        .and_then(|b| b.as_mapping())
+                    {
+                        if let Some(prop) = bind
+                            .get(serde_yaml::Value::String("propagation".to_string()))
+                            .and_then(|val| val.as_str())
+                        {
+                            opts.push(prop.to_string());
+                        }
+                    }
+                    if let Some(vol) = m
+                        .get(serde_yaml::Value::String("volume".to_string()))
+                        .and_then(|b| b.as_mapping())
+                    {
+                        if vol
+                            .get(serde_yaml::Value::String("nocopy".to_string()))
+                            .and_then(|val| val.as_bool())
+                            .unwrap_or(false)
+                        {
+                            opts.push("nocopy".to_string());
+                        }
+                        if let Some(subpath) = vol
+                            .get(serde_yaml::Value::String("subpath".to_string()))
+                            .and_then(|val| val.as_str())
+                        {
+                            opts.push(format!("subpath={}", subpath));
+                        }
+                    }
+                    if let Some(consistency) = get_str("consistency") {
+                        opts.push(consistency);
+                    }
+                    match get_str("source") {
+                        Some(source) => {
+                            let mut out = format!("{}:{}", source, target);
+                            if !opts.is_empty() {
+                                out.push(':');
+                                out.push_str(&opts.join(","));
+                            }
+                            Ok(out)
+                        }
+                        // Anonymous volume: target only.
+                        None => Ok(target),
+                    }
+                }
+                other => Err(format!("unsupported compose volume type {:?}", other)),
+            }
+        }
+        _ => Err("compose volume entries must be strings or long-syntax maps".to_string()),
+    }
+}
+
+fn deserialize_opt_volumes<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<Vec<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let opt = Option::<Vec<serde_yaml::Value>>::deserialize(deserializer)?;
+    match opt {
+        None => Ok(None),
+        Some(vec) => {
+            let mut out = Vec::new();
+            for v in &vec {
+                out.push(volume_value_to_string(v).map_err(serde::de::Error::custom)?);
+            }
+            Ok(Some(out))
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum BuildConfig {
@@ -599,6 +724,7 @@ pub struct ServiceConfig {
     pub environment: Option<EnvironmentConfig>,
     #[serde(default, deserialize_with = "deserialize_opt_ports")]
     pub ports: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "deserialize_opt_volumes")]
     pub volumes: Option<Vec<String>>,
     pub depends_on: Option<DependsOnConfig>,
     #[serde(default)]
@@ -818,14 +944,36 @@ impl CommandOrList {
 #[serde(untagged)]
 pub enum EnvironmentConfig {
     List(Vec<String>),
-    Map(HashMap<String, String>),
+    // Map values may be null (take the value from the host environment,
+    // or leave unset) or a scalar such as a number or boolean, both of
+    // which Compose accepts.
+    Map(HashMap<String, Option<serde_yaml::Value>>),
 }
 
 impl EnvironmentConfig {
     pub fn to_vec(&self) -> Vec<String> {
         match self {
             EnvironmentConfig::List(l) => l.clone(),
-            EnvironmentConfig::Map(m) => m.iter().map(|(k, v)| format!("{}={}", k, v)).collect(),
+            EnvironmentConfig::Map(m) => {
+                let mut out: Vec<String> = m
+                    .iter()
+                    .map(|(k, v)| match v {
+                        // Null: bare key, resolved from the host at run
+                        // time like the bare list form.
+                        None => k.clone(),
+                        Some(serde_yaml::Value::String(s)) => format!("{}={}", k, s),
+                        Some(serde_yaml::Value::Number(n)) => format!("{}={}", k, n),
+                        Some(serde_yaml::Value::Bool(b)) => format!("{}={}", k, b),
+                        Some(other) => format!(
+                            "{}={}",
+                            k,
+                            serde_yaml::to_string(other).unwrap_or_default().trim()
+                        ),
+                    })
+                    .collect();
+                out.sort();
+                out
+            }
         }
     }
 }
@@ -862,6 +1010,68 @@ services:
         let out = serde_yaml::to_string(&compose).unwrap();
         assert!(out.contains("develop"), "{out}");
         assert!(out.contains("watch"), "{out}");
+    }
+
+    #[test]
+    fn environment_map_null_and_scalar_values_parse() {
+        let yaml = r#"
+services:
+  app:
+    image: alpine:latest
+    environment:
+      NULLVAR:
+      SETVAR: setval
+      NUMVAR: 42
+      BOOLVAR: true
+"#;
+        let compose: ComposeFile = serde_yaml::from_str(yaml).unwrap();
+        let env = compose.services["app"]
+            .environment
+            .as_ref()
+            .unwrap()
+            .to_vec();
+        assert!(env.contains(&"NULLVAR".to_string()), "{env:?}");
+        assert!(env.contains(&"SETVAR=setval".to_string()), "{env:?}");
+        assert!(env.contains(&"NUMVAR=42".to_string()), "{env:?}");
+        assert!(env.contains(&"BOOLVAR=true".to_string()), "{env:?}");
+    }
+
+    #[test]
+    fn volume_long_syntax_parses_to_short_form() {
+        let yaml = r#"
+services:
+  app:
+    image: alpine:latest
+    volumes:
+      - type: volume
+        source: datavol
+        target: /data
+      - type: bind
+        source: ./bindsrc
+        target: /mnt
+        read_only: true
+      - type: tmpfs
+        target: /scratch
+        tmpfs:
+          size: 2m
+      - type: volume
+        target: /anon
+      - named:/short:ro
+volumes:
+  datavol:
+"#;
+        let compose: ComposeFile = serde_yaml::from_str(yaml).unwrap();
+        let vols = compose.services["app"].volumes.clone().unwrap();
+        assert_eq!(
+            vols,
+            vec![
+                "datavol:/data".to_string(),
+                "./bindsrc:/mnt:ro".to_string(),
+                "tmpfs:/scratch:size=2m".to_string(),
+                "/anon".to_string(),
+                "named:/short:ro".to_string(),
+            ]
+        );
     }
 
     #[test]

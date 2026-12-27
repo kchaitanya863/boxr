@@ -198,11 +198,27 @@ fn rlim_from_i64(v: i64) -> libc::rlim_t {
     }
 }
 
+/// Limits saved before applying a bundle's ulimits, for restore after an
+/// exec session so the parent process keeps its own limits.
+#[derive(Debug, Default)]
+pub struct SavedUlimits {
+    #[cfg(target_os = "linux")]
+    saved: Vec<(u32, libc::rlimit)>,
+}
+
 /// Apply limits from `ulimits.json` in the bundle (must run in the container child before exec).
 pub fn apply_ulimits_from_bundle(bundle_path: &Path) -> Result<()> {
+    apply_ulimits_from_bundle_saving(bundle_path).map(|_| ())
+}
+
+/// Like `apply_ulimits_from_bundle`, but returns the previous limits so
+/// the caller can restore them. Exec sessions use this to inherit the
+/// container ulimits without changing the parent process for good.
+pub fn apply_ulimits_from_bundle_saving(bundle_path: &Path) -> Result<SavedUlimits> {
+    let mut saved = SavedUlimits::default();
     let path = bundle_path.join("ulimits.json");
     if !path.exists() {
-        return Ok(());
+        return Ok(saved);
     }
     let content = std::fs::read_to_string(&path)?;
     let specs: Vec<String> = serde_json::from_str(&content)?;
@@ -220,6 +236,7 @@ pub fn apply_ulimits_from_bundle(bundle_path: &Path) -> Result<()> {
                 rlim_max: 0,
             };
             if unsafe { libc::getrlimit(p.rlimit_resource as _, &mut host_lim) } == 0 {
+                saved.saved.push((p.rlimit_resource, host_lim));
                 if max > host_lim.rlim_max {
                     max = host_lim.rlim_max;
                 }
@@ -244,7 +261,19 @@ pub fn apply_ulimits_from_bundle(bundle_path: &Path) -> Result<()> {
             let _ = p;
         }
     }
-    Ok(())
+    Ok(saved)
+}
+
+/// Restore limits saved by `apply_ulimits_from_bundle_saving`.
+pub fn restore_ulimits(saved: SavedUlimits) {
+    #[cfg(target_os = "linux")]
+    for (resource, lim) in saved.saved.iter().rev() {
+        unsafe {
+            libc::setrlimit(*resource as _, lim);
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = saved;
 }
 
 pub fn write_inspect_ulimits(bundle_path: &Path, ulimits: &[String]) -> Result<()> {

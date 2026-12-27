@@ -279,8 +279,16 @@ impl ComposeProject {
             .unwrap_or_default();
         let port_vec = svc.ports.clone().unwrap_or_default();
         let mut vol_vec = Vec::new();
+        let mut tmpfs_vec: Vec<String> = svc.tmpfs.as_ref().map(|t| t.paths()).unwrap_or_default();
         if let Some(vols) = &svc.volumes {
             for v in vols {
+                // Long-syntax tmpfs volumes arrive as tmpfs:target[:opts]
+                // from the config deserializer; route them to the tmpfs
+                // run argument instead of a named volume called tmpfs.
+                if let Some(rest) = v.strip_prefix("tmpfs:") {
+                    tmpfs_vec.push(rest.to_string());
+                    continue;
+                }
                 if let Some((src, dest)) = v.split_once(':') {
                     if !src.starts_with('/') && !src.starts_with('.') && !src.starts_with('~') {
                         vol_vec.push(format!("{}:{}", self.scoped_volume_name(src), dest));
@@ -538,7 +546,7 @@ impl ComposeProject {
             http_proxy: false,
             read_only_tmpfs: None,
             init: svc.init.unwrap_or(false),
-            tmpfs: svc.tmpfs.as_ref().map(|t| t.paths()).unwrap_or_default(),
+            tmpfs: tmpfs_vec,
             devices: svc.devices.clone().unwrap_or_default(),
             cdi_spec_dir: Vec::new(),
             security_opt: security_opt_vec,
