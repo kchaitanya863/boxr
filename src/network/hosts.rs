@@ -122,11 +122,6 @@ pub fn assemble_bridge_hosts_content(
         "127.0.0.1\tlocalhost".to_string(),
         "::1\tlocalhost ip6-localhost ip6-loopback".to_string(),
     ];
-    for entry in &add_host_entries {
-        if let Some((host, ip)) = entry.split_once(':') {
-            lines.push(format!("{}\t{}", ip.trim(), host.trim()));
-        }
-    }
     let mut self_has_bridge_ip = false;
     let all_nets = net_store.list();
     let mut target_nets: Vec<super::store::NetworkRecord> = all_nets
@@ -144,8 +139,39 @@ pub fn assemble_bridge_hosts_content(
             target_nets.push(n);
         }
     }
+    // Live endpoints win over add_host snapshots (compose discovery) that may be stale.
+    let mut live_names: std::collections::HashSet<String> = std::collections::HashSet::new();
     for net in &target_nets {
         for (cid, ep) in &net.containers {
+            if ep.ipv4_address.is_empty() && ep.ipv6_address.is_empty() {
+                continue;
+            }
+            live_names.insert(ep.container_name.clone());
+            live_names.insert(cid.clone());
+            live_names.insert(ep.container_id.clone());
+            if cid.len() >= 12 {
+                live_names.insert(cid[..12].to_string());
+            }
+            live_names.extend(ep.aliases.iter().cloned());
+        }
+    }
+    for entry in &add_host_entries {
+        if let Some((host, ip)) = entry.split_once(':') {
+            let kept: Vec<&str> = host
+                .split(|c: char| c == ';' || c.is_whitespace())
+                .filter(|n| !n.is_empty() && !live_names.contains(*n))
+                .collect();
+            if !kept.is_empty() {
+                lines.push(format!("{}\t{}", ip.trim(), kept.join(" ")));
+            }
+        }
+    }
+    for net in &target_nets {
+        let mut claimed_names: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        for (cid, ep) in &net.containers {
+            if !claimed_names.insert(ep.container_name.as_str()) {
+                continue;
+            }
             let short_id = if cid.len() >= 12 { &cid[..12] } else { cid };
             let is_self = cid == container_id || ep.container_name == container_id;
             let mut names = vec![ep.container_name.clone()];

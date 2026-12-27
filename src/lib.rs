@@ -6405,6 +6405,7 @@ pub async fn run_container_with_output(
             options: Some(opts.split(',').map(|s| s.to_string()).collect()),
         });
     }
+    sort_mounts_parent_first(&mut parsed_mounts);
     for pm in &parsed_mounts {
         if !spec.mounts.iter().any(|m| m.destination == pm.destination) {
             let mut opts = vec![
@@ -14807,6 +14808,16 @@ fn strip_image_volume_path_from_rootfs(merged_rootfs: &Path, dest: &str) {
     }
 }
 
+fn mount_destination_depth(dest: &str) -> usize {
+    dest.split('/').filter(|c| !c.is_empty()).count()
+}
+
+/// Stable-sort so parent destinations mount before nested ones; otherwise a parent
+/// mount (e.g. an image VOLUME) shadows a nested user bind mount.
+fn sort_mounts_parent_first(mounts: &mut [volume::MountSpec]) {
+    mounts.sort_by_key(|m| mount_destination_depth(&m.destination));
+}
+
 fn apply_image_config_volume_mounts(
     image_record: &ImageRecord,
     args: &RunArgs,
@@ -14891,6 +14902,7 @@ fn apply_image_config_volume_mounts(
             }
         }
     }
+    sort_mounts_parent_first(parsed_mounts);
     Ok(())
 }
 
@@ -16075,7 +16087,9 @@ pub async fn handle_compose(args: ComposeArgs) -> Result<()> {
             let _ = exec_container(&exec_args)?;
         }
         ComposeSubcommand::Build(opts) => {
-            project.build(opts.no_cache, opts.quiet).await?;
+            project
+                .build(&opts.services, opts.no_cache, opts.quiet)
+                .await?;
         }
         ComposeSubcommand::Stop(opts) => {
             for c in project.ps()? {
@@ -16504,7 +16518,8 @@ pub async fn compose_watch(
                         }
                     }
                     "rebuild" => {
-                        if let Err(e) = project.build(false, false).await {
+                        if let Err(e) = project.build(std::slice::from_ref(svc), false, false).await
+                        {
                             eprintln!("watch: rebuild failed: {}", e);
                         } else if let Err(e) = project
                             .up_with_profiles_and_scale(
@@ -35628,6 +35643,82 @@ mod tests {
                 history: Vec::new(),
             },
         }
+    }
+
+    fn mount_spec_at(dest: &str) -> volume::MountSpec {
+        volume::MountSpec {
+            source: PathBuf::from("/host").join(dest.trim_start_matches('/')),
+            destination: dest.to_string(),
+            ..Default::default()
+        }
+    }
+
+    fn image_record_with_volumes(vols: &[&str]) -> ImageRecord {
+        let mut rec = test_image_record("latest", "sha256:vol", "/tmp/rootfs");
+        let mut cfg = crate::oci::image::ExecutionConfig::default();
+        cfg.volumes = Some(
+            vols.iter()
+                .map(|v| (v.to_string(), serde_json::json!({})))
+                .collect(),
+        );
+        rec.config.config = Some(cfg);
+        rec
+    }
+
+    #[test]
+    fn nested_bind_ordered_after_image_volume_parent() {
+        let home = tempfile::tempdir().unwrap();
+        let vol_store = VolumeStore::with_home(home.path().to_path_buf());
+        let rec = image_record_with_volumes(&["/data"]);
+        let mut parsed = vec![mount_spec_at("/data/sub")];
+        let mut spec = Spec::new_default(None, None, None);
+        apply_image_config_volume_mounts(
+            &rec,
+            &RunArgs::default(),
+            &vol_store,
+            home.path(),
+            &mut parsed,
+            &mut spec,
+        )
+        .unwrap();
+        let dests: Vec<&str> = parsed.iter().map(|m| m.destination.as_str()).collect();
+        assert_eq!(dests, vec!["/data", "/data/sub"]);
+        assert!(parsed[0].is_volume);
+    }
+
+    #[test]
+    fn exact_destination_bind_suppresses_image_volume() {
+        let home = tempfile::tempdir().unwrap();
+        let vol_store = VolumeStore::with_home(home.path().to_path_buf());
+        let rec = image_record_with_volumes(&["/data"]);
+        let mut parsed = vec![mount_spec_at("/data/")];
+        let mut spec = Spec::new_default(None, None, None);
+        apply_image_config_volume_mounts(
+            &rec,
+            &RunArgs::default(),
+            &vol_store,
+            home.path(),
+            &mut parsed,
+            &mut spec,
+        )
+        .unwrap();
+        assert_eq!(parsed.len(), 1);
+        assert!(!parsed[0].is_volume);
+    }
+
+    #[test]
+    fn sort_mounts_parent_first_is_stable_and_depth_based() {
+        let mut mounts = vec![
+            mount_spec_at("/a/b/c"),
+            mount_spec_at("/z"),
+            mount_spec_at("/a/b/"),
+            mount_spec_at("/y/q"),
+            mount_spec_at("/a"),
+            mount_spec_at("/x"),
+        ];
+        sort_mounts_parent_first(&mut mounts);
+        let dests: Vec<&str> = mounts.iter().map(|m| m.destination.as_str()).collect();
+        assert_eq!(dests, vec!["/z", "/a", "/x", "/a/b/", "/y/q", "/a/b/c"]);
     }
 
     fn test_container_record(status: ContainerStatus) -> ContainerRecord {

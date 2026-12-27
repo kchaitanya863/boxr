@@ -275,6 +275,7 @@ impl ImageBuilder {
             match inst {
                 Instruction::From { image, as_stage } => {
                     seen_cmd_in_stage = false;
+                    build_shell = vec!["/bin/sh".to_string(), "-c".to_string()];
                     let image_expanded = expand_build_vars(image, &arg_vars, &current_config.env);
                     let image = &image_expanded;
                     current_from_image = image.clone();
@@ -1675,8 +1676,7 @@ impl ImageBuilder {
                         } else {
                             run_args.push(effective_cmd.clone());
                         }
-                        let mut spec =
-                            Spec::new_default(Some(&current_config), Some(&run_args), None);
+                        let mut spec = build_run_spec(&current_config, &run_args);
                         if cap_drop_raw.is_some() || cap_add_raw.is_some() {
                             let drops: Vec<String> = cap_drop_raw
                                 .as_deref()
@@ -3264,6 +3264,60 @@ fn ensure_workdir_exists(rootfs: &Path, workdir: Option<&str>) {
             let dest = rootfs.join(trimmed);
             let _ = fs::create_dir_all(dest);
         }
+    }
+}
+
+/// Spec for a build RUN step. `run_args` is already the full argv, so the
+/// inherited ENTRYPOINT/CMD must not be prepended; env and workdir are kept.
+fn build_run_spec(config: &ExecutionConfig, run_args: &[String]) -> Spec {
+    let mut cfg = config.clone();
+    cfg.entrypoint = None;
+    cfg.cmd = None;
+    Spec::new_default(Some(&cfg), Some(run_args), None)
+}
+
+#[cfg(test)]
+mod build_run_spec_tests {
+    use super::*;
+
+    fn cfg(entrypoint: Option<Vec<&str>>) -> ExecutionConfig {
+        ExecutionConfig {
+            entrypoint: entrypoint.map(|v| v.into_iter().map(String::from).collect()),
+            cmd: Some(vec!["--default".to_string()]),
+            env: Some(vec!["FOO=bar".to_string()]),
+            working_dir: Some("/work".to_string()),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn run_step_ignores_base_entrypoint_and_cmd() {
+        let shell = vec!["/bin/sh".to_string(), "-c".to_string()];
+        let mut args = shell.clone();
+        args.push("echo hello".to_string());
+        for ep in [Some(vec!["compute_ctl"]), Some(vec![]), None] {
+            let c = cfg(ep);
+            let spec = build_run_spec(&c, &args);
+            assert_eq!(spec.process.args, args);
+            assert!(spec.process.env.contains(&"FOO=bar".to_string()));
+            assert_eq!(spec.process.cwd, "/work");
+            // final image config is untouched
+            assert_eq!(c.cmd, Some(vec!["--default".to_string()]));
+        }
+    }
+
+    #[test]
+    fn run_step_respects_custom_shell() {
+        let args: Vec<String> = ["/bin/bash", "-c", "true"].map(String::from).to_vec();
+        let spec = build_run_spec(&cfg(Some(vec!["compute_ctl"])), &args);
+        assert_eq!(spec.process.args, args);
+    }
+
+    #[test]
+    fn container_run_still_prepends_entrypoint() {
+        let cmd = vec!["--x".to_string()];
+        let spec = Spec::new_default(Some(&cfg(Some(vec!["compute_ctl"]))), Some(&cmd), None);
+        assert_eq!(spec.process.args, vec!["compute_ctl", "--x"]);
     }
 }
 

@@ -368,6 +368,104 @@ pub fn unpack_layer_strict(layer_archive_path: &Path, target_dir: &Path) -> Resu
     unpack_layer_impl(layer_archive_path, target_dir, true)
 }
 
+type OwnershipMap = std::collections::BTreeMap<String, (u32, u32)>;
+
+/// Rootfs-relative path with no leading slash, `./` components, or trailing slash.
+fn normalize_meta_path(path: &Path) -> String {
+    path.components()
+        .filter_map(|c| match c {
+            std::path::Component::Normal(s) => Some(s.to_string_lossy().into_owned()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+fn meta_parent(path: &str) -> &str {
+    path.rsplit_once('/').map_or("", |(parent, _)| parent)
+}
+
+fn load_chown_meta(target_dir: &Path) -> OwnershipMap {
+    target_dir
+        .parent()
+        .and_then(|p| fs::read(p.join("chown_meta.json")).ok())
+        .and_then(|data| serde_json::from_slice(&data).ok())
+        .unwrap_or_default()
+}
+
+/// Removes records under `path`; the record for `path` itself is removed only when `include_self`.
+fn remove_meta_subtree(map: &mut OwnershipMap, path: &str, include_self: bool) {
+    let prefix = if path.is_empty() {
+        String::new()
+    } else {
+        format!("{}/", path)
+    };
+    map.retain(|k, _| {
+        if include_self && k == path {
+            return false;
+        }
+        !(k.starts_with(&prefix) && k != path)
+    });
+}
+
+fn record_ownership(map: &mut OwnershipMap, path: String, uid: u32, gid: u32) {
+    if path.is_empty() {
+        return;
+    }
+    if uid != 0 || gid != 0 {
+        map.insert(path, (uid, gid));
+        return;
+    }
+    // A root-owned child of a non-root directory needs an explicit shield, because the
+    // runtime gives unlisted children of a listed directory the directory's owner.
+    let parent_owned = map
+        .get(meta_parent(&path))
+        .is_some_and(|&(u, g)| u != 0 || g != 0);
+    if parent_owned {
+        map.insert(path, (0, 0));
+    } else {
+        map.remove(&path);
+    }
+}
+
+fn save_chown_meta(target_dir: &Path, map: &mut OwnershipMap) -> Result<()> {
+    let Some(image_dir) = target_dir.parent() else {
+        return Ok(());
+    };
+    let meta_path = image_dir.join("chown_meta.json");
+
+    let owned_dirs: Vec<String> = map
+        .iter()
+        .filter(|&(_, &(u, g))| u != 0 || g != 0)
+        .map(|(k, _)| k.clone())
+        .collect();
+    for dir in owned_dirs {
+        let dir_path = target_dir.join(&dir);
+        if !fs::symlink_metadata(&dir_path).is_ok_and(|m| m.file_type().is_dir()) {
+            continue;
+        }
+        let Ok(children) = fs::read_dir(&dir_path) else {
+            continue;
+        };
+        for child in children.flatten() {
+            let rel = format!("{}/{}", dir, child.file_name().to_string_lossy());
+            map.entry(rel).or_insert((0, 0));
+        }
+    }
+
+    if map.is_empty() {
+        if meta_path.exists() {
+            fs::remove_file(&meta_path)
+                .with_context(|| format!("removing {}", meta_path.display()))?;
+        }
+        return Ok(());
+    }
+    let json: std::collections::BTreeMap<&String, [u32; 2]> =
+        map.iter().map(|(k, &(u, g))| (k, [u, g])).collect();
+    fs::write(&meta_path, serde_json::to_vec(&json)?)
+        .with_context(|| format!("writing {}", meta_path.display()))
+}
+
 fn unpack_layer_impl(layer_archive_path: &Path, target_dir: &Path, strict: bool) -> Result<()> {
     fs::create_dir_all(target_dir)
         .with_context(|| format!("Failed to create target rootfs directory: {:?}", target_dir))?;
@@ -423,6 +521,7 @@ fn unpack_layer_impl(layer_archive_path: &Path, target_dir: &Path, strict: bool)
     };
 
     let mut archive = Archive::new(&mut reader);
+    let mut ownership = load_chown_meta(target_dir);
     // Don't unpack entries that match whiteout markers directly as regular files
     let mut pending_whiteouts: Vec<PathBuf> = Vec::new();
     let canon_target = target_dir.canonicalize()?;
@@ -464,6 +563,8 @@ fn unpack_layer_impl(layer_archive_path: &Path, target_dir: &Path, strict: bool)
         }
 
         if file_name == ".wh..wh..opq" {
+            let dir = normalize_meta_path(entry_path.parent().unwrap_or(Path::new("")));
+            remove_meta_subtree(&mut ownership, &dir, false);
             // Opaque whiteout: clear previous content in this directory
             if let Some(parent) = entry_path.parent() {
                 let dest_parent = target_dir.join(parent);
@@ -500,6 +601,13 @@ fn unpack_layer_impl(layer_archive_path: &Path, target_dir: &Path, strict: bool)
                 ));
             }
             // Explicit whiteout: remove corresponding file/folder in parent
+            let wh_target = normalize_meta_path(
+                &entry_path
+                    .parent()
+                    .unwrap_or(Path::new(""))
+                    .join(stripped_wh),
+            );
+            remove_meta_subtree(&mut ownership, &wh_target, true);
             if let Some(parent) = entry_path.parent() {
                 let to_remove = target_dir.join(parent).join(stripped_wh);
                 let dest_parent = target_dir.join(parent);
@@ -656,6 +764,38 @@ fn unpack_layer_impl(layer_archive_path: &Path, target_dir: &Path, strict: bool)
             }
         }
 
+        if !is_root {
+            let hdr = entry.header();
+            let blank = |f: &[u8; 8]| f.iter().all(|&b| b == 0 || b == b' ');
+            // Writers that leave the numeric fields blank mean root ownership.
+            let uid = if blank(&hdr.as_old().uid) {
+                Ok(0)
+            } else {
+                hdr.uid()
+            };
+            let gid = if blank(&hdr.as_old().gid) {
+                Ok(0)
+            } else {
+                hdr.gid()
+            };
+            let ids = match (uid, gid) {
+                (Ok(uid), Ok(gid)) => u32::try_from(uid)
+                    .and_then(|u| u32::try_from(gid).map(|g| (u, g)))
+                    .map_err(anyhow::Error::from),
+                (Err(e), _) | (_, Err(e)) => Err(anyhow::Error::from(e)),
+            };
+            match ids {
+                Ok((uid, gid)) => {
+                    record_ownership(&mut ownership, normalize_meta_path(&entry_path), uid, gid)
+                }
+                Err(e) if strict => {
+                    return Err(e)
+                        .with_context(|| format!("reading ownership of {:?}", entry_path));
+                }
+                Err(_) => {}
+            }
+        }
+
         // Restore original permissions from tar header (including sticky bit and world-write permissions)
         #[cfg(unix)]
         if dest.exists()
@@ -702,6 +842,12 @@ fn unpack_layer_impl(layer_archive_path: &Path, target_dir: &Path, strict: bool)
             if strict {
                 result.with_context(|| format!("removing whiteout {}", wh.display()))?;
             }
+        }
+    }
+
+    if let Err(e) = save_chown_meta(target_dir, &mut ownership) {
+        if strict {
+            return Err(e);
         }
     }
 
@@ -863,6 +1009,72 @@ mod tests {
     use flate2::Compression;
     use flate2::write::GzEncoder;
     use tempfile::tempdir;
+
+    fn append_dir(b: &mut tar::Builder<File>, path: &str, mode: u32, uid: u64, gid: u64) {
+        let mut h = tar::Header::new_gnu();
+        h.set_entry_type(tar::EntryType::Directory);
+        h.set_size(0);
+        h.set_mode(mode);
+        h.set_uid(uid);
+        h.set_gid(gid);
+        h.set_cksum();
+        b.append_data(&mut h, path, std::io::empty()).unwrap();
+    }
+
+    fn append_file(b: &mut tar::Builder<File>, path: &str, uid: u64, gid: u64) {
+        let mut h = tar::Header::new_gnu();
+        h.set_size(1);
+        h.set_mode(0o644);
+        h.set_uid(uid);
+        h.set_gid(gid);
+        h.set_cksum();
+        b.append_data(&mut h, path, &b"x"[..]).unwrap();
+    }
+
+    fn read_chown_meta(image: &Path) -> std::collections::BTreeMap<String, [u32; 2]> {
+        serde_json::from_slice(&fs::read(image.join("chown_meta.json")).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn layer_unpack_records_ownership_and_applies_whiteouts() {
+        let temp = tempdir().unwrap();
+        let image = temp.path().join("image");
+        let rootfs = image.join("rootfs");
+
+        let layer1 = temp.path().join("l1.tar");
+        let mut b = tar::Builder::new(File::create(&layer1).unwrap());
+        append_dir(&mut b, "var/db/postgres/", 0o750, 1000, 1000);
+        append_dir(&mut b, "var/db/postgres/compute/", 0o755, 1000, 1000);
+        append_file(&mut b, "var/db/postgres/rootfile", 0, 0);
+        append_file(&mut b, "var/db/postgres/compute/data", 1000, 1000);
+        append_file(&mut b, "toplevel", 0, 0);
+        b.finish().unwrap();
+        unpack_layer(&layer1, &rootfs).unwrap();
+
+        let meta = read_chown_meta(&image);
+        assert_eq!(meta["var/db/postgres"], [1000, 1000]);
+        assert_eq!(meta["var/db/postgres/compute"], [1000, 1000]);
+        assert_eq!(meta["var/db/postgres/rootfile"], [0, 0]);
+        assert!(!meta.contains_key("toplevel"));
+
+        let layer2 = temp.path().join("l2.tar");
+        let mut b = tar::Builder::new(File::create(&layer2).unwrap());
+        append_file(&mut b, "var/db/postgres/.wh.compute", 0, 0);
+        append_file(&mut b, "var/db/postgres/rootfile", 1000, 1000);
+        append_file(&mut b, "var/db/postgres/other", 0, 0);
+        b.finish().unwrap();
+        unpack_layer(&layer2, &rootfs).unwrap();
+
+        let meta = read_chown_meta(&image);
+        assert_eq!(meta["var/db/postgres"], [1000, 1000]);
+        assert!(
+            !meta
+                .keys()
+                .any(|k| k.starts_with("var/db/postgres/compute"))
+        );
+        assert_eq!(meta["var/db/postgres/rootfile"], [1000, 1000]);
+        assert_eq!(meta["var/db/postgres/other"], [0, 0]);
+    }
 
     #[test]
     fn strict_layers_accept_directory_entries_for_the_image_root() {

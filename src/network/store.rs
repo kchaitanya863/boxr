@@ -1201,16 +1201,75 @@ impl NetworkStore {
 
             Self::validate_static_ips(net, requested_static_ips, container_id, container_name)?;
 
+            // One endpoint per container name: adopt a placeholder or a previous
+            // incarnation keyed differently and drop any further duplicates.
+            let mut adopted = None;
+            if !container_name.is_empty() {
+                let stale_keys: Vec<String> = net
+                    .containers
+                    .iter()
+                    .filter(|(k, ep)| {
+                        k.as_str() != container_id && ep.container_name == container_name
+                    })
+                    .map(|(k, _)| k.clone())
+                    .collect();
+                for k in stale_keys {
+                    if let Some(old) = net.containers.remove(&k) {
+                        match &mut adopted {
+                            None => adopted = Some(old),
+                            Some(keep) => {
+                                for a in old.aliases {
+                                    if !keep.aliases.contains(&a) {
+                                        keep.aliases.push(a);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(mut old) = adopted {
+                if let Some(ep) = net.containers.get_mut(container_id) {
+                    for a in old.aliases {
+                        if !ep.aliases.contains(&a) {
+                            ep.aliases.push(a);
+                        }
+                    }
+                } else {
+                    old.container_id = container_id.to_string();
+                    net.containers.insert(container_id.to_string(), old);
+                }
+            }
+
             if let Some(ep) = net.containers.get_mut(container_id) {
                 for sip in requested_static_ips {
-                    if sip.contains(':') {
-                        ep.ipv6_address = sip.clone();
-                    } else if !sip.is_empty() {
-                        ep.ipv4_address = sip.clone();
+                    let sip = sip.trim();
+                    if sip.is_empty() {
+                        continue;
+                    }
+                    let is_v6 = sip.contains(':');
+                    if is_v6 {
+                        ep.ipv6_address = sip.to_string();
+                    } else {
+                        ep.ipv4_address = sip.to_string();
+                    }
+                    if let Some(slot) = ep
+                        .ips
+                        .iter_mut()
+                        .find(|(ip, _, _)| ip.contains(':') == is_v6)
+                    {
+                        slot.0 = sip.to_string();
+                    } else {
+                        let prefix = if is_v6 { "64" } else { "24" };
+                        ep.ips
+                            .push((sip.to_string(), prefix.to_string(), net.gateway.clone()));
                     }
                 }
                 if let Some(mac_str) = mac_override.filter(|s| !s.is_empty()) {
                     ep.mac_address = mac_str.to_string();
+                }
+                if let Some(ifn) = ifname_override.filter(|s| !s.trim().is_empty()) {
+                    ep.interface_name = ifn.to_string();
                 }
                 for a in aliases {
                     for part in a.split(',').map(str::trim).filter(|s| !s.is_empty()) {
@@ -1425,22 +1484,25 @@ impl NetworkStore {
                 .find(|n| n.name == network_name || n.id.starts_with(network_name))
                 .ok_or_else(|| anyhow!("Network '{}' not found", network_name))?;
 
-            if net.containers.remove(container_id).is_none() {
-                // Also check by container_name
-                let found_key = net
-                    .containers
-                    .iter()
-                    .find(|(_, ep)| ep.container_name == container_id)
-                    .map(|(k, _)| k.clone());
-                if let Some(k) = found_key {
-                    net.containers.remove(&k);
-                } else {
-                    return Err(anyhow!(
-                        "container {} is not connected to the network {}",
-                        container_id,
-                        network_name
-                    ));
-                }
+            let keys: Vec<String> = net
+                .containers
+                .iter()
+                .filter(|(k, ep)| {
+                    k.as_str() == container_id
+                        || ep.container_id == container_id
+                        || ep.container_name == container_id
+                })
+                .map(|(k, _)| k.clone())
+                .collect();
+            if keys.is_empty() {
+                return Err(anyhow!(
+                    "container {} is not connected to the network {}",
+                    container_id,
+                    network_name
+                ));
+            }
+            for k in keys {
+                net.containers.remove(&k);
             }
             self.save_unlocked(&data)?;
             Ok(())
@@ -1502,7 +1564,12 @@ impl NetworkStore {
                 .iter()
                 .find(|n| n.name == network_name || n.id.starts_with(network_name))
             {
+                let mut claimed: std::collections::HashSet<String> =
+                    std::collections::HashSet::new();
                 for (cid, ep) in &net.containers {
+                    if claimed.contains(&ep.container_name) {
+                        continue;
+                    }
                     let short_id = if cid.len() >= 12 { &cid[..12] } else { cid };
                     let mut names = vec![ep.container_name.clone()];
                     if ep.container_name != *cid && ep.container_name != short_id {
@@ -1514,6 +1581,8 @@ impl NetworkStore {
                             names.push(a.clone());
                         }
                     }
+                    names.retain(|n| !claimed.contains(n) || *n == ep.container_name);
+                    claimed.extend(names.iter().cloned());
                     let joined = names.join(" ");
                     if !ep.ipv4_address.is_empty() {
                         lines.push(format!("{}\t{}", ep.ipv4_address, joined));

@@ -1218,6 +1218,10 @@ fn tee_journald_capture_stream<R: std::io::Read>(
 fn flush_deferred_bundle_rmdir(bundle_path: &Path) {
     if bundle_path.join("deferred-bundle-rm").exists() {
         let _ = fs::remove_dir_all(bundle_path);
+        // Files owned by subordinate uids can only be removed from inside the user namespace.
+        if bundle_path.exists() {
+            let _ = remove_cri_bundle(bundle_path);
+        }
     }
 }
 

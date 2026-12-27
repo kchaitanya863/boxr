@@ -274,3 +274,154 @@ fn test_static_ip_validation_rejects_outside_gateway_and_in_use() {
             .is_ok()
     );
 }
+
+#[test]
+fn test_issue_616_connect_adopts_placeholder_and_recreate_keeps_single_endpoint() {
+    let dir = tempdir().unwrap();
+    let store = NetworkStore::with_home(dir.path().to_path_buf());
+    store.create("p_default", None, None).unwrap();
+
+    let placeholder = store
+        .connect_container_with_details("p_default", "b", "b", None, None, None, vec!["b".into()])
+        .unwrap();
+    let adopted = store
+        .connect_container_with_details(
+            "p_default",
+            "id-old",
+            "b",
+            None,
+            None,
+            None,
+            vec!["svc-b".into()],
+        )
+        .unwrap();
+    let net = store.find("p_default").unwrap();
+    assert_eq!(net.containers.len(), 1);
+    assert_eq!(adopted.ipv4_address, placeholder.ipv4_address);
+    assert_eq!(adopted.container_id, "id-old");
+    assert!(adopted.aliases.contains(&"b".to_string()));
+    assert!(adopted.aliases.contains(&"svc-b".to_string()));
+
+    // Recreate: new placeholder by name, then new id.
+    store
+        .connect_container_with_details("p_default", "b", "b", None, None, None, vec![])
+        .unwrap();
+    let new_ep = store
+        .connect_container_with_details("p_default", "id-new", "b", None, None, None, vec![])
+        .unwrap();
+    let net = store.find("p_default").unwrap();
+    assert_eq!(net.containers.len(), 1);
+    assert!(net.containers.contains_key("id-new"));
+    assert_eq!(new_ep.container_id, "id-new");
+}
+
+#[test]
+fn test_issue_616_adoption_applies_static_ip_consistently() {
+    let dir = tempdir().unwrap();
+    let store = NetworkStore::with_home(dir.path().to_path_buf());
+    store
+        .create("s_net", Some("172.40.0.0/24"), Some("172.40.0.1"))
+        .unwrap();
+    store
+        .connect_container_with_details("s_net", "b", "b", None, None, None, vec![])
+        .unwrap();
+    let ep = store
+        .connect_container_with_details(
+            "s_net",
+            "id1",
+            "b",
+            Some("172.40.0.77"),
+            None,
+            None,
+            vec![],
+        )
+        .unwrap();
+    assert_eq!(ep.ipv4_address, "172.40.0.77");
+    assert!(ep.ips.iter().any(|(ip, _, _)| ip == "172.40.0.77"));
+    assert_eq!(
+        ep.ips.iter().filter(|(ip, _, _)| !ip.contains(':')).count(),
+        1
+    );
+}
+
+#[test]
+fn test_issue_616_disconnect_removes_all_duplicates_and_hosts_has_one_ip() {
+    let dir = tempdir().unwrap();
+    let store = NetworkStore::with_home(dir.path().to_path_buf());
+    store.create("d_net", None, None).unwrap();
+    let a = store.connect_container("d_net", "id-a", "a").unwrap();
+
+    // Seed duplicates for name "b" directly, as older versions left behind.
+    let raw = fs::read_to_string(&store.index_file).unwrap();
+    let mut data: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    for n in data["networks"].as_array_mut().unwrap() {
+        if n["name"] != "d_net" {
+            continue;
+        }
+        for (key, ip) in [
+            ("b", "10.0.0.5"),
+            ("id-b-old", "10.0.0.6"),
+            ("id-b-new", "10.0.0.7"),
+        ] {
+            n["containers"][key] = serde_json::json!({
+                "container_id": key,
+                "container_name": "b",
+                "ipv4_address": ip,
+                "mac_address": "",
+                "ipv6_address": "",
+                "ips": [],
+                "interface_name": "eth0",
+                "aliases": ["b"],
+            });
+        }
+    }
+    fs::write(&store.index_file, serde_json::to_string(&data).unwrap()).unwrap();
+
+    let bundle = dir.path().join("bundle");
+    fs::create_dir_all(&bundle).unwrap();
+    let content = assemble_bridge_hosts_content(&store, "d_net", "id-a", &bundle).unwrap();
+    let b_lines = content
+        .lines()
+        .filter(|l| l.split_whitespace().skip(1).any(|n| n == "b"))
+        .count();
+    assert_eq!(b_lines, 1, "{content}");
+    assert!(content.contains(&a.ipv4_address));
+
+    store.disconnect_container("d_net", "b").unwrap();
+    let net = store.find("d_net").unwrap();
+    assert_eq!(net.containers.len(), 1);
+    assert!(store.disconnect_container("d_net", "b").is_err());
+}
+
+#[test]
+fn test_issue_616_live_endpoint_overrides_stale_add_host_snapshot() {
+    let dir = tempdir().unwrap();
+    let store = NetworkStore::with_home(dir.path().to_path_buf());
+    store.create("h_net", None, None).unwrap();
+    store.connect_container("h_net", "id-a", "a").unwrap();
+    let b = store.connect_container("h_net", "id-b-new", "b").unwrap();
+
+    let bundle = dir.path().join("bundle");
+    fs::create_dir_all(&bundle).unwrap();
+    fs::write(
+        bundle.join("hosts.json"),
+        serde_json::to_string(&vec![
+            "b:10.77.0.3".to_string(),
+            "b;extra-svc:10.9.9.9".to_string(),
+            "custom.example:10.1.2.3".to_string(),
+        ])
+        .unwrap(),
+    )
+    .unwrap();
+
+    let content = assemble_bridge_hosts_content(&store, "h_net", "id-a", &bundle).unwrap();
+    let b_lines: Vec<&str> = content
+        .lines()
+        .filter(|l| l.split_whitespace().skip(1).any(|n| n == "b"))
+        .collect();
+    assert_eq!(b_lines.len(), 1, "{content}");
+    assert!(b_lines[0].starts_with(&b.ipv4_address), "{content}");
+    assert!(!content.contains("10.77.0.3"), "{content}");
+    assert!(content.contains("10.1.2.3\tcustom.example"), "{content}");
+    assert!(content.contains("10.9.9.9\textra-svc"), "{content}");
+}

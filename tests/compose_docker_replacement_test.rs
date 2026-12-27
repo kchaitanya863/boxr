@@ -199,3 +199,34 @@ fn test_compose_fixture_matches_docker_compose_config_when_available() {
         "boxr and docker compose should agree on interpolated web port/name"
     );
 }
+
+/// Regression: `compose build SERVICE...` accepts several service names (issue 621).
+#[test]
+fn test_compose_build_cli_accepts_multiple_services() {
+    for argv in [
+        vec![
+            "boxr", "compose", "-p", "neon", "build", "compute1", "gateway",
+        ],
+        vec![
+            "boxr",
+            "compose",
+            "build",
+            "compute1",
+            "gateway",
+            "--no-cache",
+        ],
+    ] {
+        let no_cache = argv.contains(&"--no-cache");
+        let cli = Cli::try_parse_from(argv).unwrap();
+        match cli.command {
+            Commands::Compose(ComposeArgs {
+                command: ComposeSubcommand::Build(b),
+                ..
+            }) => {
+                assert_eq!(b.services, vec!["compute1".to_string(), "gateway".into()]);
+                assert_eq!(b.no_cache, no_cache);
+            }
+            _ => panic!("expected compose build"),
+        }
+    }
+}
