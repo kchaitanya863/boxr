@@ -577,6 +577,8 @@ fn handle_inspect_image(ctx: &ApiContext, name: &str) -> Response {
         "Entrypoint": cfg.entrypoint.unwrap_or_default(),
         "WorkingDir": cfg.working_dir.unwrap_or_default(),
         "User": cfg.user.unwrap_or_default(),
+        "StopSignal": cfg.stop_signal.unwrap_or_default(),
+        "OnBuild": cfg.on_build.unwrap_or_default(),
         "Labels": labels
     });
     if let Some(exp_port) = labels.get("io.boxr.commit.expose") {

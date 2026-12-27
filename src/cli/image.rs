@@ -778,6 +778,12 @@ pub struct ComposeRmArgs {
 #[derive(Args, Debug)]
 #[command(help_template = crate::cli::PODMAN_LEAF_HELP)]
 pub struct ComposeCpArgs {
+    #[arg(long = "index")]
+    pub index: Option<usize>,
+    #[arg(short = 'a', long = "archive")]
+    pub archive: bool,
+    #[arg(short = 'L', long = "follow-link")]
+    pub follow_link: bool,
     pub src: String,
     pub dest: String,
 }

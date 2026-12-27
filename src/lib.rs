@@ -4876,6 +4876,57 @@ fn expand_single_env_spec(env_spec: &str, out: &mut Vec<String>) {
     }
 }
 
+/// Parse one env-file line into a KEY=value spec. Handles the common
+/// .env forms shared with Docker Compose and shell tooling: an optional
+/// `export` prefix, whitespace around the key and `=`, and matching
+/// single or double quotes around the value. Returns None for blank
+/// lines and comments. A bare KEY (no `=`) is returned as-is so the
+/// caller resolves it from the host environment.
+fn parse_env_file_line(line: &str) -> Option<String> {
+    let mut trimmed = line.trim();
+    if trimmed.is_empty() || trimmed.starts_with('#') {
+        return None;
+    }
+    if let Some(rest) = trimmed.strip_prefix("export ") {
+        trimmed = rest.trim_start();
+    } else if let Some(rest) = trimmed.strip_prefix("export\t") {
+        trimmed = rest.trim_start();
+    }
+    let Some((key, raw_value)) = trimmed.split_once('=') else {
+        return Some(trimmed.to_string());
+    };
+    let key = key.trim();
+    if key.is_empty() {
+        return None;
+    }
+    let mut value = raw_value.trim().to_string();
+    if value.len() >= 2 && value.starts_with('\u{27}') && value.ends_with('\u{27}') {
+        value = value[1..value.len() - 1].to_string();
+    } else if value.len() >= 2 && value.starts_with('"') && value.ends_with('"') {
+        let inner = &value[1..value.len() - 1];
+        let mut out = String::with_capacity(inner.len());
+        let mut chars = inner.chars();
+        while let Some(c) = chars.next() {
+            if c == '\u{5c}' {
+                match chars.next() {
+                    Some('n') => out.push('\n'),
+                    Some('t') => out.push('\t'),
+                    Some('r') => out.push('\r'),
+                    Some(other) => out.push(other),
+                    None => out.push('\u{5c}'),
+                }
+            } else {
+                out.push(c);
+            }
+        }
+        value = out;
+    } else if let Some(idx) = value.find(" #") {
+        value.truncate(idx);
+        value = value.trim_end().to_string();
+    }
+    Some(format!("{}={}", key, value))
+}
+
 fn resolve_container_env_overrides(
     env_file: &Option<String>,
     cli_env: &[String],
@@ -4917,11 +4968,9 @@ fn resolve_container_env_overrides(
             let content = fs::read_to_string(env_file_path)
                 .map_err(|e| anyhow!("open {}: {}", env_file_path, e))?;
             for line in content.lines() {
-                let trimmed = line.trim();
-                if trimmed.is_empty() || trimmed.starts_with('#') {
-                    continue;
+                if let Some(spec) = parse_env_file_line(line) {
+                    expand_single_env_spec(&spec, &mut normalized_env);
                 }
-                expand_single_env_spec(trimmed, &mut normalized_env);
             }
         }
     }
@@ -9189,9 +9238,23 @@ pub fn exec_container(args: &ExecArgs) -> Result<i32> {
     };
     let exec_user = resolve_exec_user_spec(&bundle_path, args.user.as_deref());
     let preserve_fds = args.resolved_preserve_fds();
-    let cont_priv = load_container_labels_from_bundle(&rec.bundle_path)
+    let bundle_labels = load_container_labels_from_bundle(&rec.bundle_path);
+    let cont_priv = bundle_labels
         .get("boxr.privileged")
         .is_some_and(|v| v == "true");
+    // Exec sessions run with the container's oom_score_adj, like the
+    // container init process. Apply it to this process before forking
+    // the exec child and restore it afterwards.
+    let exec_oom_adj = bundle_labels
+        .get("boxr.oom_score_adj")
+        .and_then(|v| v.parse::<i32>().ok());
+    let saved_oom_adj = exec_oom_adj.and_then(|adj| {
+        let saved = fs::read_to_string("/proc/self/oom_score_adj")
+            .ok()
+            .and_then(|s| s.trim().parse::<i32>().ok());
+        let _ = fs::write("/proc/self/oom_score_adj", adj.to_string());
+        saved
+    });
     let mod_priv = cli::podman_globals::podman_global_options()
         .modules
         .iter()
@@ -9237,6 +9300,9 @@ pub fn exec_container(args: &ExecArgs) -> Result<i32> {
     );
     unsafe {
         std::env::remove_var("BOXR_EXEC_NONPRIV_DROP_CAP");
+    }
+    if let Some(saved) = saved_oom_adj {
+        let _ = fs::write("/proc/self/oom_score_adj", saved.to_string());
     }
     let code = res?;
     if args.detach && code == 0 {
@@ -10310,6 +10376,21 @@ pub fn inspect_target(args: &cli::InspectArgs) -> Result<()> {
                             .get("boxr.cpu_shares")
                             .and_then(|v| v.parse::<u64>().ok())
                             .unwrap_or(0),
+                        "OomScoreAdj": annotations
+                            .get("boxr.oom_score_adj")
+                            .and_then(|v| v.parse::<i32>().ok())
+                            .unwrap_or(0),
+                        "OomKillDisable": annotations
+                            .get("boxr.oom_kill_disable")
+                            .is_some_and(|v| v == "true"),
+                        "CpuPeriod": annotations
+                            .get("boxr.cpu_period")
+                            .and_then(|v| v.parse::<u64>().ok())
+                            .unwrap_or(0),
+                        "CpuQuota": annotations
+                            .get("boxr.cpu_quota")
+                            .and_then(|v| v.parse::<i64>().ok())
+                            .unwrap_or(0),
                         "CpusetCpus": annotations
                             .get("boxr.cpuset_cpus")
                             .cloned()
@@ -10432,6 +10513,24 @@ pub fn inspect_target(args: &cli::InspectArgs) -> Result<()> {
                     .as_ref()
                     .and_then(|c| c.labels.clone())
                     .unwrap_or_default();
+                let config_user = i
+                    .config
+                    .config
+                    .as_ref()
+                    .and_then(|c| c.user.clone())
+                    .unwrap_or_default();
+                let config_stop_signal = i
+                    .config
+                    .config
+                    .as_ref()
+                    .and_then(|c| c.stop_signal.clone())
+                    .unwrap_or_default();
+                let config_on_build = i
+                    .config
+                    .config
+                    .as_ref()
+                    .and_then(|c| c.on_build.clone())
+                    .unwrap_or_default();
                 let config_exposed_ports = i
                     .config
                     .config
@@ -10502,6 +10601,9 @@ pub fn inspect_target(args: &cli::InspectArgs) -> Result<()> {
                         "Cmd": config_cmd,
                         "Entrypoint": config_entrypoint,
                         "WorkingDir": config_workdir,
+                        "User": config_user,
+                        "StopSignal": config_stop_signal,
+                        "OnBuild": config_on_build,
                         "Labels": config_labels,
                         "ExposedPorts": config_exposed_ports,
                         "Volumes": config_volumes,
@@ -13239,6 +13341,7 @@ fn apply_log_config_annotations(
 
     let mut custom_log_path = None;
     let mut max_file_opt = None;
+    let mut max_size_opt = None;
     let mut log_rotate_opt = None;
     let mut tag_opt = None;
     let mut log_labels = Vec::new();
@@ -13268,6 +13371,7 @@ fn apply_log_config_annotations(
             .strip_prefix("max-size=")
             .or_else(|| trimmed.strip_prefix("max-size:"))
         {
+            max_size_opt = Some(size.trim().to_string());
             if parse_log_size_human(size.trim()).is_none_or(|n| n == 0) {
                 cli::usage_errors::bail_usage!(format!(
                     "invalid value for log option max-size: {}",
@@ -13333,6 +13437,18 @@ fn apply_log_config_annotations(
         );
     }
     let mut cfg_map = serde_json::Map::new();
+    if let Some(ms) = &max_size_opt {
+        cfg_map.insert(
+            "max-size".to_string(),
+            serde_json::Value::String(ms.clone()),
+        );
+        if log_rotate_opt != Some(false) {
+            cfg_map.insert(
+                "log-rotate".to_string(),
+                serde_json::Value::String("true".to_string()),
+            );
+        }
+    }
     if let Some(mf) = &max_file_opt {
         cfg_map.insert(
             "max-file".to_string(),
@@ -15655,9 +15771,35 @@ pub async fn handle_compose(args: ComposeArgs) -> Result<()> {
                 .await?;
         }
         ComposeSubcommand::Down(opts) => {
+            let rmi_images: Vec<String> = match opts.rmi.as_deref() {
+                None => Vec::new(),
+                Some(mode @ ("local" | "all")) => project
+                    .compose
+                    .services
+                    .iter()
+                    .filter(|(_, svc)| mode == "all" || svc.build.is_some())
+                    .map(|(svc_name, svc)| {
+                        svc.image
+                            .clone()
+                            .unwrap_or_else(|| format!("{}_{}:latest", project.name, svc_name))
+                    })
+                    .collect(),
+                Some(other) => {
+                    cli::usage_errors::exit_usage_error(format!(
+                        "invalid --rmi value {:?}: use local or all",
+                        other
+                    ));
+                }
+            };
             project.down(opts.volumes)?;
             if opts.remove_orphans {
                 println!("Removing orphan containers...");
+            }
+            for image in rmi_images {
+                match remove_image(&image, false, false) {
+                    Ok(()) => println!("Removed image {}", image),
+                    Err(e) => eprintln!("Warning: could not remove image {}: {}", image, e),
+                }
             }
         }
         ComposeSubcommand::Ps(ps_args) => {
@@ -15890,13 +16032,36 @@ pub async fn handle_compose(args: ComposeArgs) -> Result<()> {
             }
         }
         ComposeSubcommand::Cp(args) => {
+            let containers = project.ps().unwrap_or_default();
+            let resolve = |arg: &str| -> String {
+                if let Some((svc, path)) = arg.split_once(':') {
+                    if project.compose.services.contains_key(svc) {
+                        let index = args.index.unwrap_or(1);
+                        let mut matches: Vec<&ContainerRecord> = containers
+                            .iter()
+                            .filter(|c| compose_service_for_container(&project, c) == svc)
+                            .collect();
+                        matches.sort_by(|a, b| a.name.cmp(&b.name));
+                        if let Some(c) = matches.get(index.saturating_sub(1)) {
+                            return format!("{}:{}", c.name, path);
+                        }
+                        let svc_cfg = &project.compose.services[svc];
+                        let name = svc_cfg
+                            .container_name
+                            .clone()
+                            .unwrap_or_else(|| format!("{}-{}-{}", project.name, svc, index));
+                        return format!("{}:{}", name, path);
+                    }
+                }
+                arg.to_string()
+            };
             cp_container(&cli::CpArgs {
-                src: args.src,
-                dest: args.dest,
-                archive: false,
+                src: resolve(&args.src),
+                dest: resolve(&args.dest),
+                archive: args.archive,
                 pause: true,
                 overwrite: false,
-                follow_link: false,
+                follow_link: args.follow_link,
                 quiet: false,
             })?;
         }
@@ -35337,5 +35502,47 @@ mod tests {
             &c,
         );
         assert_eq!(line, "db running comp1 127.0.0.1:18099->80/tcp");
+    }
+
+    #[test]
+    fn cycle18_env_file_line_parsing() {
+        assert_eq!(
+            parse_env_file_line("export EXP=expval").as_deref(),
+            Some("EXP=expval")
+        );
+        assert_eq!(
+            parse_env_file_line("SINGLE='sq v'").as_deref(),
+            Some("SINGLE=sq v")
+        );
+        assert_eq!(
+            parse_env_file_line("DOUBLE=\"dq v\"").as_deref(),
+            Some("DOUBLE=dq v")
+        );
+        assert_eq!(
+            parse_env_file_line("SPACED = spacedval").as_deref(),
+            Some("SPACED=spacedval")
+        );
+        assert_eq!(
+            parse_env_file_line("PLAIN=plain # trailing").as_deref(),
+            Some("PLAIN=plain")
+        );
+        assert_eq!(parse_env_file_line("EMPTY=").as_deref(), Some("EMPTY="));
+        assert_eq!(parse_env_file_line("# comment"), None);
+        assert_eq!(parse_env_file_line("   "), None);
+        assert_eq!(parse_env_file_line("BARE_KEY").as_deref(), Some("BARE_KEY"));
+    }
+
+    #[test]
+    fn cycle18_volume_create_rejects_unknown_driver() {
+        let home = tempfile::tempdir().unwrap();
+        let store = VolumeStore::with_home(home.path().to_path_buf());
+        let err = store
+            .create_with_options(Some("c18vol"), "bogusdriver", None, "local", None)
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("unknown driver"),
+            "unexpected error: {err}"
+        );
+        assert!(store.find("c18vol").is_none());
     }
 }
