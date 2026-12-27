@@ -1725,10 +1725,33 @@ impl ComposeProject {
         Ok(())
     }
 
-    pub async fn build(&self, no_cache: bool, quiet: bool) -> Result<()> {
+    /// Resolves which services `build` should act on. Unknown names error before anything
+    /// builds; duplicates collapse; services without a `build` section are skipped.
+    pub fn select_build_services(&self, requested: &[String]) -> Result<Vec<String>> {
+        let mut names: Vec<String> = Vec::new();
+        if requested.is_empty() {
+            names.extend(self.compose.services.keys().cloned());
+            names.sort();
+        } else {
+            for name in requested {
+                if !self.compose.services.contains_key(name) {
+                    return Err(anyhow!("no such service: {}", name));
+                }
+                if !names.contains(name) {
+                    names.push(name.clone());
+                }
+            }
+        }
+        names.retain(|n| self.compose.services[n].build.is_some());
+        Ok(names)
+    }
+
+    pub async fn build(&self, services: &[String], no_cache: bool, quiet: bool) -> Result<()> {
         let root_dir = self.compose_file_path.parent().unwrap_or(Path::new("."));
-        for (svc_name, svc) in &self.compose.services {
-            if let Some(build_cfg) = &svc.build {
+        for svc_name in &self.select_build_services(services)? {
+            let svc = &self.compose.services[svc_name];
+            {
+                let build_cfg = svc.build.as_ref().expect("selected services have build");
                 let ctx_path = root_dir.join(build_cfg.context_path());
                 let dockerfile = ctx_path.join(build_cfg.dockerfile_name());
                 if dockerfile.exists() {
