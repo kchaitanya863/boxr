@@ -746,7 +746,8 @@ pub struct ComposeImagesArgs {
 #[derive(Args, Debug, Default)]
 #[command(help_template = crate::cli::PODMAN_LEAF_HELP)]
 pub struct ComposeBuildArgs {
-    pub service: Option<String>,
+    /// Service names to build (default: all services with a build section)
+    pub services: Vec<String>,
     #[arg(long = "no-cache")]
     pub no_cache: bool,
     #[arg(long = "build-arg")]

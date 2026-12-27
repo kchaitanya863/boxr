@@ -15854,7 +15854,9 @@ pub async fn handle_compose(args: ComposeArgs) -> Result<()> {
             let _ = exec_container(&exec_args)?;
         }
         ComposeSubcommand::Build(opts) => {
-            project.build(opts.no_cache, opts.quiet).await?;
+            project
+                .build(&opts.services, opts.no_cache, opts.quiet)
+                .await?;
         }
         ComposeSubcommand::Stop(opts) => {
             for c in project.ps()? {
@@ -16260,7 +16262,8 @@ pub async fn compose_watch(
                         }
                     }
                     "rebuild" => {
-                        if let Err(e) = project.build(false, false).await {
+                        if let Err(e) = project.build(std::slice::from_ref(svc), false, false).await
+                        {
                             eprintln!("watch: rebuild failed: {}", e);
                         } else if let Err(e) = project
                             .up_with_profiles_and_scale(

@@ -937,3 +937,47 @@ volumes:
         "c8proj_undeclared"
     );
 }
+
+#[test]
+fn test_select_build_services() {
+    let yaml = r#"
+services:
+  web:
+    build: ./web
+  api:
+    build: ./api
+  db:
+    image: postgres:15
+"#;
+    let project = ComposeProject::from_str(yaml, "p").unwrap();
+    let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+
+    assert_eq!(
+        project.select_build_services(&s(&["web", "api"])).unwrap(),
+        s(&["web", "api"])
+    );
+    assert_eq!(
+        project.select_build_services(&s(&["api"])).unwrap(),
+        s(&["api"])
+    );
+    assert_eq!(
+        project.select_build_services(&[]).unwrap(),
+        s(&["api", "web"])
+    );
+    assert_eq!(
+        project
+            .select_build_services(&s(&["web", "web", "api", "web"]))
+            .unwrap(),
+        s(&["web", "api"])
+    );
+    assert!(
+        project
+            .select_build_services(&s(&["db"]))
+            .unwrap()
+            .is_empty()
+    );
+    let err = project
+        .select_build_services(&s(&["web", "nope"]))
+        .unwrap_err();
+    assert_eq!(err.to_string(), "no such service: nope");
+}
