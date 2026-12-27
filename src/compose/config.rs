@@ -215,7 +215,11 @@ where
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct ComposeVolumeConfig {
+    pub name: Option<String>,
     pub driver: Option<String>,
+    pub driver_opts: Option<HashMap<String, serde_yaml::Value>>,
+    pub external: Option<bool>,
+    pub labels: Option<LabelsConfig>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -234,6 +238,8 @@ pub struct ComposeIpamConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct ComposeNetworkConfig {
+    pub name: Option<String>,
+    pub external: Option<bool>,
     pub driver: Option<String>,
     pub driver_opts: Option<HashMap<String, serde_yaml::Value>>,
     pub ipam: Option<ComposeIpamConfig>,
@@ -638,6 +644,32 @@ mod tests {
             command.to_vec().unwrap(),
             ["printf", "%s", "hello world", "two words", "escaped value"]
         );
+    }
+
+    #[test]
+    fn top_level_network_and_volume_name_parse() {
+        let yaml = r#"
+services:
+  app:
+    image: alpine:latest
+networks:
+  front:
+    name: c8frontnet2
+  plain:
+volumes:
+  data:
+    name: c8datanamed2
+    external: true
+  plain:
+"#;
+        let compose: ComposeFile = serde_yaml::from_str(yaml).unwrap();
+        let net = compose.networks["front"].as_ref().unwrap();
+        assert_eq!(net.name.as_deref(), Some("c8frontnet2"));
+        let vol = compose.volumes["data"].as_ref().unwrap();
+        assert_eq!(vol.name.as_deref(), Some("c8datanamed2"));
+        assert_eq!(vol.external, Some(true));
+        assert!(compose.networks["plain"].is_none());
+        assert!(compose.volumes["plain"].is_none());
     }
 
     #[test]

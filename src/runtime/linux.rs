@@ -661,6 +661,28 @@ fn ensure_etc_mtab_symlink(rootfs: &Path) {
     }
 }
 
+/// Build tmpfs mount data (size, mode, inode and id limits) from OCI spec
+/// mount options such as `size=1m` given via `--tmpfs /data:size=1m`.
+/// Flag-style options (rw, nosuid, noexec, ...) are handled as mount flags
+/// by the caller and are not repeated here.
+fn tmpfs_mount_data_from_spec_options(opts: &[String]) -> Option<String> {
+    let data: Vec<&str> = opts
+        .iter()
+        .map(|o| o.trim())
+        .filter(|o| {
+            matches!(
+                o.split_once('=').map(|(k, _)| k),
+                Some("size" | "mode" | "nr_inodes" | "nr_blocks" | "uid" | "gid" | "huge" | "mpol")
+            )
+        })
+        .collect();
+    if data.is_empty() {
+        None
+    } else {
+        Some(data.join(","))
+    }
+}
+
 fn prepare_bind_mount_target(
     rootfs: &Path,
     destination: &str,
@@ -7512,12 +7534,13 @@ fn run_container_child(
             if has_ro {
                 tmpfs_flags |= MsFlags::MS_RDONLY;
             }
+            let tmpfs_data = tmpfs_mount_data_from_spec_options(opts);
             let _ = mount(
                 Some("tmpfs"),
                 &target,
                 Some("tmpfs"),
                 tmpfs_flags,
-                None::<&str>,
+                tmpfs_data.as_deref(),
             );
             for (name, bytes) in copyup_files {
                 let _ = fs::write(target.join(name), bytes);
@@ -7734,7 +7757,12 @@ fn run_container_child(
                 for entry in add_hosts {
                     if let Some((host, ip)) = entry.split_once(':') {
                         let names = host.trim().replace(';', " ");
-                        hosts_content.push_str(&format!("{}\t{}\n", ip.trim(), names));
+                        let resolved = if ip.trim().eq_ignore_ascii_case("host-gateway") {
+                            "169.254.1.2"
+                        } else {
+                            ip.trim()
+                        };
+                        hosts_content.push_str(&format!("{}\t{}\n", resolved, names));
                     }
                 }
             }
@@ -8606,5 +8634,36 @@ mod remount_flag_tests {
         assert!(flags.contains(MsFlags::MS_NOATIME));
         assert!(flags.contains(MsFlags::MS_NODIRATIME));
         assert!(!flags.contains(MsFlags::MS_RELATIME));
+    }
+}
+
+#[cfg(test)]
+mod cycle8_tmpfs_tests {
+    use super::tmpfs_mount_data_from_spec_options;
+
+    fn opts(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn tmpfs_spec_options_keep_size_and_mode() {
+        assert_eq!(
+            tmpfs_mount_data_from_spec_options(&opts(&["rw", "nosuid", "nodev", "size=1m"])),
+            Some("size=1m".to_string())
+        );
+        assert_eq!(
+            tmpfs_mount_data_from_spec_options(&opts(&[
+                "size=1048576",
+                "mode=1777",
+                "nr_inodes=1024",
+                "noexec"
+            ])),
+            Some("size=1048576,mode=1777,nr_inodes=1024".to_string())
+        );
+        assert_eq!(
+            tmpfs_mount_data_from_spec_options(&opts(&["rw", "nosuid"])),
+            None
+        );
+        assert_eq!(tmpfs_mount_data_from_spec_options(&[]), None);
     }
 }

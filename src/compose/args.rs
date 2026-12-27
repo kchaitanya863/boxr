@@ -249,7 +249,7 @@ impl ComposeProject {
             for v in vols {
                 if let Some((src, dest)) = v.split_once(':') {
                     if !src.starts_with('/') && !src.starts_with('.') && !src.starts_with('~') {
-                        vol_vec.push(format!("{}_{}:{}", self.name, src, dest));
+                        vol_vec.push(format!("{}:{}", self.scoped_volume_name(src), dest));
                     } else {
                         vol_vec.push(v.clone());
                     }
@@ -285,19 +285,19 @@ impl ComposeProject {
         let svc_net = if let Some(ref nm) = svc.network_mode {
             nm.clone()
         } else if let Some(first) = net_names.first() {
-            format!("{}_{}", self.name, first)
+            self.scoped_network_name(first)
         } else {
-            format!("{}_default", self.name)
+            self.scoped_network_name("default")
         };
 
         let mut attached_nets = Vec::new();
         if svc.network_mode.is_none() {
             attached_nets.push(svc_net.clone());
             for net_name in &net_names {
-                attached_nets.push(format!("{}_{}", self.name, net_name));
+                attached_nets.push(self.scoped_network_name(net_name));
             }
             if net_names.is_empty() {
-                let default_net = format!("{}_default", self.name);
+                let default_net = self.scoped_network_name("default");
                 if !attached_nets.contains(&default_net) {
                     attached_nets.push(default_net);
                 }
