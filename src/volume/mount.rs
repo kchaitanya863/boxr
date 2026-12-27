@@ -279,6 +279,7 @@ pub fn parse_mount_flag(
     let mut notmpcopyup = false;
     let mut propagation: Option<String> = None;
     let mut volume_opts: HashMap<String, String> = HashMap::new();
+    let mut volume_labels: HashMap<String, String> = HashMap::new();
     let mut devpts_opts: Vec<String> = Vec::new();
     let mut tmpfs_size: Option<String> = None;
     let mut tmpfs_mode: Option<String> = None;
@@ -335,6 +336,13 @@ pub fn parse_mount_flag(
                         ));
                     }
                     propagation = Some(pv.to_string());
+                }
+                "volume-label" => {
+                    if let Some((lk, lv)) = v.trim().split_once('=') {
+                        volume_labels.insert(lk.trim().to_string(), lv.trim().to_string());
+                    } else if !v.trim().is_empty() {
+                        volume_labels.insert(v.trim().to_string(), String::new());
+                    }
                 }
                 "volume-opt" => {
                     if let Some((ok, ov)) = v.trim().split_once('=') {
@@ -467,16 +475,17 @@ pub fn parse_mount_flag(
             if target.is_empty() {
                 crate::cli::usage_errors::bail_usage!("must set volume destination");
             }
+            let labels = (!volume_labels.is_empty()).then_some(volume_labels);
             let vol = if source.is_empty() {
                 let opts = (!volume_opts.is_empty()).then_some(volume_opts);
-                vol_store.create_with_options(None, "local", None, "local", opts)?
+                vol_store.create_with_options(None, "local", labels, "local", opts)?
             } else if let Some(vol) = vol_store.find(&source) {
                 vol
             } else if nocreate {
                 crate::cli::usage_errors::bail_usage!(format!("volume {} does not exist", source));
             } else {
                 let opts = (!volume_opts.is_empty()).then_some(volume_opts);
-                vol_store.create_with_options(Some(&source), "local", None, "local", opts)?
+                vol_store.create_with_options(Some(&source), "local", labels, "local", opts)?
             };
             let tmpfs_mount_data = tmpfs_mount_data_from_volume_options(&vol.options);
             let mut final_src = PathBuf::from(&vol.mountpoint);
