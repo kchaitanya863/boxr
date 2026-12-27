@@ -629,6 +629,25 @@ fn test_service_config_hash_changes_with_environment() {
 }
 
 #[test]
+fn yaml_anchor_merge_keys_resolve_into_services() {
+    let yaml = r#"
+x-common: &common
+  image: alpine:latest
+  environment:
+    SHARED: anchor-value
+services:
+  app:
+    <<: *common
+    command: sleep 20
+"#;
+    let project = ComposeProject::from_str(yaml, "anchortest").unwrap();
+    let app = &project.compose.services["app"];
+    assert_eq!(app.image.as_deref(), Some("alpine:latest"));
+    let env = app.environment.as_ref().unwrap().to_vec();
+    assert!(env.contains(&"SHARED=anchor-value".to_string()), "{env:?}");
+}
+
+#[test]
 fn test_compose_include_loads_services_and_including_wins() {
     let dir = tempdir().unwrap();
     fs::write(

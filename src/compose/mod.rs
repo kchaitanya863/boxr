@@ -187,6 +187,10 @@ fn load_compose_doc_with_includes(
         .with_context(|| format!("Failed to read compose file at {:?}", path))?;
     let mut doc: serde_yaml::Value = serde_yaml::from_str(&content)
         .map_err(|e| anyhow!("Failed to parse YAML compose file: {}", e))?;
+    // Resolve YAML anchors and merge keys (<<: *common), matching
+    // docker compose, in the including and included files alike.
+    doc.apply_merge()
+        .map_err(|e| anyhow!("Failed to parse YAML compose file: {}", e))?;
     interpolate::interpolate_yaml(&mut doc, env)?;
 
     let includes = match &mut doc {
@@ -609,6 +613,9 @@ fn resolve_service_extends(
         })?;
         let mut other: Value = serde_yaml::from_str(&content)
             .map_err(|e| anyhow!("Failed to parse YAML compose file {:?}: {}", path, e))?;
+        other
+            .apply_merge()
+            .map_err(|e| anyhow!("Failed to parse YAML compose file: {}", e))?;
         interpolate::interpolate_yaml(&mut other, env)?;
         let other_dir = path
             .parent()
@@ -681,7 +688,11 @@ pub struct ComposeProject {
 
 impl ComposeProject {
     pub fn from_str(content: &str, project_name: &str) -> Result<Self> {
+        // Resolve YAML anchors and merge keys (<<: *common) before
+        // deserializing, matching docker compose, then resolve extends.
         let mut doc: serde_yaml::Value = serde_yaml::from_str(content)
+            .map_err(|e| anyhow!("Failed to parse YAML compose file: {}", e))?;
+        doc.apply_merge()
             .map_err(|e| anyhow!("Failed to parse YAML compose file: {}", e))?;
         let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
         let env = interpolate::project_env(&cwd);

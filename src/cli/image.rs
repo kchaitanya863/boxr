@@ -545,6 +545,32 @@ pub enum ComposeSubcommand {
 
 #[derive(Args, Debug, Default)]
 #[command(help_template = crate::cli::PODMAN_LEAF_HELP)]
+pub struct ComposeConfigArgs {
+    /// Print service names, one per line
+    #[arg(long = "services")]
+    pub services: bool,
+    /// Print volume names, one per line
+    #[arg(long = "volumes")]
+    pub volumes: bool,
+    /// Print image names used by services, one per line
+    #[arg(long = "images")]
+    pub images: bool,
+    /// Only validate the configuration, print nothing
+    #[arg(short = 'q', long = "quiet")]
+    pub quiet: bool,
+    /// Output format: yaml (default) or json
+    #[arg(long = "format")]
+    pub format: Option<String>,
+    /// Do not interpolate environment variables
+    #[arg(long = "no-interpolate")]
+    pub no_interpolate: bool,
+    /// Do not normalize the configuration
+    #[arg(long = "no-normalize")]
+    pub no_normalize: bool,
+}
+
+#[derive(Args, Debug, Default)]
+#[command(help_template = crate::cli::PODMAN_LEAF_HELP)]
 pub struct ComposeUpArgs {
     #[arg(short = 'd', long = "detach")]
     pub detach: bool,
@@ -610,17 +636,6 @@ pub struct ComposePsArgs {
     pub services: bool,
     #[arg(long = "status")]
     pub status: Vec<String>,
-}
-
-#[derive(Args, Debug, Default)]
-#[command(help_template = crate::cli::PODMAN_LEAF_HELP)]
-pub struct ComposeConfigArgs {
-    /// Output format: yaml (default) or json
-    #[arg(long = "format")]
-    pub format: Option<String>,
-    /// Only validate the configuration, print nothing
-    #[arg(short = 'q', long = "quiet")]
-    pub quiet: bool,
 }
 
 #[derive(Args, Debug, Default)]

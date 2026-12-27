@@ -791,6 +791,9 @@ pub fn preprocess_argv(argv: Vec<String>) -> Vec<String> {
                             | "--cpus"
                             | "--cpu-period"
                             | "--cpu-quota"
+                            | "--cpu-rt-period"
+                            | "--cpu-rt-runtime"
+                            | "--link-local-ip"
                             | "--cpuset-cpus"
                             | "--cpuset-mems"
                             | "--memory-swap"
@@ -1366,4 +1369,34 @@ pub enum Commands {
 
     /// Remove one or more tags from an image
     Untag(UntagArgs),
+}
+
+#[cfg(test)]
+mod preprocess_tests {
+    use super::preprocess_argv;
+
+    #[test]
+    fn cpu_rt_flags_in_space_form_keep_following_flags() {
+        let argv: Vec<String> = [
+            "boxr",
+            "run",
+            "--rm",
+            "--cpu-rt-period",
+            "1000000",
+            "--cpu-rt-runtime",
+            "500000",
+            "alpine:latest",
+            "echo",
+            "ok",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let out = preprocess_argv(argv);
+        let joined = out.join(" ");
+        assert!(
+            joined.contains("--cpu-rt-period 1000000 --cpu-rt-runtime 500000 alpine:latest"),
+            "{joined}"
+        );
+    }
 }
