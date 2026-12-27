@@ -661,6 +661,28 @@ fn ensure_etc_mtab_symlink(rootfs: &Path) {
     }
 }
 
+/// Build tmpfs mount data (size, mode, inode and id limits) from OCI spec
+/// mount options such as `size=1m` given via `--tmpfs /data:size=1m`.
+/// Flag-style options (rw, nosuid, noexec, ...) are handled as mount flags
+/// by the caller and are not repeated here.
+fn tmpfs_mount_data_from_spec_options(opts: &[String]) -> Option<String> {
+    let data: Vec<&str> = opts
+        .iter()
+        .map(|o| o.trim())
+        .filter(|o| {
+            matches!(
+                o.split_once('=').map(|(k, _)| k),
+                Some("size" | "mode" | "nr_inodes" | "nr_blocks" | "uid" | "gid" | "huge" | "mpol")
+            )
+        })
+        .collect();
+    if data.is_empty() {
+        None
+    } else {
+        Some(data.join(","))
+    }
+}
+
 fn prepare_bind_mount_target(
     rootfs: &Path,
     destination: &str,
@@ -6287,6 +6309,154 @@ fn make_mount_readonly(path: &Path) -> Result<()> {
     })
 }
 
+/// Parse a cpuset list such as `0`, `0,2`, or `0-3,6` into CPU ids.
+pub(crate) fn parse_cpuset_list(raw: &str) -> Vec<usize> {
+    let mut cpus = Vec::new();
+    for part in raw.split(',') {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        if let Some((start, end)) = part.split_once('-') {
+            if let (Ok(start), Ok(end)) =
+                (start.trim().parse::<usize>(), end.trim().parse::<usize>())
+            {
+                if start <= end && end - start < 4096 {
+                    cpus.extend(start..=end);
+                }
+            }
+        } else if let Ok(cpu) = part.parse::<usize>() {
+            cpus.push(cpu);
+        }
+    }
+    cpus.sort_unstable();
+    cpus.dedup();
+    cpus
+}
+
+fn apply_cpuset_affinity(spec: &Spec) {
+    let Some(cpus_raw) = spec
+        .linux
+        .as_ref()
+        .and_then(|l| l.resources.as_ref())
+        .and_then(|r| r.cpu.as_ref())
+        .and_then(|c| c.cpus.as_deref())
+    else {
+        return;
+    };
+    let cpus = parse_cpuset_list(cpus_raw);
+    if cpus.is_empty() {
+        return;
+    }
+    unsafe {
+        let mut set: libc::cpu_set_t = std::mem::zeroed();
+        libc::CPU_ZERO(&mut set);
+        for cpu in &cpus {
+            if *cpu < libc::CPU_SETSIZE as usize {
+                libc::CPU_SET(*cpu, &mut set);
+            }
+        }
+        let _ = libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &set);
+    }
+}
+
+enum InitFork {
+    Parent(i32),
+    Child,
+    Failed,
+}
+
+/// Fork for --init. Forwardable signals are blocked before the fork so
+/// the init parent can dequeue them with sigtimedwait; the child
+/// unblocks them again in the normal pre-exec signal reset.
+fn fork_init_parent() -> InitFork {
+    unsafe {
+        let mut mask: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut mask);
+        for sig in 1..=31 {
+            if sig != libc::SIGKILL && sig != libc::SIGSTOP {
+                libc::sigaddset(&mut mask, sig);
+            }
+        }
+        libc::sigprocmask(libc::SIG_BLOCK, &mask, std::ptr::null_mut());
+        let pid = libc::fork();
+        if pid > 0 {
+            InitFork::Parent(pid)
+        } else if pid == 0 {
+            InitFork::Child
+        } else {
+            InitFork::Failed
+        }
+    }
+}
+
+/// The --init PID 1 loop: forward signals to the workload, reap every
+/// child (including orphaned grandchildren adopted by PID 1), and exit
+/// with the workload status once it finishes.
+fn run_init_parent(child_pid: i32) -> i32 {
+    unsafe {
+        libc::prctl(libc::PR_SET_NAME, b"podman-init\0".as_ptr());
+        libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1);
+    }
+    let mut mask: libc::sigset_t = unsafe { std::mem::zeroed() };
+    unsafe {
+        libc::sigemptyset(&mut mask);
+        for sig in 1..=31 {
+            if sig != libc::SIGKILL && sig != libc::SIGSTOP {
+                libc::sigaddset(&mut mask, sig);
+            }
+        }
+    }
+    let mut workload_status: Option<i32> = None;
+    loop {
+        // Reap everything that has exited.
+        loop {
+            let mut status: libc::c_int = 0;
+            let pid = unsafe { libc::waitpid(-1, &mut status, libc::WNOHANG) };
+            if pid <= 0 {
+                break;
+            }
+            if pid == child_pid {
+                workload_status = Some(if libc::WIFEXITED(status) {
+                    libc::WEXITSTATUS(status)
+                } else if libc::WIFSIGNALED(status) {
+                    128 + libc::WTERMSIG(status)
+                } else {
+                    1
+                });
+            }
+        }
+        if let Some(code) = workload_status {
+            return code;
+        }
+        let timeout = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 100_000_000,
+        };
+        let sig = unsafe { libc::sigtimedwait(&mask, std::ptr::null_mut(), &timeout) };
+        if sig > 0 && sig != libc::SIGCHLD {
+            unsafe {
+                libc::kill(child_pid, sig);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod init_cpuset_tests {
+    use super::parse_cpuset_list;
+
+    #[test]
+    fn cpuset_list_parses_singles_ranges_and_dedupes() {
+        assert_eq!(parse_cpuset_list("0"), vec![0]);
+        assert_eq!(parse_cpuset_list("0,2"), vec![0, 2]);
+        assert_eq!(parse_cpuset_list("0-3,6"), vec![0, 1, 2, 3, 6]);
+        assert_eq!(parse_cpuset_list("2,0-2"), vec![0, 1, 2]);
+        assert!(parse_cpuset_list("").is_empty());
+        assert!(parse_cpuset_list("bogus").is_empty());
+    }
+}
+
 fn run_container_child(
     rootfs: &Path,
     bundle_path: &Path,
@@ -7512,12 +7682,13 @@ fn run_container_child(
             if has_ro {
                 tmpfs_flags |= MsFlags::MS_RDONLY;
             }
+            let tmpfs_data = tmpfs_mount_data_from_spec_options(opts);
             let _ = mount(
                 Some("tmpfs"),
                 &target,
                 Some("tmpfs"),
                 tmpfs_flags,
-                None::<&str>,
+                tmpfs_data.as_deref(),
             );
             for (name, bytes) in copyup_files {
                 let _ = fs::write(target.join(name), bytes);
@@ -7723,7 +7894,22 @@ fn run_container_child(
     let mut hosts_content =
         String::from("127.0.0.1\tlocalhost\n::1\tlocalhost ip6-localhost ip6-loopback\n");
     if let Some(h) = &spec.hostname {
-        hosts_content.push_str(&format!("127.0.0.1\t{}\n", h));
+        match spec
+            .domainname
+            .as_deref()
+            .map(str::trim)
+            .filter(|d| !d.is_empty())
+        {
+            Some(domain) if !h.contains('.') => {
+                hosts_content.push_str(&format!(
+                    "127.0.0.1\t{}.{} {}\n",
+                    h,
+                    domain.trim_start_matches('.'),
+                    h
+                ));
+            }
+            _ => hosts_content.push_str(&format!("127.0.0.1\t{}\n", h)),
+        }
     }
     // Also include any custom hosts from bundle
     let bundle_dir = rootfs.parent().unwrap_or(rootfs);
@@ -7734,7 +7920,12 @@ fn run_container_child(
                 for entry in add_hosts {
                     if let Some((host, ip)) = entry.split_once(':') {
                         let names = host.trim().replace(';', " ");
-                        hosts_content.push_str(&format!("{}\t{}\n", ip.trim(), names));
+                        let resolved = if ip.trim().eq_ignore_ascii_case("host-gateway") {
+                            "169.254.1.2"
+                        } else {
+                            ip.trim()
+                        };
+                        hosts_content.push_str(&format!("{}\t{}\n", resolved, names));
                     }
                 }
             }
@@ -8522,6 +8713,35 @@ fn run_container_child(
         }
     }
 
+    // Enforce --cpuset-cpus through CPU affinity. The cpuset cgroup
+    // controller is not always delegated to rootless containers (WSL2
+    // in particular), in which case the cgroup write is silently
+    // dropped and the workload runs on every CPU.
+    apply_cpuset_affinity(spec);
+
+    // --init: fork so a real init process stays as PID 1, forwarding
+    // signals to the workload and reaping zombie children, while the
+    // child continues to exec the workload below. Without this the
+    // workload itself is PID 1 and gets no signal forwarding or
+    // reaping, despite inspect reporting /run/podman-init.
+    let want_init = spec
+        .annotations
+        .as_ref()
+        .and_then(|a| a.get("boxr.init"))
+        .map(|v| v == "true")
+        .unwrap_or(false);
+    if want_init {
+        match fork_init_parent() {
+            InitFork::Parent(child_pid) => {
+                std::process::exit(run_init_parent(child_pid));
+            }
+            InitFork::Child => {}
+            InitFork::Failed => {
+                eprintln!("warning: --init requested but fork failed, running without init");
+            }
+        }
+    }
+
     // OCI runtime: reset all signals to SIG_DFL and unblock signal mask before execvp
     unsafe {
         let mut empty_mask: libc::sigset_t = std::mem::zeroed();
@@ -8606,5 +8826,36 @@ mod remount_flag_tests {
         assert!(flags.contains(MsFlags::MS_NOATIME));
         assert!(flags.contains(MsFlags::MS_NODIRATIME));
         assert!(!flags.contains(MsFlags::MS_RELATIME));
+    }
+}
+
+#[cfg(test)]
+mod cycle8_tmpfs_tests {
+    use super::tmpfs_mount_data_from_spec_options;
+
+    fn opts(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn tmpfs_spec_options_keep_size_and_mode() {
+        assert_eq!(
+            tmpfs_mount_data_from_spec_options(&opts(&["rw", "nosuid", "nodev", "size=1m"])),
+            Some("size=1m".to_string())
+        );
+        assert_eq!(
+            tmpfs_mount_data_from_spec_options(&opts(&[
+                "size=1048576",
+                "mode=1777",
+                "nr_inodes=1024",
+                "noexec"
+            ])),
+            Some("size=1048576,mode=1777,nr_inodes=1024".to_string())
+        );
+        assert_eq!(
+            tmpfs_mount_data_from_spec_options(&opts(&["rw", "nosuid"])),
+            None
+        );
+        assert_eq!(tmpfs_mount_data_from_spec_options(&[]), None);
     }
 }

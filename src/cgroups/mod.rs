@@ -59,6 +59,7 @@ pub struct ResourceLimits {
     pub cpuset_mems: Option<String>,
     pub memory_swappiness: Option<u64>,
     pub pids_max: Option<i64>,
+    pub blkio_weight: Option<u16>,
     pub cgroup_conf: Vec<String>,
 }
 
@@ -484,6 +485,17 @@ impl CgroupV2Manager {
                 self.cgroup_path.join("memory.swappiness"),
                 swappiness.to_string(),
             );
+        }
+
+        // Apply block IO weight (cgroup v2 io.weight, v1 blkio.weight)
+        if let Some(weight) = limits.blkio_weight {
+            if weight > 0 {
+                let _ = fs::write(
+                    self.cgroup_path.join("io.weight"),
+                    format!("default {}", weight),
+                );
+                let _ = fs::write(self.cgroup_path.join("blkio.weight"), weight.to_string());
+            }
         }
 
         // Apply PID limits

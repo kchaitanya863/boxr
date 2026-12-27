@@ -9,9 +9,51 @@ pub fn is_file_log_driver(driver: Option<&str>) -> bool {
     matches!(driver, Some("k8s-file") | Some("json-file"))
 }
 
+fn log_rotation_limits(path: &Path) -> Option<(u64, u32)> {
+    let sidecar = format!("{}.rotation.json", path.display());
+    let raw = fs::read_to_string(sidecar).ok()?;
+    let val: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    let max_size = val.get("max_size_bytes")?.as_u64()?;
+    let max_file = val.get("max_file").and_then(|v| v.as_u64()).unwrap_or(1) as u32;
+    if max_size == 0 {
+        return None;
+    }
+    Some((max_size, max_file.max(1)))
+}
+
+fn rotated_log_path(path: &Path, index: u32) -> PathBuf {
+    PathBuf::from(format!("{}.{}", path.display(), index))
+}
+
+/// Rotate `path` keeping at most `max_file` files in total (the current
+/// file plus numbered backups), matching Docker json-file semantics.
+fn rotate_log_file(path: &Path, max_file: u32) {
+    if max_file <= 1 {
+        let _ = fs::remove_file(path);
+        return;
+    }
+    let oldest = rotated_log_path(path, max_file - 1);
+    let _ = fs::remove_file(&oldest);
+    for index in (1..max_file - 1).rev() {
+        let _ = fs::rename(
+            rotated_log_path(path, index),
+            rotated_log_path(path, index + 1),
+        );
+    }
+    let _ = fs::rename(path, rotated_log_path(path, 1));
+}
+
 pub fn append_k8s_log_chunk(path: &Path, stream: &str, data: &[u8]) -> Result<()> {
     if data.is_empty() {
         return Ok(());
+    }
+    if let Some((max_size, max_file)) = log_rotation_limits(path) {
+        let current = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+        // Record framing adds a timestamp header; approximate with the
+        // payload plus a generous header allowance.
+        if current > 0 && current + data.len() as u64 + 64 > max_size {
+            rotate_log_file(path, max_file);
+        }
     }
     let mut file = OpenOptions::new().create(true).append(true).open(path)?;
     let ts = chrono::Local::now()
@@ -329,11 +371,24 @@ fn looks_like_k8s_record_start(line: &[u8]) -> bool {
 }
 
 pub fn read_k8s_log_entries(path: &Path) -> Result<Vec<K8sLogEntry>> {
-    let bytes = match fs::read(path) {
-        Ok(b) => b,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(e) => return Err(e.into()),
-    };
+    // Include rotated backups oldest first so `logs` shows everything
+    // rotation retained, not only the current file (issue #559).
+    let mut files: Vec<PathBuf> = Vec::new();
+    for index in (1..=100u32).rev() {
+        let rotated = rotated_log_path(path, index);
+        if rotated.exists() {
+            files.push(rotated);
+        }
+    }
+    files.push(path.to_path_buf());
+    let mut bytes = Vec::new();
+    for file in &files {
+        match fs::read(file) {
+            Ok(b) => bytes.extend_from_slice(&b),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
     let mut entries = Vec::new();
     let mut current: Vec<u8> = Vec::new();
     for line in bytes.split(|b| *b == b'\n') {
@@ -562,6 +617,24 @@ pub fn read_log_output(
     read_log_output_opts(path, since, until, tail, false)
 }
 
+/// Reject unparseable `--since` / `--until` values. Silently ignoring a
+/// typo would print the full log as if no time filter was given.
+pub fn validate_logs_time_filters(since: Option<&str>, until: Option<&str>) -> Result<()> {
+    if let Some(s) = since {
+        parse_logs_time_filter(s)
+            .map_err(|_| anyhow!("invalid --since value {:?}: not a timestamp or duration", s))?;
+    }
+    if let Some(u) = until {
+        if parse_follow_until_timeout(u).is_none() && parse_logs_time_filter(u).is_err() {
+            return Err(anyhow!(
+                "invalid --until value {:?}: not a timestamp or duration",
+                u
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub fn read_log_output_opts(
     path: &Path,
     since: Option<&str>,
@@ -569,6 +642,7 @@ pub fn read_log_output_opts(
     tail: Option<usize>,
     timestamps: bool,
 ) -> Result<String> {
+    validate_logs_time_filters(since, until)?;
     if is_k8s_log_path(path) || path.to_string_lossy().contains("-ctr.log") {
         let entries = filter_k8s_entries_opts(read_k8s_log_entries(path)?, since, until);
         if timestamps {
@@ -637,6 +711,7 @@ pub fn stream_k8s_container_logs(
     timestamps: bool,
     mut is_running: impl FnMut() -> bool,
 ) -> Result<()> {
+    validate_logs_time_filters(since, until)?;
     let print_lines = |lines: &[Vec<u8>]| -> Result<()> {
         if lines.is_empty() {
             return Ok(());
@@ -790,8 +865,54 @@ mod tests {
     }
 
     #[test]
+    fn test_log_rotation_max_size_and_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test-ctr.log");
+        fs::write(
+            format!("{}.rotation.json", path.display()),
+            r#"{"max_size_bytes": 300, "max_file": 2}"#,
+        )
+        .unwrap();
+        for i in 0..30 {
+            append_k8s_log_chunk(
+                &path,
+                "stdout",
+                format!("line-{i:02}-aaaaaaaaaaaaaaaaaaaa\n").as_bytes(),
+            )
+            .unwrap();
+        }
+        let current = fs::metadata(&path).unwrap().len();
+        assert!(
+            current <= 400,
+            "current log {current} exceeds rotation bound"
+        );
+        assert!(rotated_log_path(&path, 1).exists(), "backup file retained");
+        assert!(
+            !rotated_log_path(&path, 2).exists(),
+            "max_file=2 keeps one backup"
+        );
+        let entries = read_k8s_log_entries(&path).unwrap();
+        let lines = reconstruct_k8s_lines(&entries);
+        assert!(lines.len() < 30, "old lines rotated away: {}", lines.len());
+        assert!(
+            String::from_utf8_lossy(lines.last().unwrap()).contains("line-29"),
+            "newest line retained"
+        );
+    }
+
+    #[test]
     fn test_parse_logs_relative_since() {
         let dt = parse_logs_time_filter("-1s").unwrap();
         assert!(dt < Utc::now());
+    }
+
+    #[test]
+    fn test_validate_logs_time_filters_rejects_garbage() {
+        assert!(validate_logs_time_filters(Some("bogus"), None).is_err());
+        assert!(validate_logs_time_filters(None, Some("bogus")).is_err());
+        assert!(validate_logs_time_filters(Some("1h"), None).is_ok());
+        assert!(validate_logs_time_filters(None, Some("2999-01-01T00:00:00Z")).is_ok());
+        assert!(validate_logs_time_filters(None, Some("3s")).is_ok());
+        assert!(validate_logs_time_filters(None, None).is_ok());
     }
 }

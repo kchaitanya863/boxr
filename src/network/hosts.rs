@@ -61,12 +61,18 @@ pub fn write_bundle_resolv_conf(bundle_path: &Path, content: &str) -> Result<()>
     Ok(())
 }
 
-fn load_bundle_host_context(bundle_path: &Path) -> (Option<String>, Vec<String>) {
+fn load_bundle_host_context(bundle_path: &Path) -> (Option<String>, Option<String>, Vec<String>) {
     let mut hostname = None;
+    let mut domainname = None;
     let config_path = bundle_path.join("config.json");
     if let Ok(raw) = fs::read_to_string(&config_path) {
         if let Ok(spec) = serde_json::from_str::<crate::oci::runtime::Spec>(&raw) {
             hostname = spec.hostname;
+            domainname = spec.domainname.or_else(|| {
+                spec.annotations
+                    .as_ref()
+                    .and_then(|a| a.get("boxr.domainname").cloned())
+            });
         }
     }
     let hosts_json = bundle_path.join("hosts.json");
@@ -78,7 +84,15 @@ fn load_bundle_host_context(bundle_path: &Path) -> (Option<String>, Vec<String>)
     } else {
         Vec::new()
     };
-    (hostname, add_host)
+    (hostname, domainname, add_host)
+}
+
+fn fqdn_name(hostname: &str, domainname: Option<&str>) -> Option<String> {
+    let domain = domainname.map(str::trim).filter(|d| !d.is_empty())?;
+    if hostname.is_empty() || hostname.contains('.') {
+        return None;
+    }
+    Some(format!("{}.{}", hostname, domain.trim_start_matches('.')))
 }
 
 /// Build full `/etc/hosts` content for a container on a bridge network (matches runtime layout).
@@ -88,7 +102,7 @@ pub fn assemble_bridge_hosts_content(
     container_id: &str,
     bundle_path: &Path,
 ) -> Result<String> {
-    let (hostname, add_host_entries) = load_bundle_host_context(bundle_path);
+    let (hostname, domainname, add_host_entries) = load_bundle_host_context(bundle_path);
     let config_path = bundle_path.join("config.json");
     if let Ok(raw) = fs::read_to_string(&config_path) {
         if let Ok(spec) = serde_json::from_str::<crate::oci::runtime::Spec>(&raw) {
@@ -143,6 +157,11 @@ pub fn assemble_bridge_hosts_content(
                     if !h.is_empty() && !names.contains(h) {
                         names.insert(0, h.clone());
                     }
+                    if let Some(fqdn) = fqdn_name(h, domainname.as_deref()) {
+                        if !names.contains(&fqdn) {
+                            names.insert(0, fqdn);
+                        }
+                    }
                 }
             }
             for a in &ep.aliases {
@@ -182,7 +201,10 @@ pub fn assemble_bridge_hosts_content(
     }
     if !self_has_bridge_ip {
         if let Some(h) = &hostname {
-            lines.push(format!("127.0.0.1\t{}", h));
+            match fqdn_name(h, domainname.as_deref()) {
+                Some(fqdn) => lines.push(format!("127.0.0.1\t{} {}", fqdn, h)),
+                None => lines.push(format!("127.0.0.1\t{}", h)),
+            }
         }
     }
     Ok(lines.join("\n") + "\n")
@@ -259,13 +281,16 @@ pub fn refresh_disconnected_container_hosts(
         write_bundle_hosts_file(&bundle, &content)?;
     } else {
         let _ = fs::write(bundle.join("network_disconnected"), "1");
-        let (hostname, add_host_entries) = load_bundle_host_context(&bundle);
+        let (hostname, domainname, add_host_entries) = load_bundle_host_context(&bundle);
         let mut lines = vec![
             "127.0.0.1\tlocalhost".to_string(),
             "::1\tlocalhost ip6-localhost ip6-loopback".to_string(),
         ];
         if let Some(h) = &hostname {
-            lines.push(format!("127.0.0.1\t{}", h));
+            match fqdn_name(h, domainname.as_deref()) {
+                Some(fqdn) => lines.push(format!("127.0.0.1\t{} {}", fqdn, h)),
+                None => lines.push(format!("127.0.0.1\t{}", h)),
+            }
         }
         for entry in &add_host_entries {
             if let Some((host, ip)) = entry.split_once(':') {
