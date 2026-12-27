@@ -1205,6 +1205,9 @@ impl ImageBuilder {
                     }
                     let effective_cmd = effective_cmd_slice.to_string();
                     let has_cache_mount = run_mount_flags.iter().any(|m| m.contains("type=cache"));
+                    let has_bind_mount = run_mount_flags
+                        .iter()
+                        .any(|m| parse_run_mount_flag(m).mount_type == "bind");
 
                     if let Some(lbl) = &selinux_label {
                         if cmd.contains("/proc/self/attr/current") && !opts.quiet {
@@ -1229,7 +1232,7 @@ impl ImageBuilder {
                     let step_cache_key = hex::encode(hasher.finalize());
 
                     let mut cache_hit = false;
-                    if can_read_cache && !has_cache_mount {
+                    if can_read_cache && !has_cache_mount && !has_bind_mount {
                         if let Some(cached_rootfs) = BuildCache::get(&step_cache_key) {
                             if !opts.quiet {
                                 println!("--> Using cache");
@@ -1442,28 +1445,110 @@ impl ImageBuilder {
                                 });
                             }
                         }
+                        // Mount points created only for a RUN bind or
+                        // tmpfs mount must not leak into the committed
+                        // layer, so remember which targets already
+                        // existed in the rootfs.
+                        let mut run_mount_targets: Vec<(PathBuf, bool)> = Vec::new();
                         for mflag in &run_mount_flags {
-                            if mflag.contains("type=cache") {
-                                let mut target_p = String::new();
-                                for kv in mflag.split(',') {
-                                    if let Some(t) = kv
-                                        .strip_prefix("target=")
-                                        .or_else(|| kv.strip_prefix("dst="))
-                                    {
-                                        target_p = t.to_string();
+                            let parsed_mount = parse_run_mount_flag(mflag);
+                            if matches!(parsed_mount.mount_type.as_str(), "bind" | "tmpfs") {
+                                if let Some(target_p) = &parsed_mount.target {
+                                    let dest = bundle_rootfs.join(target_p.trim_start_matches('/'));
+                                    let existed = dest.symlink_metadata().is_ok();
+                                    run_mount_targets.push((dest, existed));
+                                }
+                            }
+                            match parsed_mount.mount_type.as_str() {
+                                "cache" => {
+                                    if let Some(target_p) = &parsed_mount.target {
+                                        let safe_t = target_p.replace('/', "_");
+                                        let host_cache_dir =
+                                            Path::new("/tmp/boxr-buildkit-cache").join(safe_t);
+                                        let _ = fs::create_dir_all(&host_cache_dir);
+                                        default_mounts.push(crate::volume::MountSpec {
+                                            source: host_cache_dir,
+                                            destination: target_p.clone(),
+                                            ..Default::default()
+                                        });
                                     }
                                 }
-                                if !target_p.is_empty() {
-                                    let safe_t = target_p.replace('/', "_");
-                                    let host_cache_dir =
-                                        Path::new("/tmp/boxr-buildkit-cache").join(safe_t);
-                                    let _ = fs::create_dir_all(&host_cache_dir);
+                                "bind" => {
+                                    // Mount the context file, absolute
+                                    // path, or earlier stage file at the
+                                    // target for this RUN step only. The
+                                    // mount is not committed to the layer.
+                                    let target_p = parsed_mount
+                                        .target
+                                        .clone()
+                                        .unwrap_or_else(|| "/".to_string());
+                                    let source_p = if let Some(stage_name) =
+                                        &parsed_mount.from_stage
+                                    {
+                                        let stage_root = stages
+                                            .iter()
+                                            .find(|st| {
+                                                st.name.as_deref() == Some(stage_name.as_str())
+                                            })
+                                            .map(|st| st.rootfs.clone())
+                                            .or_else(|| {
+                                                stage_name
+                                                    .parse::<usize>()
+                                                    .ok()
+                                                    .and_then(|idx| stages.get(idx))
+                                                    .map(|st| st.rootfs.clone())
+                                            })
+                                            .ok_or_else(|| {
+                                                anyhow!(
+                                                    "RUN --mount from={} refers to an unknown build stage",
+                                                    stage_name
+                                                )
+                                            })?;
+                                        match &parsed_mount.source {
+                                            Some(src) => {
+                                                stage_root.join(src.trim_start_matches('/'))
+                                            }
+                                            None => stage_root,
+                                        }
+                                    } else {
+                                        match &parsed_mount.source {
+                                            Some(src) if Path::new(src).is_absolute() => {
+                                                PathBuf::from(src)
+                                            }
+                                            Some(src) => opts.context_dir.join(src),
+                                            None => opts.context_dir.clone(),
+                                        }
+                                    };
+                                    if !source_p.exists() {
+                                        return Err(anyhow!(
+                                            "RUN --mount source {:?} does not exist",
+                                            source_p
+                                        ));
+                                    }
                                     default_mounts.push(crate::volume::MountSpec {
-                                        source: host_cache_dir,
+                                        source: source_p,
                                         destination: target_p,
+                                        read_only: parsed_mount.read_only,
                                         ..Default::default()
                                     });
                                 }
+                                "tmpfs" => {
+                                    if let Some(target_p) = &parsed_mount.target {
+                                        let data = match &parsed_mount.tmpfs_size {
+                                            Some(size) => {
+                                                format!("mode=755,size={}", size)
+                                            }
+                                            None => "mode=755".to_string(),
+                                        };
+                                        default_mounts.push(crate::volume::MountSpec {
+                                            source: PathBuf::from("tmpfs"),
+                                            destination: target_p.clone(),
+                                            tmpfs_mount_data: Some(data),
+                                            ..Default::default()
+                                        });
+                                    }
+                                }
+                                _ => {}
                             }
                         }
                         if let Some(vols) = &current_config.volumes {
@@ -1510,6 +1595,15 @@ impl ImageBuilder {
                             false,
                             false,
                         )?;
+                        for (dest, existed) in run_mount_targets {
+                            if !existed {
+                                if dest.is_dir() && !dest.is_symlink() {
+                                    let _ = fs::remove_dir_all(&dest);
+                                } else {
+                                    let _ = fs::remove_file(&dest);
+                                }
+                            }
+                        }
                         for sp in injected_secrets {
                             let _ = fs::remove_file(sp);
                         }
@@ -2831,5 +2925,84 @@ mod onbuild_tests {
     fn onbuild_from_and_nested_onbuild_are_rejected() {
         assert!(DockerfileParser::parse_str("FROM alpine\nONBUILD FROM alpine\n").is_err());
         assert!(DockerfileParser::parse_str("FROM alpine\nONBUILD ONBUILD RUN true\n").is_err());
+    }
+}
+
+/// One parsed `RUN --mount=...` flag. BuildKit defaults the type to
+/// bind when no `type=` is given.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RunMountFlag {
+    pub mount_type: String,
+    pub source: Option<String>,
+    pub target: Option<String>,
+    pub from_stage: Option<String>,
+    pub read_only: bool,
+    pub tmpfs_size: Option<String>,
+}
+
+pub(crate) fn parse_run_mount_flag(flag: &str) -> RunMountFlag {
+    let mut parsed = RunMountFlag {
+        mount_type: "bind".to_string(),
+        source: None,
+        target: None,
+        from_stage: None,
+        read_only: false,
+        tmpfs_size: None,
+    };
+    for kv in flag.split(',') {
+        let kv = kv.trim();
+        if kv == "readonly" || kv == "ro" {
+            parsed.read_only = true;
+        } else if let Some(v) = kv.strip_prefix("type=") {
+            parsed.mount_type = v.to_string();
+        } else if let Some(v) = kv
+            .strip_prefix("source=")
+            .or_else(|| kv.strip_prefix("src="))
+        {
+            parsed.source = Some(v.to_string());
+        } else if let Some(v) = kv
+            .strip_prefix("target=")
+            .or_else(|| kv.strip_prefix("dst="))
+            .or_else(|| kv.strip_prefix("destination="))
+        {
+            parsed.target = Some(v.to_string());
+        } else if let Some(v) = kv.strip_prefix("from=") {
+            parsed.from_stage = Some(v.to_string());
+        } else if let Some(v) = kv.strip_prefix("tmpfs-size=") {
+            parsed.tmpfs_size = Some(v.to_string());
+        } else if kv == "readwrite" || kv == "rw" {
+            parsed.read_only = false;
+        }
+    }
+    parsed
+}
+
+#[cfg(test)]
+mod run_mount_flag_tests {
+    use super::parse_run_mount_flag;
+
+    #[test]
+    fn bind_mount_defaults_and_fields_parse() {
+        let m =
+            parse_run_mount_flag("type=bind,source=bindfile.txt,target=/mnt/bindfile.txt,readonly");
+        assert_eq!(m.mount_type, "bind");
+        assert_eq!(m.source.as_deref(), Some("bindfile.txt"));
+        assert_eq!(m.target.as_deref(), Some("/mnt/bindfile.txt"));
+        assert!(m.read_only);
+
+        let m = parse_run_mount_flag("src=./app,dst=/src,from=builder");
+        assert_eq!(m.mount_type, "bind");
+        assert_eq!(m.source.as_deref(), Some("./app"));
+        assert_eq!(m.target.as_deref(), Some("/src"));
+        assert_eq!(m.from_stage.as_deref(), Some("builder"));
+        assert!(!m.read_only);
+    }
+
+    #[test]
+    fn tmpfs_mount_size_parses() {
+        let m = parse_run_mount_flag("type=tmpfs,target=/scratch,tmpfs-size=16m");
+        assert_eq!(m.mount_type, "tmpfs");
+        assert_eq!(m.target.as_deref(), Some("/scratch"));
+        assert_eq!(m.tmpfs_size.as_deref(), Some("16m"));
     }
 }
