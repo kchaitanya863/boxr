@@ -1060,14 +1060,7 @@ impl ArchiveManager {
                         .unwrap_or(&layer.digest);
                     let layer_path = dir.join("blobs/sha256").join(layer_hash);
                     if layer_path.exists() {
-                        if let Ok(file) = File::open(&layer_path) {
-                            let mut layer_archive = Archive::new(file);
-                            if crate::oci::image::unpack_archive_safely(&mut layer_archive, &d)
-                                .is_err()
-                            {
-                                let _ = crate::oci::image::unpack_layer(&layer_path, &d);
-                            }
-                        }
+                        let _ = crate::oci::image::unpack_layer(&layer_path, &d);
                     }
                 }
                 d
