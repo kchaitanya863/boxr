@@ -502,7 +502,7 @@ impl ComposeProject {
             hostname: Some(hostname),
             no_hostname: false,
             add_host,
-            shm_size: None,
+            shm_size: svc.shm_size.as_ref().and_then(yaml_scalar_string),
             cap_add: svc.cap_add.clone().unwrap_or_default(),
             cap_drop: svc.cap_drop.clone().unwrap_or_default(),
             read_only: svc.read_only.unwrap_or(false),

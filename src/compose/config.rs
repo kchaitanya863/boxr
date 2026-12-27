@@ -632,6 +632,7 @@ pub struct ServiceConfig {
     pub logging: Option<ComposeLoggingConfig>,
     pub mem_limit: Option<serde_yaml::Value>,
     pub cpus: Option<serde_yaml::Value>,
+    pub shm_size: Option<serde_yaml::Value>,
     pub stop_grace_period: Option<String>,
 }
 

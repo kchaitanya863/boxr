@@ -724,6 +724,43 @@ services:
 }
 
 #[test]
+fn test_compose_service_shm_size_reaches_run_args() {
+    let dir = tempdir().unwrap();
+    let yaml = r#"
+services:
+  str:
+    image: alpine:latest
+    shm_size: "64mb"
+  num:
+    image: alpine:latest
+    shm_size: 67108864
+  none:
+    image: alpine:latest
+"#;
+    let mut project = ComposeProject::from_str(yaml, "shmtest").unwrap();
+    project.compose_file_path = dir.path().join("compose.yaml");
+    let run = |name: &str| {
+        let svc = &project.compose.services[name];
+        project
+            .build_service_run_args(name, svc, "shmtest-x-1", "alpine:latest", true)
+            .unwrap()
+    };
+    assert_eq!(run("str").shm_size.as_deref(), Some("64mb"));
+    assert_eq!(run("num").shm_size.as_deref(), Some("67108864"));
+    assert_eq!(run("none").shm_size, None);
+
+    // Changing only shm_size must change the config hash so `up` recreates.
+    let base = run("none");
+    let mut with_shm = base.clone();
+    with_shm.shm_size = Some("64mb".to_string());
+    assert_ne!(service_config_hash(&base), service_config_hash(&with_shm));
+    assert_eq!(
+        service_config_hash(&base),
+        service_config_hash(&base.clone())
+    );
+}
+
+#[test]
 fn test_compose_extends_same_file_inherits_and_overrides() {
     let yaml = r#"
 services:
