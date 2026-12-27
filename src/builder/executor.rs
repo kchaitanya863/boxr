@@ -38,6 +38,64 @@ pub struct ImageBuilder {
     store: ImageStore,
 }
 
+/// Build args supplied by the user that no ARG instruction declares.
+/// Predefined proxy args are consumed implicitly and never warned about.
+pub(crate) fn unused_build_args(
+    provided: &HashMap<String, String>,
+    instructions: &[Instruction],
+) -> Vec<String> {
+    const PREDEFINED: [&str; 10] = [
+        "HTTP_PROXY",
+        "http_proxy",
+        "HTTPS_PROXY",
+        "https_proxy",
+        "FTP_PROXY",
+        "ftp_proxy",
+        "NO_PROXY",
+        "no_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+    ];
+    let declared: std::collections::HashSet<&str> = instructions
+        .iter()
+        .filter_map(|i| match i {
+            Instruction::Arg { name, .. } => Some(name.as_str()),
+            _ => None,
+        })
+        .collect();
+    let mut unused: Vec<String> = provided
+        .keys()
+        .filter(|k| !k.starts_with("__BOXR_"))
+        .filter(|k| !declared.contains(k.as_str()))
+        .filter(|k| !PREDEFINED.contains(&k.as_str()))
+        .cloned()
+        .collect();
+    unused.sort();
+    unused
+}
+
+/// Host directory backing a RUN cache mount. The mount id is the cache
+/// identity (BuildKit defaults it to the target path); different ids must
+/// never share a directory, and the cache lives under boxr's home, not a
+/// world-shared /tmp path keyed only by target.
+pub(crate) fn cache_mount_host_dir(id: Option<&str>, target: &str) -> PathBuf {
+    let identity = id.filter(|s| !s.is_empty()).unwrap_or(target);
+    let safe: String = identity
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '.' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let digest = hex::encode(Sha256::digest(identity.as_bytes()));
+    boxr_home()
+        .join("cache_mounts")
+        .join(format!("{}-{}", safe, &digest[..12]))
+}
+
 impl ImageBuilder {
     pub fn new() -> Self {
         Self {
@@ -57,6 +115,14 @@ impl ImageBuilder {
         match first_non_arg {
             Some(Instruction::From { .. }) => {}
             _ => return Err(anyhow!("Dockerfile must begin with FROM instruction")),
+        }
+
+        let unused_args = unused_build_args(&opts.build_args, &instructions);
+        if !unused_args.is_empty() {
+            eprintln!(
+                "Warning: one or more build-args were not consumed: [{}]",
+                unused_args.join(" ")
+            );
         }
 
         if let Some(target_stage) = &opts.target {
@@ -1724,9 +1790,10 @@ impl ImageBuilder {
                             match parsed_mount.mount_type.as_str() {
                                 "cache" => {
                                     if let Some(target_p) = &parsed_mount.target {
-                                        let safe_t = target_p.replace('/', "_");
-                                        let host_cache_dir =
-                                            Path::new("/tmp/boxr-buildkit-cache").join(safe_t);
+                                        let host_cache_dir = cache_mount_host_dir(
+                                            parsed_mount.id.as_deref(),
+                                            target_p,
+                                        );
                                         let _ = fs::create_dir_all(&host_cache_dir);
                                         default_mounts.push(crate::volume::MountSpec {
                                             source: host_cache_dir,
@@ -3210,6 +3277,7 @@ pub(crate) struct RunMountFlag {
     pub from_stage: Option<String>,
     pub read_only: bool,
     pub tmpfs_size: Option<String>,
+    pub id: Option<String>,
 }
 
 pub(crate) fn parse_run_mount_flag(flag: &str) -> RunMountFlag {
@@ -3220,6 +3288,7 @@ pub(crate) fn parse_run_mount_flag(flag: &str) -> RunMountFlag {
         from_stage: None,
         read_only: false,
         tmpfs_size: None,
+        id: None,
     };
     for kv in flag.split(',') {
         let kv = kv.trim();
@@ -3242,6 +3311,8 @@ pub(crate) fn parse_run_mount_flag(flag: &str) -> RunMountFlag {
             parsed.from_stage = Some(v.to_string());
         } else if let Some(v) = kv.strip_prefix("tmpfs-size=") {
             parsed.tmpfs_size = Some(v.to_string());
+        } else if let Some(v) = kv.strip_prefix("id=") {
+            parsed.id = Some(v.to_string());
         } else if kv == "readwrite" || kv == "rw" {
             parsed.read_only = false;
         }
@@ -3276,5 +3347,44 @@ mod run_mount_flag_tests {
         assert_eq!(m.mount_type, "tmpfs");
         assert_eq!(m.target.as_deref(), Some("/scratch"));
         assert_eq!(m.tmpfs_size.as_deref(), Some("16m"));
+        let m = parse_run_mount_flag("type=cache,id=deps,target=/cache");
+        assert_eq!(m.mount_type, "cache");
+        assert_eq!(m.id.as_deref(), Some("deps"));
+    }
+}
+
+#[cfg(test)]
+mod cycle17_tests {
+    use super::*;
+
+    #[test]
+    fn unused_build_args_reports_undeclared_only() {
+        let instructions =
+            DockerfileParser::parse_str("ARG USED=1\nFROM alpine\nARG ALSO_USED\n").unwrap();
+        let provided: HashMap<String, String> = [
+            ("USED".to_string(), "2".to_string()),
+            ("ALSO_USED".to_string(), "3".to_string()),
+            ("TYPO_ARG".to_string(), "4".to_string()),
+            ("HTTP_PROXY".to_string(), "http://proxy".to_string()),
+            ("__BOXR_QUIET".to_string(), "1".to_string()),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(
+            unused_build_args(&provided, &instructions),
+            vec!["TYPO_ARG"]
+        );
+    }
+
+    #[test]
+    fn cache_mount_ids_are_isolated() {
+        let a = cache_mount_host_dir(Some("cache-a"), "/cache");
+        let b = cache_mount_host_dir(Some("cache-b"), "/cache");
+        let default = cache_mount_host_dir(None, "/cache");
+        let default_again = cache_mount_host_dir(None, "/cache");
+        assert_ne!(a, b);
+        assert_ne!(a, default);
+        assert_eq!(default, default_again);
+        assert!(a.to_string_lossy().contains("cache_mounts"));
     }
 }
