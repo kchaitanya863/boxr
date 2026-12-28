@@ -773,6 +773,8 @@ pub struct ServiceConfig {
     pub cpus: Option<serde_yaml::Value>,
     pub shm_size: Option<serde_yaml::Value>,
     pub stop_grace_period: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pull_policy: Option<String>,
 }
 
 /// Service `develop:` section (Docker Compose watch).
