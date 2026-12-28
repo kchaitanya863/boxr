@@ -369,11 +369,21 @@ impl DockerfileParser {
                 }
             }
             "CMD" => {
-                let cmd = parse_array_or_words(rest);
+                let trimmed = rest.trim();
+                let cmd = if trimmed.starts_with('[') {
+                    parse_array_or_words(trimmed)
+                } else {
+                    vec!["/bin/sh".to_string(), "-c".to_string(), trimmed.to_string()]
+                };
                 Ok(vec![Instruction::Cmd(cmd)])
             }
             "ENTRYPOINT" => {
-                let ep = parse_array_or_words(rest);
+                let trimmed = rest.trim();
+                let ep = if trimmed.starts_with('[') {
+                    parse_array_or_words(trimmed)
+                } else {
+                    vec!["/bin/sh".to_string(), "-c".to_string(), trimmed.to_string()]
+                };
                 Ok(vec![Instruction::Entrypoint(ep)])
             }
             "EXPOSE" => {
@@ -410,6 +420,9 @@ impl DockerfileParser {
                 Ok(insts)
             }
             "LABEL" => {
+                if rest.trim_start().starts_with('=') {
+                    return Err(anyhow!("LABEL key must not be empty"));
+                }
                 let pairs = parse_key_value_pairs(rest);
                 if rest.trim_start().starts_with('=')
                     || pairs.iter().any(|(k, _)| k.trim().is_empty())
@@ -421,6 +434,9 @@ impl DockerfileParser {
                 }
                 let mut insts = Vec::new();
                 for (k, v) in pairs {
+                    if k.trim().is_empty() {
+                        return Err(anyhow!("LABEL key must not be empty"));
+                    }
                     insts.push(Instruction::Label { key: k, value: v });
                 }
                 Ok(insts)
@@ -496,23 +512,16 @@ impl DockerfileParser {
             "USER" => Ok(vec![Instruction::User(rest.to_string())]),
             "VOLUME" => {
                 let vols = if rest.starts_with('[') && rest.ends_with(']') {
-                    if let Ok(vec) = serde_json::from_str::<Vec<String>>(rest) {
-                        vec
-                    } else {
-                        rest.split_whitespace()
-                            .map(|w| {
-                                let clean = w.trim_matches('"').replace('\'', "");
-                                if clean.starts_with('/') {
-                                    clean
-                                } else {
-                                    format!("/{}", clean)
-                                }
-                            })
-                            .collect()
-                    }
+                    serde_json::from_str::<Vec<String>>(rest)
+                        .map_err(|e| anyhow!("VOLUME requires a JSON array of paths: {}", e))?
                 } else {
                     parse_array_or_words(rest)
                 };
+                for v in &vols {
+                    if !v.starts_with('/') && !v.starts_with('$') {
+                        return Err(anyhow!("VOLUME path {:?} must be an absolute path", v));
+                    }
+                }
                 Ok(vec![Instruction::Volume(vols)])
             }
             "STOPSIGNAL" => {
@@ -525,7 +534,13 @@ impl DockerfileParser {
                 Ok(vec![Instruction::StopSignal(rest.trim().to_string())])
             }
             "SHELL" => {
-                let shell = parse_array_or_words(rest);
+                let trimmed = rest.trim();
+                let shell: Vec<String> = serde_json::from_str(trimmed).map_err(|_| {
+                    anyhow!("SHELL requires a JSON array, for example SHELL [\"/bin/sh\", \"-c\"]")
+                })?;
+                if shell.is_empty() || shell.iter().any(|s| s.trim().is_empty()) {
+                    return Err(anyhow!("SHELL requires a non-empty JSON array"));
+                }
                 Ok(vec![Instruction::Shell(shell)])
             }
             "ONBUILD" => {

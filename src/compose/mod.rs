@@ -844,6 +844,9 @@ impl ComposeProject {
             .map_err(|e| anyhow!("Failed to parse YAML compose file: {}", e))?;
         let compose: ComposeFile = serde_yaml::from_str(&merged)
             .map_err(|e| anyhow!("Failed to parse YAML compose file: {}", e))?;
+        compose
+            .validate()
+            .map_err(|e| anyhow!("invalid compose file: {}", e))?;
 
         Ok(Self {
             name: project_name.to_string(),
@@ -908,6 +911,9 @@ impl ComposeProject {
             .map_err(|e| anyhow!("Failed to parse YAML compose file: {}", e))?;
         let compose: ComposeFile = serde_yaml::from_str(&merged)
             .map_err(|e| anyhow!("Failed to parse YAML compose file: {}", e))?;
+        compose
+            .validate()
+            .map_err(|e| anyhow!("invalid compose file: {}", e))?;
 
         // Precedence, matching Docker Compose: -p/--project-name, then
         // COMPOSE_PROJECT_NAME, then the top-level name in the file, then
