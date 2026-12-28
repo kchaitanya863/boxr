@@ -1111,6 +1111,23 @@ pub async fn run_cli(cli: Cli) -> Result<i32> {
                 );
             }
             let server = args.server.as_deref().unwrap_or("docker.io");
+            if args.get_login {
+                let target_auth = eff_auth.or(args.compat_auth_file.as_deref());
+                let cred_store = if let Some(p) = target_auth {
+                    auth::CredentialStore::with_file(PathBuf::from(p))
+                } else {
+                    auth::CredentialStore::new()
+                };
+                match cred_store.get_credentials(server) {
+                    Some((user, _)) => {
+                        println!("{user}");
+                        return Ok(0);
+                    }
+                    None => {
+                        cli::usage_errors::exit_usage_error(format!("not logged in to {server}"));
+                    }
+                }
+            }
             let (username, password) = if let Some(sec_q) = &args.secret {
                 let sec_store = secret::SecretStore::new();
                 let sec_rec = match sec_store.find(sec_q) {
@@ -4757,6 +4774,84 @@ fn validate_volume_option_tokens(spec: &str) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn is_valid_mac_address(mac: &str) -> bool {
+    let sep = if mac.contains(':') { ':' } else { '-' };
+    let parts: Vec<&str> = mac.split(sep).collect();
+    parts.len() == 6
+        && parts
+            .iter()
+            .all(|p| p.len() == 2 && p.chars().all(|c| c.is_ascii_hexdigit()))
+}
+
+pub(crate) fn is_valid_hostname(hostname: &str) -> bool {
+    if hostname.len() > 253 {
+        return false;
+    }
+    hostname.split('.').all(|label| {
+        !label.is_empty()
+            && label.len() <= 63
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    })
+}
+
+pub(crate) fn validate_userns_value(userns: &str) -> Result<()> {
+    let value = userns.trim();
+    let invalid = || {
+        cli::usage_errors::bail_usage!(format!(
+            "unrecognized user namespace mode {:?} passed: valid modes are host, private, keep-id, auto, nomap, container:<name-or-id>, ns:<path>",
+            userns
+        ))
+    };
+    if value.is_empty() || matches!(value, "host" | "private" | "nomap") {
+        return Ok(());
+    }
+    if let Some(rest) = value.strip_prefix("container:") {
+        if rest.trim().is_empty() {
+            return invalid();
+        }
+        return Ok(());
+    }
+    if let Some(rest) = value.strip_prefix("ns:") {
+        if rest.trim().is_empty() {
+            return invalid();
+        }
+        return Ok(());
+    }
+    // keep-id and auto take comma separated key=value options whose
+    // numeric values must actually parse.
+    let (mode, opts) = match value.split_once(':') {
+        Some((mode, opts)) => (mode, Some(opts)),
+        None => (value, None),
+    };
+    if !matches!(mode, "keep-id" | "auto") {
+        return invalid();
+    }
+    if let Some(opts) = opts {
+        if opts.trim().is_empty() {
+            return invalid();
+        }
+        for part in opts.split(',') {
+            let Some((key, val)) = part.trim().split_once('=') else {
+                return invalid();
+            };
+            let ok = match (mode, key.trim()) {
+                ("keep-id", "uid" | "gid" | "size") => val.trim().parse::<u32>().is_ok(),
+                ("auto", "size") => val.trim().parse::<u32>().is_ok(),
+                ("auto", "uidmapping" | "gidmapping") => !val.trim().is_empty(),
+                _ => false,
+            };
+            if !ok {
+                return invalid();
+            }
+        }
+    }
+    Ok(())
+}
+
 fn validate_run_flag_values(args: &RunArgs) -> Result<()> {
     let known_caps = security::CapabilityProfile::all_known_caps();
     for (flag, caps) in [("--cap-add", &args.cap_add), ("--cap-drop", &args.cap_drop)] {
@@ -4837,6 +4932,35 @@ fn validate_run_flag_values(args: &RunArgs) -> Result<()> {
             cli::usage_errors::bail_usage!(format!(
                 "invalid sysctl {:?}: no such sysctl on this host",
                 key
+            ));
+        }
+    }
+    for userns in &args.userns {
+        validate_userns_value(userns)?;
+    }
+    if let Some(mac) = args
+        .mac_address
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if !is_valid_mac_address(mac) {
+            cli::usage_errors::bail_usage!(format!(
+                "invalid MAC address {:?}: expected six hex octets separated by colons",
+                mac
+            ));
+        }
+    }
+    if let Some(hostname) = args
+        .hostname
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if !is_valid_hostname(hostname) {
+            cli::usage_errors::bail_usage!(format!(
+                "invalid hostname {:?}: labels may contain letters, digits, and hyphens and must not start or end with a hyphen",
+                hostname
             ));
         }
     }
@@ -8503,6 +8627,12 @@ pub async fn start_containers(args: &cli::StartArgs) -> Result<i32> {
             spec.annotations
                 .get_or_insert_with(HashMap::new)
                 .insert("boxr.sig_proxy".to_string(), args.sig_proxy.to_string());
+            if args.interactive {
+                spec.annotations
+                    .get_or_insert_with(HashMap::new)
+                    .insert("boxr.attach_stdin".to_string(), "true".to_string());
+                let _ = spec.save_to_bundle(&bundle_path);
+            }
             if !is_remote {
                 if let Ok(fds) = std::env::var("LISTEN_FDS") {
                     if !fds.is_empty() {
@@ -9243,6 +9373,48 @@ fn peel_logs_trailing_flags(args: &mut LogsArgs) {
     args.containers = names;
 }
 
+/// Docker-style `--details` prefix from the env and label names named
+/// in `--log-opt env=...` / `--log-opt labels=...` at create time.
+fn log_details_prefix(
+    annotations: &HashMap<String, String>,
+    spec: Option<&Spec>,
+    bundle_path: &Path,
+) -> String {
+    let names = |key: &str| -> Vec<String> {
+        annotations
+            .get(key)
+            .and_then(|v| serde_json::from_str::<Vec<String>>(v).ok())
+            .unwrap_or_default()
+    };
+    let env: HashMap<String, String> = spec
+        .map(|s| {
+            s.process
+                .env
+                .iter()
+                .filter_map(|e| e.split_once('='))
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect()
+        })
+        .unwrap_or_default();
+    let labels = load_container_labels_from_bundle(&bundle_path.to_string_lossy());
+    let mut pairs: Vec<String> = Vec::new();
+    for name in names("boxr.log_env") {
+        if let Some(v) = env.get(&name) {
+            pairs.push(format!("{name}={v}"));
+        }
+    }
+    for name in names("boxr.log_label_names") {
+        if let Some(v) = labels.get(&name) {
+            pairs.push(format!("{name}={v}"));
+        }
+    }
+    if pairs.is_empty() {
+        String::new()
+    } else {
+        format!("{} ", pairs.join(","))
+    }
+}
+
 fn container_logs_one(args: &LogsArgs, container: &str) -> Result<()> {
     let store = ContainerStore::new();
     let rec = match store.find(container) {
@@ -9279,11 +9451,16 @@ fn container_logs_one(args: &LogsArgs, container: &str) -> Result<()> {
         }
     }
 
+    let details_prefix = if args.details {
+        log_details_prefix(&annotations, spec.as_ref(), &bundle_path)
+    } else {
+        String::new()
+    };
     let print_line = |line: &str| {
         if args.timestamps {
-            println!("{} {}", Utc::now().to_rfc3339(), line);
+            println!("{} {}{}", Utc::now().to_rfc3339(), details_prefix, line);
         } else {
-            println!("{}", line);
+            println!("{}{}", details_prefix, line);
         }
     };
 
@@ -9303,6 +9480,7 @@ fn container_logs_one(args: &LogsArgs, container: &str) -> Result<()> {
                 args.tail,
                 args.follow,
                 args.timestamps,
+                &details_prefix,
                 move || {
                     #[cfg(target_os = "linux")]
                     if !runtime::linux::bundle_process_is_alive(&bp) {
@@ -11733,6 +11911,25 @@ pub fn wait_container(args: &cli::WaitArgs) -> Result<i32> {
             }
         }
     }
+    for cond in &conds {
+        if !matches!(
+            cond.as_str(),
+            "running"
+                | "stopped"
+                | "exited"
+                | "created"
+                | "removing"
+                | "removed"
+                | "healthy"
+                | "unhealthy"
+                | "next-exit"
+        ) {
+            cli::usage_errors::exit_usage_error(format!(
+                "invalid --condition {:?}: valid conditions are running, stopped, exited, created, removing, removed, healthy, unhealthy, next-exit",
+                cond
+            ));
+        }
+    }
     let want_only_running = conds.len() == 1 && conds[0] == "running";
     let mut last_code = 0;
     let c_store = ContainerStore::new();
@@ -12491,6 +12688,32 @@ pub fn attach_container(args: &cli::AttachArgs) -> Result<()> {
     } else {
         None
     };
+
+    // Forward our stdin to the container stdin FIFO the supervisor
+    // holds open for detached interactive containers.
+    if !args.no_stdin {
+        let fifo = bundle_path.join("stdin.fifo");
+        if fifo.exists() {
+            std::thread::spawn(move || {
+                use std::io::Read;
+                if let Ok(mut writer) = fs::OpenOptions::new().write(true).open(&fifo) {
+                    let mut stdin = std::io::stdin().lock();
+                    let mut buf = [0u8; 8192];
+                    loop {
+                        match stdin.read(&mut buf) {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                if writer.write_all(&buf[..n]).is_err() {
+                                    break;
+                                }
+                                let _ = writer.flush();
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    }
 
     let started = std::time::Instant::now();
     loop {
@@ -13657,6 +13880,8 @@ fn apply_log_config_annotations(
     let mut log_rotate_opt = None;
     let mut tag_opt = None;
     let mut log_labels = Vec::new();
+    let mut log_env_names: Vec<String> = Vec::new();
+    let mut log_label_names: Vec<String> = Vec::new();
     for opt in &args.log_opt {
         let trimmed = opt.trim();
         if let Some(p) = trimmed.strip_prefix("path=") {
@@ -13690,9 +13915,21 @@ fn apply_log_config_annotations(
                     size.trim()
                 ));
             }
-        } else if trimmed.starts_with("labels=")
-            || trimmed.starts_with("env=")
-            || trimmed.starts_with("compress=")
+        } else if let Some(names) = trimmed.strip_prefix("env=") {
+            log_env_names.extend(
+                names
+                    .split(',')
+                    .map(|n| n.trim().to_string())
+                    .filter(|n| !n.is_empty()),
+            );
+        } else if let Some(names) = trimmed.strip_prefix("labels=") {
+            log_label_names.extend(
+                names
+                    .split(',')
+                    .map(|n| n.trim().to_string())
+                    .filter(|n| !n.is_empty()),
+            );
+        } else if trimmed.starts_with("compress=")
             || trimmed.starts_with("cache-disabled=")
             || trimmed.starts_with("cache-max-size=")
             || trimmed.starts_with("cache-max-file=")
@@ -13746,6 +13983,18 @@ fn apply_log_config_annotations(
         annotations.insert(
             "boxr.log_labels".to_string(),
             serde_json::to_string(&log_labels)?,
+        );
+    }
+    if !log_env_names.is_empty() {
+        annotations.insert(
+            "boxr.log_env".to_string(),
+            serde_json::to_string(&log_env_names)?,
+        );
+    }
+    if !log_label_names.is_empty() {
+        annotations.insert(
+            "boxr.log_label_names".to_string(),
+            serde_json::to_string(&log_label_names)?,
         );
     }
     let mut cfg_map = serde_json::Map::new();
@@ -16254,7 +16503,38 @@ pub async fn handle_compose(args: ComposeArgs) -> Result<()> {
             }
         }
         ComposeSubcommand::Ps(ps_args) => {
-            let containers = project.ps()?;
+            for status in &ps_args.status {
+                if !matches!(
+                    status.to_ascii_lowercase().as_str(),
+                    "running"
+                        | "exited"
+                        | "created"
+                        | "paused"
+                        | "stopping"
+                        | "restarting"
+                        | "removing"
+                        | "dead"
+                ) {
+                    return Err(anyhow!(
+                        "invalid --status {:?}: valid values are running, exited, created, paused, stopping, restarting, removing, dead",
+                        status
+                    ));
+                }
+            }
+            let containers: Vec<_> = project
+                .ps()?
+                .into_iter()
+                .filter(|c| {
+                    ps_args.status.is_empty()
+                        || ps_args.status.iter().any(|s| {
+                            let want = s.to_ascii_lowercase();
+                            let state = compose_ps_state(c);
+                            state == want
+                                || (want == "restarting" && state == "stopping")
+                                || (want == "removing" && state == "stopping")
+                        })
+                })
+                .collect();
             if ps_args.services {
                 for svc in project.compose.services.keys() {
                     println!("{}", svc);
@@ -16365,6 +16645,18 @@ pub async fn handle_compose(args: ComposeArgs) -> Result<()> {
                 for name in names {
                     println!("{}", name);
                 }
+            } else if opts.profiles {
+                let mut names: Vec<String> = project
+                    .compose
+                    .services
+                    .values()
+                    .flat_map(|svc| svc.profiles.iter().cloned())
+                    .collect();
+                names.sort();
+                names.dedup();
+                for name in names {
+                    println!("{}", name);
+                }
             } else if opts.volumes {
                 let mut names: Vec<&String> = project.compose.volumes.keys().collect();
                 names.sort();
@@ -16401,20 +16693,53 @@ pub async fn handle_compose(args: ComposeArgs) -> Result<()> {
             }
         }
         ComposeSubcommand::Restart(opts) => {
-            let containers = project.ps()?;
-            for c in containers {
-                if let Some(svc) = &opts.service {
-                    if !c.name.contains(svc) {
-                        continue;
+            // Services named on the command line restart first, then
+            // dependents whose depends_on entry sets restart: true,
+            // transitively, unless --no-deps was given.
+            let mut to_restart: Vec<String> = match &opts.service {
+                Some(svc) => vec![svc.clone()],
+                None => project.compose.services.keys().cloned().collect(),
+            };
+            if !opts.no_deps {
+                let mut queue = to_restart.clone();
+                while let Some(dep) = queue.pop() {
+                    for (svc_name, svc) in &project.compose.services {
+                        if to_restart.contains(svc_name) {
+                            continue;
+                        }
+                        if svc
+                            .depends_on
+                            .as_ref()
+                            .is_some_and(|d| d.restart_on_dependency(&dep))
+                        {
+                            to_restart.push(svc_name.clone());
+                            queue.push(svc_name.clone());
+                        }
                     }
                 }
-                let _ = restart_container(&cli::RestartArgs {
-                    time: 10,
-                    signal: None,
-                    containers: vec![c.name.clone()],
-                    ..Default::default()
-                })
-                .await;
+            }
+            let containers = project.ps()?;
+            for svc in &to_restart {
+                for c in &containers {
+                    let svc_container = c.name == format!("{}-{}-1", project.name, svc)
+                        || c.name.starts_with(&format!("{}-{}-", project.name, svc))
+                        || project
+                            .compose
+                            .services
+                            .get(svc)
+                            .and_then(|s| s.container_name.as_deref())
+                            .is_some_and(|n| n == c.name);
+                    if !svc_container {
+                        continue;
+                    }
+                    let _ = restart_container(&cli::RestartArgs {
+                        time: 10,
+                        signal: None,
+                        containers: vec![c.name.clone()],
+                        ..Default::default()
+                    })
+                    .await;
+                }
             }
         }
         ComposeSubcommand::Exec(opts) => {
@@ -17256,6 +17581,36 @@ pub fn handle_network(args: NetworkSubcommands) -> Result<()> {
             if !subnet.is_empty() && ip_range.len() > subnet.len() {
                 cli::usage_errors::exit_usage_error("cannot set more ranges than subnets");
             }
+            // An ip-range outside its subnet can never allocate sanely;
+            // reject it instead of handing out the gateway address.
+            for (idx, r) in ip_range.iter().enumerate() {
+                let Some(raw_subnet) = subnet.get(idx) else {
+                    continue;
+                };
+                let Ok((sub_start, sub_end)) = network::parse_cidr_range(raw_subnet.trim()) else {
+                    continue;
+                };
+                let (range_start, range_end) = if let Some((sip, eip)) = r.trim().split_once('-') {
+                    match (
+                        sip.trim().parse::<std::net::Ipv4Addr>(),
+                        eip.trim().parse::<std::net::Ipv4Addr>(),
+                    ) {
+                        (Ok(s), Ok(e)) => (u32::from(s), u32::from(e)),
+                        _ => continue,
+                    }
+                } else if let Ok(pair) = network::parse_cidr_range(r.trim()) {
+                    pair
+                } else {
+                    continue;
+                };
+                if range_start > range_end || range_start < sub_start || range_end > sub_end {
+                    cli::usage_errors::exit_usage_error(format!(
+                        "ip-range {} is not within subnet {}",
+                        r.trim(),
+                        raw_subnet.trim()
+                    ));
+                }
+            }
 
             let mut opt_map = HashMap::new();
             let mut resolved_iface = interface_name;
@@ -17388,7 +17743,13 @@ pub fn handle_network(args: NetworkSubcommands) -> Result<()> {
                             let sub_start = network::parse_cidr_range(&norm_s)
                                 .map(|(s, _)| s)
                                 .unwrap_or(r_start);
-                            let sip = std::net::Ipv4Addr::from(r_start.max(sub_start + 1));
+                            let gw_u32 = gw_use
+                                .parse::<std::net::Ipv4Addr>()
+                                .map(u32::from)
+                                .unwrap_or(sub_start + 1);
+                            let sip = std::net::Ipv4Addr::from(
+                                r_start.max(sub_start + 1).max(gw_u32 + 1),
+                            );
                             let eip = std::net::Ipv4Addr::from(r_end);
                             Some(network::NetworkLeaseRange {
                                 start_ip: sip.to_string(),
@@ -23392,6 +23753,41 @@ pub fn history_image(args: &cli::HistoryArgs) -> Result<()> {
     Ok(())
 }
 
+/// True when a search result passes every `--filter` (stars=N,
+/// is-official[=bool], is-automated[=bool]).
+fn search_filter_matches(filters: &[String], stars: i64, official: bool, automated: bool) -> bool {
+    filters.iter().all(|f| {
+        if let Some(st) = f.strip_prefix("stars=") {
+            st.parse::<i64>().is_ok_and(|min| stars >= min)
+        } else if f == "is-official" || f == "is-official=true" {
+            official
+        } else if f == "is-official=false" {
+            !official
+        } else if f == "is-automated" || f == "is-automated=true" {
+            automated
+        } else if f == "is-automated=false" {
+            !automated
+        } else {
+            false
+        }
+    })
+}
+
+fn search_filter_valid(f: &str) -> bool {
+    if let Some(st) = f.strip_prefix("stars=") {
+        return st.parse::<i64>().is_ok();
+    }
+    matches!(
+        f,
+        "is-official"
+            | "is-official=true"
+            | "is-official=false"
+            | "is-automated"
+            | "is-automated=true"
+            | "is-automated=false"
+    )
+}
+
 pub async fn search_hub(args: &cli::SearchArgs) -> Result<()> {
     if args
         .format
@@ -23403,6 +23799,13 @@ pub async fn search_hub(args: &cli::SearchArgs) -> Result<()> {
     }
     if args.list_tags && !args.filter.is_empty() {
         cli::usage_errors::exit_usage_error("filters are not applicable to list tags result");
+    }
+    for f in &args.filter {
+        if !search_filter_valid(f) {
+            cli::usage_errors::exit_usage_error(format!(
+                "invalid filter {f:?}: valid filters are stars=<number>, is-official[=true|false] and is-automated[=true|false]"
+            ));
+        }
     }
 
     let mut registries_conf_insecure: HashMap<String, bool> = HashMap::new();
@@ -23774,9 +24177,14 @@ pub async fn search_hub(args: &cli::SearchArgs) -> Result<()> {
         .build();
 
     if let Ok(client) = client {
+        let page_size = if args.filter.is_empty() {
+            limit
+        } else {
+            limit.max(100)
+        };
         let resp = client
             .get("https://hub.docker.com/v2/search/repositories/")
-            .query(&[("query", &args.term), ("page_size", &limit.to_string())])
+            .query(&[("query", &args.term), ("page_size", &page_size.to_string())])
             .send()
             .await;
 
@@ -23794,15 +24202,24 @@ pub async fn search_hub(args: &cli::SearchArgs) -> Result<()> {
                                 .get("short_description")
                                 .and_then(|d| d.as_str())
                                 .unwrap_or("");
-                            let stars = item
-                                .get("star_count")
-                                .and_then(|s| s.as_i64())
-                                .unwrap_or(0)
-                                .to_string();
+                            let stars =
+                                item.get("star_count").and_then(|s| s.as_i64()).unwrap_or(0);
                             let is_official = item
                                 .get("is_official")
                                 .and_then(|o| o.as_bool())
                                 .unwrap_or(false);
+                            let is_automated = item
+                                .get("is_automated")
+                                .and_then(|o| o.as_bool())
+                                .unwrap_or(false);
+                            if !search_filter_matches(
+                                &args.filter,
+                                stars,
+                                is_official,
+                                is_automated,
+                            ) {
+                                continue;
+                            }
                             let off = if is_official { "[OK]" } else { "" };
                             if !name.is_empty() {
                                 found_online = true;
@@ -23881,7 +24298,14 @@ pub async fn search_hub(args: &cli::SearchArgs) -> Result<()> {
             if count >= limit {
                 break;
             }
-            if name.contains(&term_lower) || desc.to_lowercase().contains(&term_lower) {
+            if (name.contains(&term_lower) || desc.to_lowercase().contains(&term_lower))
+                && search_filter_matches(
+                    &args.filter,
+                    stars.parse::<i64>().unwrap_or(0),
+                    off == "[OK]",
+                    false,
+                )
+            {
                 println!(
                     "{:<24} {:<50} {:<8} {:<10}",
                     name,
@@ -33161,6 +33585,16 @@ fn run_save_command(args: &cli::SaveArgs) -> Result<()> {
             ));
         }
     }
+    if let Some(fmt) = args.format.as_deref() {
+        if !matches!(
+            fmt,
+            "docker-archive" | "oci-archive" | "docker-dir" | "oci-dir"
+        ) {
+            cli::usage_errors::exit_usage_error(format!(
+                "invalid format {fmt:?}: valid formats are \"docker-archive\", \"oci-archive\", \"docker-dir\" and \"oci-dir\""
+            ));
+        }
+    }
     if args.compress && !matches!(args.format.as_deref(), Some("docker-dir") | Some("oci-dir")) {
         cli::usage_errors::exit_usage_error(
             "--compress can only be set when --format is 'docker-dir'",
@@ -36419,6 +36853,57 @@ mod tests {
     }
 
     #[test]
+    #[test]
+    fn search_filters_match_stars_and_official() {
+        let f = vec!["stars=100000".to_string()];
+        assert!(!search_filter_matches(&f, 11587, true, false));
+        assert!(search_filter_matches(&f, 100000, true, false));
+        let f = vec!["is-official=true".to_string()];
+        assert!(search_filter_matches(&f, 1, true, false));
+        assert!(!search_filter_matches(&f, 1, false, false));
+        let f = vec!["is-automated=false".to_string()];
+        assert!(search_filter_matches(&f, 1, false, false));
+        assert!(!search_filter_matches(&f, 1, false, true));
+        assert!(search_filter_valid("stars=10"));
+        assert!(search_filter_valid("is-official"));
+        assert!(!search_filter_valid("bogus=1"));
+        assert!(!search_filter_valid("stars=abc"));
+    }
+
+    #[test]
+    fn log_details_prefix_uses_named_env_and_labels() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("labels.json"),
+            serde_json::json!(["det=labval"]).to_string(),
+        )
+        .unwrap();
+        let mut annotations = HashMap::new();
+        annotations.insert(
+            "boxr.log_env".to_string(),
+            serde_json::json!(["MYDETAIL"]).to_string(),
+        );
+        annotations.insert(
+            "boxr.log_label_names".to_string(),
+            serde_json::json!(["det"]).to_string(),
+        );
+        let mut spec: Spec = serde_json::from_value(serde_json::json!({
+            "ociVersion": "1.0.0",
+            "process": {"terminal": false, "user": {"uid": 0, "gid": 0},
+                        "args": ["echo"], "env": ["MYDETAIL=detailval"], "cwd": "/"},
+            "root": {"path": "rootfs", "readonly": false}, "mounts": []
+        }))
+        .unwrap();
+        spec.annotations = Some(annotations.clone());
+        let prefix = log_details_prefix(&annotations, Some(&spec), dir.path());
+        assert_eq!(prefix, "MYDETAIL=detailval,det=labval ");
+        assert_eq!(
+            log_details_prefix(&HashMap::new(), Some(&spec), dir.path()),
+            ""
+        );
+    }
+
+    #[test]
     fn test_log_size_display_podman_parity() {
         assert_eq!(human_size_si(400_000_000), "400MB");
         assert_eq!(human_size_si(8_000), "8kB");
@@ -36702,6 +37187,33 @@ mod tests {
         assert_eq!(parse_env_file_line("# comment"), None);
         assert_eq!(parse_env_file_line("   "), None);
         assert_eq!(parse_env_file_line("BARE_KEY").as_deref(), Some("BARE_KEY"));
+    }
+
+    #[test]
+    #[test]
+    fn cycle21_hostname_mac_userns_validation() {
+        assert!(is_valid_hostname("web-1"));
+        assert!(is_valid_hostname("web.example.com"));
+        assert!(!is_valid_hostname("-bad-"));
+        assert!(!is_valid_hostname("bad_name!"));
+        assert!(!is_valid_hostname("bad..name"));
+        assert!(!is_valid_hostname("-"));
+        assert!(is_valid_mac_address("02:42:ac:11:00:02"));
+        assert!(!is_valid_mac_address("bogus"));
+        assert!(!is_valid_mac_address("02:42:ac:11:00"));
+        assert!(!is_valid_mac_address("zz:42:ac:11:00:02"));
+        assert!(validate_userns_value("host").is_ok());
+        assert!(validate_userns_value("keep-id").is_ok());
+        assert!(validate_userns_value("keep-id:uid=1000,gid=1000").is_ok());
+        assert!(validate_userns_value("auto:size=65536").is_ok());
+        assert!(validate_userns_value("nomap").is_ok());
+        assert!(validate_userns_value("container:abc").is_ok());
+        assert!(validate_userns_value("ns:/proc/1/ns/user").is_ok());
+        assert!(validate_userns_value("bogus").is_err());
+        assert!(validate_userns_value("keep-id:uid=abc").is_err());
+        assert!(validate_userns_value("nomap:foo").is_err());
+        assert!(validate_userns_value("auto:size=abc").is_err());
+        assert!(validate_userns_value("container:").is_err());
     }
 
     #[test]

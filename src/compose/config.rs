@@ -656,6 +656,19 @@ impl DependsOnConfig {
         }
     }
 
+    /// True when this depends_on entry asks for the dependent service
+    /// to restart when `dep` restarts (`restart: true`).
+    pub fn restart_on_dependency(&self, dep: &str) -> bool {
+        match self {
+            DependsOnConfig::List(_) => false,
+            DependsOnConfig::Map(map) => map
+                .get(dep)
+                .and_then(|v| v.get("restart"))
+                .and_then(|r| r.as_bool())
+                .unwrap_or(false),
+        }
+    }
+
     /// Long syntax conditions: service_started (default),
     /// service_healthy, or service_completed_successfully.
     pub fn conditions(&self) -> Vec<(String, String)> {
