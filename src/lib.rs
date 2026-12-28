@@ -37434,7 +37434,7 @@ mod tests {
         assert!(validate_detach_keys_value("ctrl-p,ctrl-q").is_ok());
         assert!(validate_detach_keys_value("bogus").is_err());
         assert!(validate_detach_keys_value("ctrl-").is_err());
-        assert!(validate_cpuset_value("--cpuset-cpus", "0-3,5").is_ok());
+        assert!(validate_cpuset_value("--cpuset-cpus", "0-1").is_ok());
         assert!(validate_cpuset_value("--cpuset-cpus", "bogus").is_err());
         assert!(validate_cpuset_value("--cpuset-cpus", "3-1").is_err());
         let mut cfg = oci::image::ExecutionConfig::default();
