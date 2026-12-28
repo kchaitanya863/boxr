@@ -1154,7 +1154,7 @@ pub async fn run_cli(cli: Cli) -> Result<i32> {
                 target_auth,
                 args.registry_auth.tls_verify,
             );
-            if server.starts_with("localhost:") || server.starts_with("127.0.0.1:") {
+            {
                 let client = RegistryClient::for_registry(server);
                 if let Err(e) = client.verify_login(server, &username, &password).await {
                     cli::usage_errors::exit_usage_error(e.to_string());
@@ -1410,6 +1410,12 @@ pub async fn run_cli(cli: Cli) -> Result<i32> {
                         println!("{}", c.id);
                     }
                 } else if let Some(target) = &cl_args.container {
+                    if store.find(target).is_none() {
+                        cli::usage_errors::exit_usage_error(format!(
+                            "no container with name or ID {:?} found: no such container",
+                            target
+                        ));
+                    }
                     if let Some(c) = store.find(target) {
                         if !matches!(c.status, ContainerStatus::Running | ContainerStatus::Paused) {
                             let _ = mount::MountManager::new().unmount_container(&c.id);
@@ -4521,7 +4527,78 @@ async fn prepare_run_pod(args: &mut RunArgs) -> Result<Option<String>> {
 /// Reject flag values boxr cannot honour instead of silently ignoring
 /// them, so a typo does not look like a capability, runtime, GPU, or
 /// sysctl is in effect (issue #557).
+
+fn valid_env_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        && !name.chars().next().is_some_and(|c| c.is_ascii_digit())
+}
+
+fn validate_env_entries(entries: &[String], flag: &str) -> Result<()> {
+    for entry in entries {
+        let name = entry.split('=').next().unwrap_or("").trim();
+        if !valid_env_name(name) {
+            cli::usage_errors::bail_usage!(format!(
+                "invalid environment variable {:?} for {}: name must not be empty and may only contain letters, digits, and underscores",
+                entry, flag
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_detach_keys_value(raw: &str) -> Result<()> {
+    let valid_part = |part: &str| {
+        let part = part.trim().to_ascii_lowercase();
+        if let Some(key) = part.strip_prefix("ctrl-") {
+            key.len() == 1
+                && key
+                    .chars()
+                    .all(|c| c.is_ascii_alphabetic() || c == '[' || c == ']')
+        } else {
+            part.len() == 1
+        }
+    };
+    if raw.trim().is_empty() || !raw.split(',').all(valid_part) {
+        cli::usage_errors::bail_usage!(format!(
+            "invalid detach keys {:?}: expected a sequence such as ctrl-p,ctrl-q",
+            raw
+        ));
+    }
+    Ok(())
+}
+
+fn validate_cpuset_value(flag: &str, raw: &str) -> Result<()> {
+    let ok = !raw.trim().is_empty()
+        && raw.split(',').all(|part| {
+            let part = part.trim();
+            if let Some((a, b)) = part.split_once('-') {
+                matches!((a.parse::<u32>(), b.parse::<u32>()), (Ok(a), Ok(b)) if a <= b)
+            } else {
+                part.parse::<u32>().is_ok()
+            }
+        });
+    if !ok {
+        cli::usage_errors::bail_usage!(format!(
+            "invalid {} value {:?}: expected a cpu list such as 0-3 or 0,2",
+            flag, raw
+        ));
+    }
+    Ok(())
+}
+
 fn validate_run_flag_values(args: &RunArgs) -> Result<()> {
+    validate_env_entries(&args.env, "--env")?;
+    validate_env_entries(&args.env_merge, "--env-merge")?;
+    for label in &args.labels {
+        let key = label.split('=').next().unwrap_or("").trim();
+        if key.is_empty() {
+            cli::usage_errors::bail_usage!(format!(
+                "invalid label {:?}: label key must not be empty",
+                label
+            ));
+        }
+    }
     let known_caps = security::CapabilityProfile::all_known_caps();
     for (flag, caps) in [("--cap-add", &args.cap_add), ("--cap-drop", &args.cap_drop)] {
         for cap in caps {
@@ -9128,6 +9205,10 @@ fn container_logs_multi(args: &LogsArgs) -> Result<()> {
 }
 
 pub fn exec_container(args: &ExecArgs) -> Result<i32> {
+    if let Some(keys) = args.detach_keys.as_deref() {
+        validate_detach_keys_value(keys)?;
+    }
+    validate_env_entries(&args.env, "--env")?;
     if args.latest && args.cidfile.is_some() {
         cli::usage_errors::exit_usage_error("--latest and --cidfile can not be used together");
     }
@@ -14960,6 +15041,107 @@ fn resolve_dockerfile_in_context(context_dir: &Path, file: &str) -> PathBuf {
 }
 
 pub async fn build_image(args: BuildArgs) -> Result<()> {
+    if args.jobs == Some(0) {
+        cli::usage_errors::exit_usage_error("invalid --jobs value 0: must be at least 1");
+    }
+    for (flag, val) in [("--memory", &args.memory), ("--shm-size", &args.shm_size)] {
+        if let Some(v) = val.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
+            match cgroups::ResourceLimits::parse_memory(v) {
+                Ok(n) if n > 0 => {}
+                _ => cli::usage_errors::exit_usage_error(format!(
+                    "invalid {} value {:?}: expected a positive size such as 64m",
+                    flag, v
+                )),
+            }
+        }
+    }
+    if let Some(layers) = args
+        .layers
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+    {
+        if !matches!(layers.to_ascii_lowercase().as_str(), "true" | "false") {
+            cli::usage_errors::exit_usage_error(format!(
+                "invalid --layers value {:?}: expected true or false",
+                layers
+            ));
+        }
+    }
+    if let Some(cpuset) = args.cpuset_cpus.as_deref().filter(|v| !v.trim().is_empty()) {
+        validate_cpuset_value("--cpuset-cpus", cpuset)?;
+    }
+    if let Some(cpuset) = args.cpuset_mems.as_deref().filter(|v| !v.trim().is_empty()) {
+        validate_cpuset_value("--cpuset-mems", cpuset)?;
+    }
+    validate_env_entries(&args.build_args, "--build-arg")?;
+    for secret in &args.secret {
+        let mut id: Option<&str> = None;
+        let mut src: Option<&str> = None;
+        let mut env_name: Option<&str> = None;
+        let mut bad: Option<String> = None;
+        for part in secret.split(',') {
+            match part.split_once('=') {
+                Some(("id", v)) if !v.trim().is_empty() => id = Some(v.trim()),
+                Some(("src", v)) if !v.trim().is_empty() => src = Some(v.trim()),
+                Some(("env", v)) if valid_env_name(v.trim()) => env_name = Some(v.trim()),
+                Some(("type", "file")) | Some(("type", "env")) => {}
+                Some(("required", "true")) | Some(("required", "false")) => {}
+                _ => bad = Some(part.to_string()),
+            }
+        }
+        if let Some(part) = bad {
+            cli::usage_errors::exit_usage_error(format!(
+                "invalid --secret {:?}: unknown or malformed option {:?}, expected id=<name> with src=<path> or env=<name>",
+                secret, part
+            ));
+        }
+        if id.is_none() {
+            cli::usage_errors::exit_usage_error(format!(
+                "invalid --secret {:?}: missing required id",
+                secret
+            ));
+        }
+        if src.is_none() && env_name.is_none() {
+            cli::usage_errors::exit_usage_error(format!(
+                "invalid --secret {:?}: expected src=<path> or env=<name>",
+                secret
+            ));
+        }
+        if let Some(path) = src {
+            if !Path::new(path).exists() {
+                cli::usage_errors::exit_usage_error(format!(
+                    "invalid --secret {:?}: source file {} does not exist",
+                    secret, path
+                ));
+            }
+        }
+    }
+    for ssh in &args.ssh {
+        let (id, path) = match ssh.split_once('=') {
+            Some((i, p)) => (i.trim(), Some(p.trim())),
+            None => (ssh.trim(), None),
+        };
+        if id.is_empty() || id.contains(char::is_whitespace) {
+            cli::usage_errors::exit_usage_error(format!(
+                "invalid --ssh {:?}: expected an id, optionally with =<socket path>",
+                ssh
+            ));
+        }
+        if let Some(path) = path {
+            if path.is_empty() || !Path::new(path).exists() {
+                cli::usage_errors::exit_usage_error(format!(
+                    "invalid --ssh {:?}: socket path {} does not exist",
+                    ssh, path
+                ));
+            }
+        } else if std::env::var_os("SSH_AUTH_SOCK").is_none() {
+            cli::usage_errors::exit_usage_error(format!(
+                "invalid --ssh {:?}: no SSH agent socket available, set SSH_AUTH_SOCK or pass --ssh {}=<socket path>",
+                ssh, id
+            ));
+        }
+    }
     if args.squash && args.squash_all {
         cli::usage_errors::exit_usage_error("cannot specify --squash-all with --squash");
     }
@@ -22540,7 +22722,10 @@ pub fn export_container(args: &cli::ExportArgs) -> Result<()> {
 /// Apply `import --change` Dockerfile-style instructions to an image
 /// config. The instruction is the first word; the rest is its argument,
 /// so `ENV A=1` and `LABEL team=blue` keep their key/value pairs intact.
-fn apply_import_changes(exec_config: &mut oci::image::ExecutionConfig, changes: &[String]) {
+fn apply_import_changes(
+    exec_config: &mut oci::image::ExecutionConfig,
+    changes: &[String],
+) -> Result<()> {
     for ch in changes {
         let ch = ch.trim();
         let (key, val) = match ch.split_once(char::is_whitespace) {
@@ -22572,21 +22757,61 @@ fn apply_import_changes(exec_config: &mut oci::image::ExecutionConfig, changes: 
         } else if key.eq_ignore_ascii_case("WORKDIR") {
             exec_config.working_dir = Some(val.to_string());
         } else if key.eq_ignore_ascii_case("ENV") {
+            if val.trim_start().starts_with('=') {
+                return Err(anyhow!(
+                    "invalid ENV change {:?}: environment variable name must not be empty",
+                    ch
+                ));
+            }
             let mut env = exec_config.env.take().unwrap_or_default();
             for (k, v) in builder::parser::parse_key_value_pairs(val) {
+                if !valid_env_name(k.trim()) {
+                    return Err(anyhow!(
+                        "invalid ENV change {:?}: environment variable name must not be empty",
+                        ch
+                    ));
+                }
                 env.retain(|e| e.split('=').next() != Some(k.as_str()));
                 env.push(format!("{}={}", k, v));
             }
             exec_config.env = Some(env);
         } else if key.eq_ignore_ascii_case("LABEL") {
+            if val.trim_start().starts_with('=') {
+                return Err(anyhow!(
+                    "invalid LABEL change {:?}: label key must not be empty",
+                    ch
+                ));
+            }
             let mut labels = exec_config.labels.take().unwrap_or_default();
             for (k, v) in builder::parser::parse_key_value_pairs(val) {
+                if k.trim().is_empty() {
+                    return Err(anyhow!(
+                        "invalid LABEL change {:?}: label key must not be empty",
+                        ch
+                    ));
+                }
                 labels.insert(k, v);
             }
             exec_config.labels = Some(labels);
         } else if key.eq_ignore_ascii_case("EXPOSE") {
             let mut ports = exec_config.exposed_ports.take().unwrap_or_default();
             for port in val.split_whitespace() {
+                let (num, proto) = match port.split_once('/') {
+                    Some((n, pr)) => (n, pr.to_ascii_lowercase()),
+                    None => (port, "tcp".to_string()),
+                };
+                let range_ok = num.split_once('-').is_some_and(|(a, b)| {
+                    matches!((a.parse::<u16>(), b.parse::<u16>()), (Ok(a), Ok(b)) if a >= 1 && a <= b)
+                });
+                if !(num.parse::<u16>().is_ok_and(|n| n >= 1) || range_ok)
+                    || !matches!(proto.as_str(), "tcp" | "udp" | "sctp")
+                {
+                    return Err(anyhow!(
+                        "invalid EXPOSE change {:?}: {:?} is not a valid port",
+                        ch,
+                        port
+                    ));
+                }
                 let key = if port.contains('/') {
                     port.to_string()
                 } else {
@@ -22611,9 +22836,16 @@ fn apply_import_changes(exec_config: &mut oci::image::ExecutionConfig, changes: 
             on_build.push(val.to_string());
             exec_config.on_build = Some(on_build);
         } else if key.eq_ignore_ascii_case("STOPSIGNAL") {
+            if !builder::parser::valid_signal_name(val) {
+                return Err(anyhow!(
+                    "invalid STOPSIGNAL change {:?}: not a known signal",
+                    ch
+                ));
+            }
             exec_config.stop_signal = Some(val.to_string());
         }
     }
+    Ok(())
 }
 
 pub fn import_image(args: &cli::ImportArgs) -> Result<()> {
@@ -22679,7 +22911,7 @@ pub fn import_image(args: &cli::ImportArgs) -> Result<()> {
     );
 
     let mut exec_config = oci::image::ExecutionConfig::default();
-    apply_import_changes(&mut exec_config, &args.change);
+    apply_import_changes(&mut exec_config, &args.change)?;
 
     let mut history = Vec::new();
     if let Some(msg) = &args.message {
@@ -29365,6 +29597,29 @@ pub async fn handle_pod(args: PodSubcommands, output_policy: &CliOutputPolicy) -
                 infra_conmon_pidfile,
                 pod,
             } = create_args;
+            if let Some(cpus_val) = cpus.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
+                match cpus_val.parse::<f64>() {
+                    Ok(n) if n > 0.0 => {}
+                    _ => cli::usage_errors::exit_usage_error(format!(
+                        "invalid --cpus value {:?}: expected a positive number",
+                        cpus_val
+                    )),
+                }
+            }
+            for (flag, val) in [("--memory", &memory), ("--shm-size", &shm_size)] {
+                if let Some(v) = val.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
+                    match cgroups::ResourceLimits::parse_memory(v) {
+                        Ok(n) if n > 0 => {}
+                        _ => cli::usage_errors::exit_usage_error(format!(
+                            "invalid {} value {:?}: expected a positive size such as 64m",
+                            flag, v
+                        )),
+                    }
+                }
+            }
+            if let Some(cpuset) = cpuset_cpus.as_deref().filter(|v| !v.trim().is_empty()) {
+                validate_cpuset_value("--cpuset-cpus", cpuset)?;
+            }
             let pod_name = name.or(pod);
             if replace && pod_name.is_none() {
                 cli::usage_errors::exit_usage_error("cannot replace pod without --name being set");
@@ -32779,6 +33034,9 @@ pub fn sign_image_with_opts(
         let short = clean_img.rsplit('/').next().unwrap_or(clean_img);
         find_image_with_shortname(&i_store, short, None)
     });
+    if img_opt.is_none() {
+        cli::usage_errors::exit_usage_error(format!("{}: image not known", image));
+    }
 
     let base_dir = directory
         .map(PathBuf::from)
@@ -35751,7 +36009,8 @@ mod tests {
                 "WORKDIR /app".to_string(),
                 "CMD [\"cat\", \"/hello.txt\"]".to_string(),
             ],
-        );
+        )
+        .unwrap();
         let env = cfg.env.unwrap();
         assert!(env.contains(&"IMPORTED=yes".to_string()), "{env:?}");
         assert!(env.contains(&"OTHER=2".to_string()), "{env:?}");
@@ -35768,6 +36027,26 @@ mod tests {
             cfg.cmd.unwrap(),
             vec!["cat".to_string(), "/hello.txt".to_string()]
         );
+    }
+
+    #[test]
+    fn cycle24_validation_rejects_bogus_values() {
+        assert!(valid_env_name("FOO_1"));
+        assert!(!valid_env_name(""));
+        assert!(!valid_env_name("=value"));
+        assert!(validate_env_entries(&["=value".to_string()], "--env").is_err());
+        assert!(validate_env_entries(&["FOO=bar".to_string()], "--env").is_ok());
+        assert!(validate_detach_keys_value("ctrl-p,ctrl-q").is_ok());
+        assert!(validate_detach_keys_value("bogus").is_err());
+        assert!(validate_detach_keys_value("ctrl-").is_err());
+        assert!(validate_cpuset_value("--cpuset-cpus", "0-3,5").is_ok());
+        assert!(validate_cpuset_value("--cpuset-cpus", "bogus").is_err());
+        assert!(validate_cpuset_value("--cpuset-cpus", "3-1").is_err());
+        let mut cfg = oci::image::ExecutionConfig::default();
+        assert!(apply_import_changes(&mut cfg, &["EXPOSE bogus".to_string()]).is_err());
+        assert!(apply_import_changes(&mut cfg, &["STOPSIGNAL BOGUS".to_string()]).is_err());
+        assert!(apply_import_changes(&mut cfg, &["ENV =value".to_string()]).is_err());
+        assert!(apply_import_changes(&mut cfg, &["EXPOSE 8080/udp".to_string()]).is_ok());
     }
 
     #[test]

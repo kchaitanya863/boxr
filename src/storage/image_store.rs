@@ -1158,6 +1158,12 @@ impl ImageStore {
                 let mut envs = exec.env.take().unwrap_or_default();
                 if let Some((ek, ev)) = val.split_once('=').or_else(|| val.split_once(' ')) {
                     let ek = ek.trim();
+                    if ek.is_empty() || !ek.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+                        return Err(anyhow!(
+                            "applying changes: invalid ENV change {:?}: environment variable name must not be empty",
+                            val
+                        ));
+                    }
                     let ev = ev.trim().trim_matches('"');
                     envs.retain(|e| !e.starts_with(&format!("{ek}=")));
                     envs.push(format!("{ek}={ev}"));
@@ -1166,6 +1172,22 @@ impl ImageStore {
             } else if key.eq_ignore_ascii_case("EXPOSE") {
                 let mut exp = exec.exposed_ports.take().unwrap_or_default();
                 for p in val.split_whitespace() {
+                    let (num, proto) = match p.split_once('/') {
+                        Some((n, pr)) => (n, pr.to_ascii_lowercase()),
+                        None => (p, "tcp".to_string()),
+                    };
+                    let range_ok = num.split_once('-').is_some_and(|(a, b)| {
+                        matches!((a.parse::<u16>(), b.parse::<u16>()), (Ok(a), Ok(b)) if a >= 1 && a <= b)
+                    });
+                    if !(num.parse::<u16>().is_ok_and(|n| n >= 1) || range_ok)
+                        || !matches!(proto.as_str(), "tcp" | "udp" | "sctp")
+                    {
+                        return Err(anyhow!(
+                            "applying changes: invalid EXPOSE change {:?}: {:?} is not a valid port",
+                            val,
+                            p
+                        ));
+                    }
                     let k = if p.contains('/') {
                         p.to_string()
                     } else {
@@ -1191,6 +1213,12 @@ impl ImageStore {
                 }
                 exec.volumes = Some(vols);
             } else if key.eq_ignore_ascii_case("STOPSIGNAL") {
+                if !crate::builder::parser::valid_signal_name(val) {
+                    return Err(anyhow!(
+                        "applying changes: invalid STOPSIGNAL change {:?}: not a known signal",
+                        val
+                    ));
+                }
                 let sig = if val == "51" {
                     "SIGRTMAX-13".to_string()
                 } else {

@@ -1677,6 +1677,22 @@ impl ImageBuilder {
                             run_args.push(effective_cmd.clone());
                         }
                         let mut spec = build_run_spec(&current_config, &run_args);
+                        if let Some(user_spec) = current_config
+                            .user
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|u| !u.is_empty())
+                        {
+                            let (uid, gid) = resolve_build_user(&bundle_rootfs, user_spec)?;
+                            spec.process.user.uid = uid;
+                            spec.process.user.gid = gid;
+                            let uname = user_spec.split(':').next().unwrap_or(user_spec);
+                            spec.process.user.username = if uname.parse::<u32>().is_ok() {
+                                None
+                            } else {
+                                Some(uname.to_string())
+                            };
+                        }
                         if cap_drop_raw.is_some() || cap_add_raw.is_some() {
                             let drops: Vec<String> = cap_drop_raw
                                 .as_deref()
@@ -3269,6 +3285,75 @@ fn ensure_workdir_exists(rootfs: &Path, workdir: Option<&str>) {
 
 /// Spec for a build RUN step. `run_args` is already the full argv, so the
 /// inherited ENTRYPOINT/CMD must not be prepended; env and workdir are kept.
+fn resolve_build_user(rootfs: &Path, spec: &str) -> Result<(u32, u32)> {
+    let passwd = fs::read_to_string(rootfs.join("etc/passwd")).unwrap_or_default();
+    let group = fs::read_to_string(rootfs.join("etc/group")).unwrap_or_default();
+    let lookup_user = |name: &str| -> Option<(u32, u32)> {
+        passwd.lines().find_map(|line| {
+            let parts: Vec<&str> = line.split(':').collect();
+            if parts.len() >= 4 && parts[0] == name {
+                match (parts[2].parse::<u32>(), parts[3].parse::<u32>()) {
+                    (Ok(uid), Ok(gid)) => Some((uid, gid)),
+                    _ => None,
+                }
+            } else {
+                None
+            }
+        })
+    };
+    let lookup_group = |name: &str| -> Option<u32> {
+        group.lines().find_map(|line| {
+            let parts: Vec<&str> = line.split(':').collect();
+            if parts.len() >= 3 && parts[0] == name {
+                parts[2].parse::<u32>().ok()
+            } else {
+                None
+            }
+        })
+    };
+    let (user_part, group_part) = match spec.split_once(':') {
+        Some((u, g)) => (u.trim(), Some(g.trim())),
+        None => (spec.trim(), None),
+    };
+    let (uid, primary_gid) = if let Ok(uid) = user_part.parse::<u32>() {
+        let gid = passwd
+            .lines()
+            .find_map(|line| {
+                let parts: Vec<&str> = line.split(':').collect();
+                if parts.len() >= 4 && parts[2] == user_part {
+                    parts[3].parse::<u32>().ok()
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(0);
+        (uid, gid)
+    } else if let Some(found) = lookup_user(user_part) {
+        found
+    } else {
+        return Err(anyhow!(
+            "unable to find user {}: no matching entries in passwd file",
+            user_part
+        ));
+    };
+    let gid = match group_part {
+        None => primary_gid,
+        Some(g) => {
+            if let Ok(gid) = g.parse::<u32>() {
+                gid
+            } else if let Some(gid) = lookup_group(g) {
+                gid
+            } else {
+                return Err(anyhow!(
+                    "unable to find group {}: no matching entries in group file",
+                    g
+                ));
+            }
+        }
+    };
+    Ok((uid, gid))
+}
+
 fn build_run_spec(config: &ExecutionConfig, run_args: &[String]) -> Spec {
     let mut cfg = config.clone();
     cfg.entrypoint = None;
