@@ -538,6 +538,7 @@ pub fn reconstruct_k8s_lines_with_stream(
 fn write_stream_lines(
     lines: &[(bool, DateTime<FixedOffset>, Vec<u8>)],
     timestamps: bool,
+    details_prefix: &str,
 ) -> Result<()> {
     // Write line by line, flushing each, so stdout and stderr lines keep
     // their stored interleaving when both go to the same terminal or file,
@@ -548,6 +549,7 @@ fn write_stream_lines(
             text.push_str(&ts.to_rfc3339_opts(chrono::SecondsFormat::Nanos, false));
             text.push(' ');
         }
+        text.push_str(details_prefix);
         text.push_str(&String::from_utf8_lossy(line));
         text.push('\n');
         if *is_stderr {
@@ -784,6 +786,24 @@ pub fn wait_k8s_log_quiescent(bundle_path: &Path) {
     }
 }
 
+/// Prefix every line of log text with the `--details` prefix.
+fn prefix_log_text(text: &str, prefix: &str) -> String {
+    if prefix.is_empty() || text.is_empty() {
+        return text.to_string();
+    }
+    let trailing_newline = text.ends_with('\n');
+    let mut out = text
+        .trim_end_matches('\n')
+        .split('\n')
+        .map(|line| format!("{prefix}{line}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    if trailing_newline {
+        out.push('\n');
+    }
+    out
+}
+
 pub fn stream_k8s_container_logs(
     path: &Path,
     since: Option<&str>,
@@ -791,11 +811,12 @@ pub fn stream_k8s_container_logs(
     tail: Option<usize>,
     follow: bool,
     timestamps: bool,
+    details_prefix: &str,
     mut is_running: impl FnMut() -> bool,
 ) -> Result<()> {
     validate_logs_time_filters(since, until)?;
     let print_lines = |lines: &[(bool, DateTime<FixedOffset>, Vec<u8>)]| -> Result<()> {
-        write_stream_lines(lines, timestamps)
+        write_stream_lines(lines, timestamps, details_prefix)
     };
 
     if !follow {
@@ -809,9 +830,22 @@ pub fn stream_k8s_container_logs(
                     lines = lines.split_off(lines.len() - n);
                 }
             }
-            return write_stream_lines(&lines, timestamps);
+            return write_stream_lines(&lines, timestamps, details_prefix);
         }
         let text = read_log_output_opts(path, since, until, tail, timestamps)?;
+        // With timestamps each line already starts with its timestamp;
+        // the details prefix goes after it, like Docker.
+        let text = if timestamps && !details_prefix.is_empty() {
+            text.lines()
+                .map(|line| match line.split_once(' ') {
+                    Some((ts, rest)) => format!("{ts} {details_prefix}{rest}"),
+                    None => format!("{details_prefix}{line}"),
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        } else {
+            prefix_log_text(&text, details_prefix)
+        };
         return write_log_text_opts(&text, false, false);
     }
 
@@ -893,6 +927,13 @@ pub fn stream_k8s_container_logs(
 }
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn prefix_log_text_prefixes_every_line() {
+        assert_eq!(super::prefix_log_text("a\nb\n", "k=v "), "k=v a\nk=v b\n");
+        assert_eq!(super::prefix_log_text("a", "k=v "), "k=v a");
+        assert_eq!(super::prefix_log_text("a\n", ""), "a\n");
+        assert_eq!(super::prefix_log_text("", "k=v "), "");
+    }
     use super::*;
     use std::io::Write;
     use tempfile::NamedTempFile;

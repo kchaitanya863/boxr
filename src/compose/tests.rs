@@ -1018,3 +1018,28 @@ services:
         .unwrap_err();
     assert_eq!(err.to_string(), "no such service: nope");
 }
+
+#[test]
+fn depends_on_restart_true_is_detected() {
+    let project = ComposeProject::from_str(
+        "services:\n  db:\n    image: alpine\n  app:\n    image: alpine\n    depends_on:\n      db:\n        condition: service_started\n        restart: true\n  plain:\n    image: alpine\n    depends_on:\n      - db\n",
+        "c20test",
+    )
+    .unwrap();
+    let app = &project.compose.services["app"];
+    assert!(app.depends_on.as_ref().unwrap().restart_on_dependency("db"));
+    assert!(
+        !app.depends_on
+            .as_ref()
+            .unwrap()
+            .restart_on_dependency("other")
+    );
+    let plain = &project.compose.services["plain"];
+    assert!(
+        !plain
+            .depends_on
+            .as_ref()
+            .unwrap()
+            .restart_on_dependency("db")
+    );
+}

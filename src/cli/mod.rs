@@ -773,6 +773,8 @@ pub fn preprocess_argv(argv: Vec<String>) -> Vec<String> {
                             | "--dns"
                             | "--dns-search"
                             | "--dns-option"
+                            | "--dns-opt"
+                            | "--detach-keys"
                             | "--device"
                             | "--cdi-spec-dir"
                             | "--tmpfs"

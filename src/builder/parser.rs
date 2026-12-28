@@ -20,6 +20,7 @@ pub enum Instruction {
     Add {
         chown: Option<String>,
         chmod: Option<String>,
+        checksum: Option<String>,
         src: Vec<String>,
         dest: String,
     },
@@ -53,6 +54,83 @@ pub enum Instruction {
     StopSignal(String),
     Shell(Vec<String>),
     OnBuild(Box<Instruction>),
+}
+
+pub fn valid_signal_name(raw: &str) -> bool {
+    let t = raw.trim();
+    if let Ok(n) = t.parse::<i64>() {
+        return (1..=64).contains(&n);
+    }
+    let name = t.to_ascii_uppercase();
+    let name = name.strip_prefix("SIG").unwrap_or(&name);
+    matches!(
+        name,
+        "HUP"
+            | "INT"
+            | "QUIT"
+            | "ILL"
+            | "TRAP"
+            | "ABRT"
+            | "IOT"
+            | "BUS"
+            | "FPE"
+            | "KILL"
+            | "USR1"
+            | "SEGV"
+            | "USR2"
+            | "PIPE"
+            | "ALRM"
+            | "TERM"
+            | "STKFLT"
+            | "CHLD"
+            | "CONT"
+            | "STOP"
+            | "TSTP"
+            | "TTIN"
+            | "TTOU"
+            | "URG"
+            | "XCPU"
+            | "XFSZ"
+            | "VTALRM"
+            | "PROF"
+            | "WINCH"
+            | "IO"
+            | "POLL"
+            | "LOST"
+            | "PWR"
+            | "SYS"
+            | "UNUSED"
+            | "RTMIN"
+            | "RTMAX"
+    ) || name
+        .strip_prefix("RTMIN+")
+        .is_some_and(|n| n.parse::<u32>().is_ok_and(|v| v <= 30))
+        || name
+            .strip_prefix("RTMAX-")
+            .is_some_and(|n| n.parse::<u32>().is_ok_and(|v| v <= 30))
+}
+
+fn parse_health_duration_secs(flag: &str, val: &str) -> Result<u64> {
+    let v = val.trim();
+    let (num, mult) = if let Some(n) = v.strip_suffix("ms") {
+        (n, 0.001f64)
+    } else if let Some(n) = v.strip_suffix('s') {
+        (n, 1.0)
+    } else if let Some(n) = v.strip_suffix('m') {
+        (n, 60.0)
+    } else if let Some(n) = v.strip_suffix('h') {
+        (n, 3600.0)
+    } else {
+        (v, 1.0)
+    };
+    match num.trim().parse::<f64>() {
+        Ok(n) if n > 0.0 => Ok((n * mult).ceil() as u64),
+        _ => Err(anyhow!(
+            "invalid HEALTHCHECK {} value {:?}: expected a positive duration such as 30s",
+            flag,
+            val
+        )),
+    }
 }
 
 pub struct DockerfileParser;
@@ -248,6 +326,7 @@ impl DockerfileParser {
                 Ok(vec![Instruction::Add {
                     chown: flags.chown,
                     chmod: flags.chmod,
+                    checksum: flags.checksum,
                     src,
                     dest,
                 }])
@@ -255,6 +334,15 @@ impl DockerfileParser {
             "WORKDIR" => Ok(vec![Instruction::Workdir(rest.to_string())]),
             "ENV" => {
                 let pairs = parse_key_value_pairs(rest);
+                if pairs.is_empty()
+                    || rest.trim_start().starts_with('=')
+                    || pairs.iter().any(|(k, _)| k.trim().is_empty())
+                {
+                    return Err(anyhow!(
+                        "invalid ENV instruction {:?}: environment variable name must not be empty",
+                        rest
+                    ));
+                }
                 let mut insts = Vec::new();
                 for (k, v) in pairs {
                     insts.push(Instruction::Env { key: k, value: v });
@@ -262,6 +350,12 @@ impl DockerfileParser {
                 Ok(insts)
             }
             "ARG" => {
+                if rest.trim().is_empty() || rest.trim_start().starts_with('=') {
+                    return Err(anyhow!(
+                        "invalid ARG instruction {:?}: argument name must not be empty",
+                        rest
+                    ));
+                }
                 if let Some((name, default)) = rest.split_once('=') {
                     Ok(vec![Instruction::Arg {
                         name: name.trim().to_string(),
@@ -275,11 +369,21 @@ impl DockerfileParser {
                 }
             }
             "CMD" => {
-                let cmd = parse_array_or_words(rest);
+                let trimmed = rest.trim();
+                let cmd = if trimmed.starts_with('[') {
+                    parse_array_or_words(trimmed)
+                } else {
+                    vec!["/bin/sh".to_string(), "-c".to_string(), trimmed.to_string()]
+                };
                 Ok(vec![Instruction::Cmd(cmd)])
             }
             "ENTRYPOINT" => {
-                let ep = parse_array_or_words(rest);
+                let trimmed = rest.trim();
+                let ep = if trimmed.starts_with('[') {
+                    parse_array_or_words(trimmed)
+                } else {
+                    vec!["/bin/sh".to_string(), "-c".to_string(), trimmed.to_string()]
+                };
                 Ok(vec![Instruction::Entrypoint(ep)])
             }
             "EXPOSE" => {
@@ -316,9 +420,23 @@ impl DockerfileParser {
                 Ok(insts)
             }
             "LABEL" => {
+                if rest.trim_start().starts_with('=') {
+                    return Err(anyhow!("LABEL key must not be empty"));
+                }
                 let pairs = parse_key_value_pairs(rest);
+                if rest.trim_start().starts_with('=')
+                    || pairs.iter().any(|(k, _)| k.trim().is_empty())
+                {
+                    return Err(anyhow!(
+                        "invalid LABEL instruction {:?}: label key must not be empty",
+                        rest
+                    ));
+                }
                 let mut insts = Vec::new();
                 for (k, v) in pairs {
+                    if k.trim().is_empty() {
+                        return Err(anyhow!("LABEL key must not be empty"));
+                    }
                     insts.push(Instruction::Label { key: k, value: v });
                 }
                 Ok(insts)
@@ -338,26 +456,35 @@ impl DockerfileParser {
                             if let Some((name, val)) = flag.split_once('=') {
                                 match name {
                                     "--interval" => {
-                                        if let Ok(secs) = val.trim_end_matches('s').parse::<u64>() {
-                                            config.interval_secs = secs;
-                                        }
+                                        config.interval_secs =
+                                            parse_health_duration_secs(name, val)?;
                                     }
                                     "--timeout" => {
-                                        if let Ok(secs) = val.trim_end_matches('s').parse::<u64>() {
-                                            config.timeout_secs = secs;
-                                        }
+                                        config.timeout_secs =
+                                            parse_health_duration_secs(name, val)?;
                                     }
                                     "--start-period" => {
-                                        if let Ok(secs) = val.trim_end_matches('s').parse::<u64>() {
-                                            config.start_period_secs = secs;
-                                        }
+                                        config.start_period_secs =
+                                            parse_health_duration_secs(name, val)?;
                                     }
-                                    "--retries" => {
-                                        if let Ok(r) = val.parse::<u32>() {
-                                            config.retries = r;
-                                        }
+                                    "--start-interval" => {
+                                        let _ = parse_health_duration_secs(name, val)?;
                                     }
-                                    _ => {}
+                                    "--retries" => match val.parse::<i64>() {
+                                        Ok(r) if r >= 1 => config.retries = r as u32,
+                                        _ => {
+                                            return Err(anyhow!(
+                                                "invalid HEALTHCHECK --retries value {:?}: expected a positive integer",
+                                                val
+                                            ));
+                                        }
+                                    },
+                                    other => {
+                                        return Err(anyhow!(
+                                            "unknown HEALTHCHECK flag {:?}",
+                                            other
+                                        ));
+                                    }
                                 }
                             }
                             current = rem.trim();
@@ -385,28 +512,35 @@ impl DockerfileParser {
             "USER" => Ok(vec![Instruction::User(rest.to_string())]),
             "VOLUME" => {
                 let vols = if rest.starts_with('[') && rest.ends_with(']') {
-                    if let Ok(vec) = serde_json::from_str::<Vec<String>>(rest) {
-                        vec
-                    } else {
-                        rest.split_whitespace()
-                            .map(|w| {
-                                let clean = w.trim_matches('"').replace('\'', "");
-                                if clean.starts_with('/') {
-                                    clean
-                                } else {
-                                    format!("/{}", clean)
-                                }
-                            })
-                            .collect()
-                    }
+                    serde_json::from_str::<Vec<String>>(rest)
+                        .map_err(|e| anyhow!("VOLUME requires a JSON array of paths: {}", e))?
                 } else {
                     parse_array_or_words(rest)
                 };
+                for v in &vols {
+                    if !v.starts_with('/') && !v.starts_with('$') {
+                        return Err(anyhow!("VOLUME path {:?} must be an absolute path", v));
+                    }
+                }
                 Ok(vec![Instruction::Volume(vols)])
             }
-            "STOPSIGNAL" => Ok(vec![Instruction::StopSignal(rest.to_string())]),
+            "STOPSIGNAL" => {
+                if !valid_signal_name(rest) {
+                    return Err(anyhow!(
+                        "invalid STOPSIGNAL {:?}: not a known signal",
+                        rest.trim()
+                    ));
+                }
+                Ok(vec![Instruction::StopSignal(rest.trim().to_string())])
+            }
             "SHELL" => {
-                let shell = parse_array_or_words(rest);
+                let trimmed = rest.trim();
+                let shell: Vec<String> = serde_json::from_str(trimmed).map_err(|_| {
+                    anyhow!("SHELL requires a JSON array, for example SHELL [\"/bin/sh\", \"-c\"]")
+                })?;
+                if shell.is_empty() || shell.iter().any(|s| s.trim().is_empty()) {
+                    return Err(anyhow!("SHELL requires a non-empty JSON array"));
+                }
                 Ok(vec![Instruction::Shell(shell)])
             }
             "ONBUILD" => {
@@ -491,6 +625,7 @@ pub struct CopyFlags {
     pub from_stage: Option<String>,
     pub chown: Option<String>,
     pub chmod: Option<String>,
+    pub checksum: Option<String>,
     pub link: bool,
     pub remainder: String,
 }
@@ -510,6 +645,7 @@ pub fn parse_copy_flags(rest: &str, allow_from: bool) -> Result<CopyFlags> {
         let name = flag.split('=').next().unwrap_or(flag);
         let known = name == "chown"
             || name == "chmod"
+            || (!allow_from && name == "checksum")
             || (allow_from && (name == "from" || name == "link"));
         if !known {
             return Err(anyhow!("unknown {} flag: --{}", instruction, name));
@@ -536,6 +672,7 @@ pub fn parse_copy_flags(rest: &str, allow_from: bool) -> Result<CopyFlags> {
             "from" => flags.from_stage = Some(value.to_string()),
             "chown" => flags.chown = Some(value.to_string()),
             "chmod" => flags.chmod = Some(value.to_string()),
+            "checksum" => flags.checksum = Some(value.to_string()),
             _ => unreachable!(),
         }
         current = remainder;
@@ -682,9 +819,29 @@ mod copy_flag_tests {
             Instruction::Add {
                 chown: Some("1000".to_string()),
                 chmod: Some("755".to_string()),
+                checksum: None,
                 src: vec!["a.tar".to_string()],
                 dest: "/app/".to_string(),
             }
+        );
+    }
+
+    #[test]
+    fn add_checksum_flag_parses() {
+        let sum = "a".repeat(64);
+        let insts = DockerfileParser::parse_str(&format!(
+            "FROM alpine\nADD --checksum=sha256:{sum} add.txt /add.txt\n"
+        ))
+        .unwrap();
+        assert!(matches!(
+            &insts[1],
+            Instruction::Add { checksum: Some(c), src, dest, .. }
+                if c == &format!("sha256:{sum}") && src == &vec!["add.txt".to_string()] && dest == "/add.txt"
+        ));
+        // --checksum is ADD-only, like BuildKit.
+        assert!(
+            DockerfileParser::parse_str("FROM alpine\nCOPY --checksum=sha256:abc f.txt /f.txt\n")
+                .is_err()
         );
     }
 

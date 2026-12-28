@@ -103,6 +103,52 @@ fn is_global_value_flag(token: &str) -> bool {
         .any(|f| *f == token || token.starts_with(&format!("{f}=")))
 }
 
+/// Validate enumerated global flag values. Podman rejects unknown
+/// storage drivers, cgroup managers, events backends, and runtimes
+/// instead of silently running with defaults.
+pub fn validate_global_flag_values(
+    opts: &PodmanGlobalOptions,
+    runtime: Option<&str>,
+) -> Result<(), String> {
+    if let Some(v) = opts.storage_driver.as_deref() {
+        if !matches!(
+            v,
+            "overlay" | "overlay2" | "vfs" | "btrfs" | "zfs" | "fuse-overlayfs"
+        ) {
+            return Err(format!(
+                "invalid --storage-driver {:?}: valid drivers are overlay, vfs, btrfs, zfs, fuse-overlayfs",
+                v
+            ));
+        }
+    }
+    if let Some(v) = opts.cgroup_manager.as_deref() {
+        if !matches!(v, "systemd" | "cgroupfs") {
+            return Err(format!(
+                "invalid --cgroup-manager {:?}: valid values are systemd and cgroupfs",
+                v
+            ));
+        }
+    }
+    if let Some(v) = opts.events_backend.as_deref() {
+        if !matches!(v, "file" | "journald" | "none") {
+            return Err(format!(
+                "invalid --events-backend {:?}: valid values are file, journald, none",
+                v
+            ));
+        }
+    }
+    if let Some(v) = runtime {
+        let v = v.trim();
+        if !v.is_empty()
+            && !matches!(v, "crun" | "runc" | "oci" | "default")
+            && !std::path::Path::new(v).exists()
+        {
+            return Err(format!("runtime {:?} not found", v));
+        }
+    }
+    Ok(())
+}
+
 pub fn parse_podman_global_options(argv: &[String]) -> PodmanGlobalOptions {
     let mut opts = PodmanGlobalOptions::default();
     let sub_idx = crate::cli::podman_subcommand_index(argv);
@@ -387,6 +433,22 @@ pub fn parse_podman_global_options(argv: &[String]) -> PodmanGlobalOptions {
         }
         i += 1;
     }
+    // A global --runtime before the subcommand is stripped without being
+    // stored, so recover its value here for validation.
+    let mut runtime_value: Option<String> = None;
+    let mut j = 1usize;
+    while j < sub_idx && j < argv.len() {
+        if let Some(v) = argv[j].strip_prefix("--runtime=") {
+            runtime_value = Some(v.to_string());
+        } else if argv[j] == "--runtime" && j + 1 < argv.len() {
+            runtime_value = Some(argv[j + 1].clone());
+        }
+        j += 1;
+    }
+    if let Err(e) = validate_global_flag_values(&opts, runtime_value.as_deref()) {
+        eprintln!("Error: {}", e);
+        std::process::exit(125);
+    }
     opts
 }
 
@@ -601,6 +663,26 @@ pub fn graph_options_from_storage_opts(opts: &[String]) -> BTreeMap<String, serd
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cycle21_global_flag_values_validated() {
+        let mut opts = PodmanGlobalOptions::default();
+        assert!(validate_global_flag_values(&opts, None).is_ok());
+        opts.storage_driver = Some("overlay".into());
+        opts.cgroup_manager = Some("systemd".into());
+        opts.events_backend = Some("journald".into());
+        assert!(validate_global_flag_values(&opts, Some("crun")).is_ok());
+        opts.storage_driver = Some("bogus".into());
+        assert!(validate_global_flag_values(&opts, None).is_err());
+        opts.storage_driver = Some("vfs".into());
+        opts.cgroup_manager = Some("bogus".into());
+        assert!(validate_global_flag_values(&opts, None).is_err());
+        opts.cgroup_manager = Some("cgroupfs".into());
+        opts.events_backend = Some("bogus".into());
+        assert!(validate_global_flag_values(&opts, None).is_err());
+        opts.events_backend = Some("file".into());
+        assert!(validate_global_flag_values(&opts, Some("bogus")).is_err());
+    }
 
     #[test]
     fn parse_root_and_volumepath() {
