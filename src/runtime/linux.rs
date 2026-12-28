@@ -910,6 +910,32 @@ struct BundleIoPolicy {
     journald_capture: Option<PathBuf>,
 }
 
+/// Open (creating if needed) the bundle stdin FIFO read-write. The
+/// read-write open never blocks and keeps a writer present, so the
+/// container stdin stays open between attach sessions.
+#[cfg(target_os = "linux")]
+fn open_stdin_fifo(bundle_path: &Path) -> Result<fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let fifo = bundle_path.join("stdin.fifo");
+    if !fifo.exists() {
+        let c_path = CString::new(fifo.as_os_str().as_encoded_bytes())
+            .map_err(|_| anyhow!("stdin fifo path contains a NUL byte"))?;
+        let rc = unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) };
+        if rc != 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() != std::io::ErrorKind::AlreadyExists {
+                return Err(err).context("creating container stdin fifo");
+            }
+        }
+    }
+    fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(&fifo)
+        .context("opening container stdin fifo")
+}
+
 fn bundle_io_policy(spec: &Spec, bundle_path: &Path) -> BundleIoPolicy {
     let ann = spec.annotations.as_ref();
     let parse_bool = |key: &str, default: bool| -> bool {
@@ -1462,6 +1488,22 @@ pub fn run_conmon_supervisor(args: &[String]) -> Result<i32> {
     cmd.arg("__internal-trampoline").arg(bundle_path);
     if detach && cri_io_enabled && io_policy.attach_stdin {
         cmd.stdin(Stdio::piped());
+    } else if detach
+        && io_policy.attach_stdin
+        && !spec_opt.as_ref().is_some_and(|sp| sp.process.terminal)
+    {
+        // Detached interactive container: stdin is a bundle FIFO held
+        // open read-write by this supervisor, so `attach` can write to
+        // it later and the container never sees EOF just because the
+        // `run -d` CLI exited.
+        match open_stdin_fifo(bundle_path) {
+            Ok(fifo) => {
+                cmd.stdin(fifo);
+            }
+            Err(_) => {
+                cmd.stdin(Stdio::null());
+            }
+        }
     } else if !detach && io_policy.attach_stdin {
         cmd.stdin(Stdio::inherit());
     } else {
@@ -2493,6 +2535,70 @@ fn apply_process_oom_score(spec: &Spec) -> Result<()> {
     Ok(())
 }
 
+/// Encode a POSIX ACL granting `uid` `perm` on a file with mode
+/// `mode`, in system.posix_acl_access xattr form.
+fn posix_acl_access_bytes(mode: u32, uid: u32, perm: u16) -> Vec<u8> {
+    // tags: USER_OBJ, USER, GROUP_OBJ, MASK, OTHER
+    let entries: [(u16, u16, u32); 5] = [
+        (0x01, ((mode >> 6) & 0o7) as u16, 0),
+        (0x02, perm, uid),
+        (0x04, ((mode >> 3) & 0o7) as u16, 0),
+        (0x10, perm, 0),
+        (0x20, (mode & 0o7) as u16, 0),
+    ];
+    let mut out = Vec::with_capacity(4 + entries.len() * 8);
+    out.extend_from_slice(&2u32.to_le_bytes()); // POSIX_ACL_XATTR_VERSION
+    for (tag, p, id) in entries {
+        out.extend_from_slice(&tag.to_le_bytes());
+        out.extend_from_slice(&p.to_le_bytes());
+        out.extend_from_slice(&id.to_le_bytes());
+    }
+    out
+}
+
+/// Grant `mapped_uid` read/write (and execute on directories and
+/// executable files) over the bundle tree via POSIX ACLs. Best
+/// effort: filesystems without ACL support keep the old behavior.
+fn grant_mapped_user_acl(bundle_path: &Path, mapped_uid: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    let mut stack = vec![bundle_path.to_path_buf()];
+    while let Some(path) = stack.pop() {
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        let ft = meta.file_type();
+        if ft.is_symlink() || (!ft.is_dir() && !ft.is_file()) {
+            continue;
+        }
+        let mode = meta.permissions().mode();
+        let perm: u16 = if ft.is_dir() || mode & 0o111 != 0 {
+            0o7
+        } else {
+            0o6
+        };
+        let acl = posix_acl_access_bytes(mode, mapped_uid, perm);
+        if let Ok(c_path) = CString::new(path.as_os_str().as_encoded_bytes()) {
+            let name = CString::new("system.posix_acl_access").unwrap();
+            unsafe {
+                libc::setxattr(
+                    c_path.as_ptr(),
+                    name.as_ptr(),
+                    acl.as_ptr() as *const libc::c_void,
+                    acl.len(),
+                    0,
+                );
+            }
+        }
+        if ft.is_dir() {
+            if let Ok(entries) = fs::read_dir(&path) {
+                for entry in entries.flatten() {
+                    stack.push(entry.path());
+                }
+            }
+        }
+    }
+}
+
 fn restrict_userns_rootfs_permissions(rootfs: &Path, bundle_path: &Path) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
 
@@ -2653,6 +2759,25 @@ pub fn run_trampoline(args: &[String]) -> Result<i32> {
     }) {
         use std::os::unix::fs::PermissionsExt;
         restrict_userns_rootfs_permissions(&abs_rootfs, bundle_path)?;
+        // With --userns auto/nomap the container root maps to a
+        // subordinate host id that does not own the bundle or rootfs
+        // (the host user does), so it cannot create the .containerenv
+        // mount target, write the exit code, or write rootfs files.
+        // Grant that mapped id access with POSIX ACLs instead of
+        // loosening modes for everyone.
+        if let Some(userns) = spec
+            .annotations
+            .as_ref()
+            .and_then(|a| a.get("boxr.userns"))
+            .filter(|u| *u == "nomap" || *u == "auto" || u.starts_with("auto:"))
+        {
+            let _ = userns;
+            if let Some(range) = crate::security::RootlessUserConfig::read_subordinate_range(false)
+            {
+                let mapped_uid = range.start.saturating_add(spec.process.user.uid);
+                grant_mapped_user_acl(bundle_path, mapped_uid);
+            }
+        }
         for m in &mounts {
             let mut m_anc = Some(m.source.as_path());
             while let Some(p) = m_anc {
@@ -5084,6 +5209,9 @@ pub fn exec_in_bundle(
     }
     if attach.interactive {
         cmd.stdin(Stdio::inherit());
+    } else {
+        // Without -i the exec session stdin is closed, like Docker.
+        cmd.stdin(Stdio::null());
     }
     match cmd.output() {
         Ok(output) => {
@@ -5406,6 +5534,12 @@ fn exec_in_bundle_via_setns(
         }
         ForkResult::Child => {
             drop(parent_sock);
+            if !attach.interactive {
+                // Without -i the exec session stdin is closed, like Docker.
+                if let Ok(null) = fs::OpenOptions::new().read(true).open("/dev/null") {
+                    let _ = nix::unistd::dup2(null.as_raw_fd(), 0);
+                }
+            }
             if let Some((r_fd, w_fd)) = exec_pty_pair {
                 drop(r_fd);
                 let is_pty = unsafe { libc::isatty(w_fd.as_raw_fd()) == 1 };
@@ -5965,7 +6099,13 @@ fn userns_idmapped_bind_mounts(spec: &Spec) -> bool {
     spec.annotations
         .as_ref()
         .and_then(|a| a.get("boxr.userns"))
-        .is_some_and(|u| u == "keep-id" || u.starts_with("keep-id:") || u == "nomap")
+        .is_some_and(|u| {
+            u == "keep-id"
+                || u.starts_with("keep-id:")
+                || u == "nomap"
+                || u == "auto"
+                || u.starts_with("auto:")
+        })
 }
 
 #[cfg(target_os = "linux")]

@@ -87,6 +87,28 @@ pub(crate) fn resolve_cdi_device_mounts(device_id: &str) -> Vec<String> {
     mounts
 }
 
+/// Map a compose `pull_policy` value to the run pull policy. Unknown
+/// values error instead of being silently ignored.
+pub(crate) fn compose_pull_policy(policy: Option<&str>) -> Result<Option<String>> {
+    let Some(policy) = policy.map(str::trim).filter(|v| !v.is_empty()) else {
+        return Ok(None);
+    };
+    let mapped = match policy {
+        "always" => "always",
+        "never" => "never",
+        "missing" | "if_not_present" | "build" => "missing",
+        "daily" | "weekly" => "missing",
+        other if other.starts_with("every_") && other.len() > "every_".len() => "missing",
+        other => {
+            return Err(anyhow!(
+                "invalid pull_policy {:?}: must be always, never, missing, build, daily, weekly, or every_<duration>",
+                other
+            ));
+        }
+    };
+    Ok(Some(mapped.to_string()))
+}
+
 impl ComposeProject {
     /// Resolve service `secrets:` and `configs:` into files to place in the
     /// container. Missing definitions or files are errors, not silent skips,
@@ -486,6 +508,7 @@ impl ComposeProject {
             .stop_grace_period
             .as_deref()
             .and_then(parse_compose_duration_secs);
+        let pull = compose_pull_policy(svc.pull_policy.as_deref())?;
 
         Ok(RunArgs {
             registry_auth: Default::default(),
@@ -622,7 +645,7 @@ impl ComposeProject {
             sdnotify: None,
             cgroups: None,
             pod_id_file: None,
-            pull: None,
+            pull,
             quiet: false,
             log_driver,
             log_opt,
@@ -840,5 +863,31 @@ configs:
             .build_service_run_args("app", svc, "argtest-app-1", "alpine:latest", true)
             .unwrap_err();
         assert!(format!("{err:#}").contains("missing.txt"), "{err:#}");
+    }
+
+    #[test]
+    fn pull_policy_maps_and_validates() {
+        assert_eq!(compose_pull_policy(None).unwrap(), None);
+        assert_eq!(
+            compose_pull_policy(Some("never")).unwrap().as_deref(),
+            Some("never")
+        );
+        assert_eq!(
+            compose_pull_policy(Some("always")).unwrap().as_deref(),
+            Some("always")
+        );
+        assert_eq!(
+            compose_pull_policy(Some("missing")).unwrap().as_deref(),
+            Some("missing")
+        );
+        assert!(compose_pull_policy(Some("bogus")).is_err());
+        let dir = tempfile::tempdir().unwrap();
+        let yaml = "services:\n  app:\n    image: alpine:latest\n    pull_policy: never\n";
+        let project = project_from(yaml, dir.path());
+        let svc = &project.compose.services["app"];
+        let args = project
+            .build_service_run_args("app", svc, "argtest-app-1", "alpine:latest", true)
+            .unwrap();
+        assert_eq!(args.pull.as_deref(), Some("never"));
     }
 }

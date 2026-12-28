@@ -210,6 +210,16 @@ impl ArchiveManager {
             records.push(img);
         }
 
+        if let Some(fmt) = format {
+            if !matches!(
+                fmt,
+                "docker-archive" | "oci-archive" | "docker-dir" | "oci-dir"
+            ) {
+                return Err(anyhow!(
+                    "invalid format {fmt:?}: valid formats are \"docker-archive\", \"oci-archive\", \"docker-dir\" and \"oci-dir\""
+                ));
+            }
+        }
         let is_oci = format == Some("oci-archive");
         let is_oci_dir = format == Some("oci-dir");
         let is_docker_dir = format == Some("docker-dir");
