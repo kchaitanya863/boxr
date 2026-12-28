@@ -4651,6 +4651,9 @@ fn exec_run_worker_in_holder_context(
     }
     for e in &job.env {
         if let Some((k, v)) = e.split_once('=') {
+            if k.is_empty() || k.contains('\0') {
+                continue;
+            }
             unsafe {
                 std::env::set_var(k, v);
             }
@@ -5617,6 +5620,9 @@ fn exec_in_bundle_via_setns(
             }
             for e in env {
                 if let Some((k, v)) = e.split_once('=') {
+                    if k.is_empty() || k.contains('\0') {
+                        continue;
+                    }
                     unsafe {
                         std::env::set_var(k, v);
                     }
@@ -8553,6 +8559,9 @@ fn run_container_child(
     let mut has_term = false;
     for e in &spec.process.env {
         if let Some((k, v)) = e.split_once('=') {
+            if k.is_empty() || k.contains('\0') {
+                continue;
+            }
             if k == "PATH" {
                 has_path = true;
             }

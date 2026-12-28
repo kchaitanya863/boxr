@@ -56,6 +56,83 @@ pub enum Instruction {
     OnBuild(Box<Instruction>),
 }
 
+pub fn valid_signal_name(raw: &str) -> bool {
+    let t = raw.trim();
+    if let Ok(n) = t.parse::<i64>() {
+        return (1..=64).contains(&n);
+    }
+    let name = t.to_ascii_uppercase();
+    let name = name.strip_prefix("SIG").unwrap_or(&name);
+    matches!(
+        name,
+        "HUP"
+            | "INT"
+            | "QUIT"
+            | "ILL"
+            | "TRAP"
+            | "ABRT"
+            | "IOT"
+            | "BUS"
+            | "FPE"
+            | "KILL"
+            | "USR1"
+            | "SEGV"
+            | "USR2"
+            | "PIPE"
+            | "ALRM"
+            | "TERM"
+            | "STKFLT"
+            | "CHLD"
+            | "CONT"
+            | "STOP"
+            | "TSTP"
+            | "TTIN"
+            | "TTOU"
+            | "URG"
+            | "XCPU"
+            | "XFSZ"
+            | "VTALRM"
+            | "PROF"
+            | "WINCH"
+            | "IO"
+            | "POLL"
+            | "LOST"
+            | "PWR"
+            | "SYS"
+            | "UNUSED"
+            | "RTMIN"
+            | "RTMAX"
+    ) || name
+        .strip_prefix("RTMIN+")
+        .is_some_and(|n| n.parse::<u32>().is_ok_and(|v| v <= 30))
+        || name
+            .strip_prefix("RTMAX-")
+            .is_some_and(|n| n.parse::<u32>().is_ok_and(|v| v <= 30))
+}
+
+fn parse_health_duration_secs(flag: &str, val: &str) -> Result<u64> {
+    let v = val.trim();
+    let (num, mult) = if let Some(n) = v.strip_suffix("ms") {
+        (n, 0.001f64)
+    } else if let Some(n) = v.strip_suffix('s') {
+        (n, 1.0)
+    } else if let Some(n) = v.strip_suffix('m') {
+        (n, 60.0)
+    } else if let Some(n) = v.strip_suffix('h') {
+        (n, 3600.0)
+    } else {
+        (v, 1.0)
+    };
+    match num.trim().parse::<f64>() {
+        Ok(n) if n > 0.0 => Ok((n * mult).ceil() as u64),
+        _ => Err(anyhow!(
+            "invalid HEALTHCHECK {} value {:?}: expected a positive duration such as 30s",
+            flag,
+            val
+        )),
+    }
+}
+
 pub struct DockerfileParser;
 
 impl DockerfileParser {
@@ -257,6 +334,15 @@ impl DockerfileParser {
             "WORKDIR" => Ok(vec![Instruction::Workdir(rest.to_string())]),
             "ENV" => {
                 let pairs = parse_key_value_pairs(rest);
+                if pairs.is_empty()
+                    || rest.trim_start().starts_with('=')
+                    || pairs.iter().any(|(k, _)| k.trim().is_empty())
+                {
+                    return Err(anyhow!(
+                        "invalid ENV instruction {:?}: environment variable name must not be empty",
+                        rest
+                    ));
+                }
                 let mut insts = Vec::new();
                 for (k, v) in pairs {
                     insts.push(Instruction::Env { key: k, value: v });
@@ -264,6 +350,12 @@ impl DockerfileParser {
                 Ok(insts)
             }
             "ARG" => {
+                if rest.trim().is_empty() || rest.trim_start().starts_with('=') {
+                    return Err(anyhow!(
+                        "invalid ARG instruction {:?}: argument name must not be empty",
+                        rest
+                    ));
+                }
                 if let Some((name, default)) = rest.split_once('=') {
                     Ok(vec![Instruction::Arg {
                         name: name.trim().to_string(),
@@ -319,6 +411,14 @@ impl DockerfileParser {
             }
             "LABEL" => {
                 let pairs = parse_key_value_pairs(rest);
+                if rest.trim_start().starts_with('=')
+                    || pairs.iter().any(|(k, _)| k.trim().is_empty())
+                {
+                    return Err(anyhow!(
+                        "invalid LABEL instruction {:?}: label key must not be empty",
+                        rest
+                    ));
+                }
                 let mut insts = Vec::new();
                 for (k, v) in pairs {
                     insts.push(Instruction::Label { key: k, value: v });
@@ -340,26 +440,35 @@ impl DockerfileParser {
                             if let Some((name, val)) = flag.split_once('=') {
                                 match name {
                                     "--interval" => {
-                                        if let Ok(secs) = val.trim_end_matches('s').parse::<u64>() {
-                                            config.interval_secs = secs;
-                                        }
+                                        config.interval_secs =
+                                            parse_health_duration_secs(name, val)?;
                                     }
                                     "--timeout" => {
-                                        if let Ok(secs) = val.trim_end_matches('s').parse::<u64>() {
-                                            config.timeout_secs = secs;
-                                        }
+                                        config.timeout_secs =
+                                            parse_health_duration_secs(name, val)?;
                                     }
                                     "--start-period" => {
-                                        if let Ok(secs) = val.trim_end_matches('s').parse::<u64>() {
-                                            config.start_period_secs = secs;
-                                        }
+                                        config.start_period_secs =
+                                            parse_health_duration_secs(name, val)?;
                                     }
-                                    "--retries" => {
-                                        if let Ok(r) = val.parse::<u32>() {
-                                            config.retries = r;
-                                        }
+                                    "--start-interval" => {
+                                        let _ = parse_health_duration_secs(name, val)?;
                                     }
-                                    _ => {}
+                                    "--retries" => match val.parse::<i64>() {
+                                        Ok(r) if r >= 1 => config.retries = r as u32,
+                                        _ => {
+                                            return Err(anyhow!(
+                                                "invalid HEALTHCHECK --retries value {:?}: expected a positive integer",
+                                                val
+                                            ));
+                                        }
+                                    },
+                                    other => {
+                                        return Err(anyhow!(
+                                            "unknown HEALTHCHECK flag {:?}",
+                                            other
+                                        ));
+                                    }
                                 }
                             }
                             current = rem.trim();
@@ -406,7 +515,15 @@ impl DockerfileParser {
                 };
                 Ok(vec![Instruction::Volume(vols)])
             }
-            "STOPSIGNAL" => Ok(vec![Instruction::StopSignal(rest.to_string())]),
+            "STOPSIGNAL" => {
+                if !valid_signal_name(rest) {
+                    return Err(anyhow!(
+                        "invalid STOPSIGNAL {:?}: not a known signal",
+                        rest.trim()
+                    ));
+                }
+                Ok(vec![Instruction::StopSignal(rest.trim().to_string())])
+            }
             "SHELL" => {
                 let shell = parse_array_or_words(rest);
                 Ok(vec![Instruction::Shell(shell)])

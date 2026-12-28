@@ -155,10 +155,16 @@ impl PortMapping {
         } else {
             ("tcp".to_string(), trimmed)
         };
+        if !matches!(proto.as_str(), "tcp" | "udp" | "sctp") {
+            return Err(anyhow!("invalid port protocol {:?} in {:?}", proto, spec));
+        }
 
         if let Some(rest) = port_spec.strip_prefix('[') {
             if let Some((ip_raw, rem)) = rest.split_once("]:") {
                 let ip = ip_raw.trim().to_string();
+                if ip.parse::<std::net::Ipv6Addr>().is_err() {
+                    return Err(anyhow!("invalid host IP address {:?} in {:?}", ip, spec));
+                }
                 let rem_parts: Vec<&str> = rem.split(':').collect();
                 if rem_parts.len() == 1 {
                     let container_ports = Self::parse_port_or_range(rem_parts[0])?;
@@ -249,8 +255,14 @@ impl PortMapping {
             3 => {
                 let ip = if parts[0].is_empty() {
                     None
+                } else if parts[0].trim().parse::<std::net::IpAddr>().is_ok() {
+                    Some(parts[0].trim().to_string())
                 } else {
-                    Some(parts[0].to_string())
+                    return Err(anyhow!(
+                        "invalid host IP address {:?} in {:?}",
+                        parts[0],
+                        spec
+                    ));
                 };
                 let container_ports = Self::parse_port_or_range(parts[2])?;
                 let host_ports = if parts[1].trim().is_empty() {
