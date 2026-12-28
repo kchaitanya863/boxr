@@ -15850,14 +15850,25 @@ pub async fn handle_compose(args: ComposeArgs) -> Result<()> {
                     profiles.push(profile.clone());
                 }
             }
+            let recreate = match (opts.force_recreate, opts.no_recreate) {
+                (true, true) => {
+                    cli::usage_errors::exit_usage_error(
+                        "--force-recreate and --no-recreate are incompatible".to_string(),
+                    );
+                }
+                (true, false) => compose::RecreatePolicy::Force,
+                (false, true) => compose::RecreatePolicy::Never,
+                (false, false) => compose::RecreatePolicy::Auto,
+            };
             project
-                .up_with_profiles_and_scale(
+                .up_with_recreate(
                     opts.detach,
                     build,
                     &opts.services,
                     opts.no_deps,
                     &profiles,
                     &scale_overrides,
+                    recreate,
                 )
                 .await?;
         }

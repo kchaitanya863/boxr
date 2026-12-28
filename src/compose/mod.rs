@@ -91,6 +91,32 @@ pub fn service_config_hash(args: &crate::cli::RunArgs) -> String {
     format!("{:016x}", hash)
 }
 
+/// How `compose up` treats an existing container for a service.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RecreatePolicy {
+    /// Recreate only when the config or command changed, or it is not running.
+    #[default]
+    Auto,
+    /// `--force-recreate`: always recreate, even when nothing changed.
+    Force,
+    /// `--no-recreate`: keep a running container even when its config changed.
+    Never,
+}
+
+/// Decide whether an existing container must be recreated by `compose up`.
+pub fn should_recreate(
+    policy: RecreatePolicy,
+    same_cmd: bool,
+    same_config: bool,
+    running: bool,
+) -> bool {
+    match policy {
+        RecreatePolicy::Force => true,
+        RecreatePolicy::Never => !running,
+        RecreatePolicy::Auto => !(same_cmd && same_config && running),
+    }
+}
+
 /// Read the compose config hash recorded on an existing container, if any.
 /// Labels are persisted in the bundle as a JSON list of `key=value` strings.
 pub fn existing_config_hash(bundle_path: &str) -> Option<String> {
@@ -1271,6 +1297,29 @@ impl ComposeProject {
         active_profiles: &[String],
         scale_overrides: &HashMap<String, u32>,
     ) -> Result<()> {
+        self.up_with_recreate(
+            detach,
+            build,
+            services,
+            no_deps,
+            active_profiles,
+            scale_overrides,
+            RecreatePolicy::Auto,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn up_with_recreate(
+        &self,
+        detach: bool,
+        build: bool,
+        services: &[String],
+        no_deps: bool,
+        active_profiles: &[String],
+        scale_overrides: &HashMap<String, u32>,
+        recreate: RecreatePolicy,
+    ) -> Result<()> {
         for svc_name in scale_overrides.keys() {
             if !self.compose.services.contains_key(svc_name) {
                 return Err(anyhow!("no such service: {}", svc_name));
@@ -1472,10 +1521,8 @@ impl ComposeProject {
                     let same_cmd = want_cmd.is_empty() || ex.command == want_cmd;
                     let same_config =
                         existing_config_hash(&ex.bundle_path).as_deref() == Some(&config_hash);
-                    if same_cmd
-                        && same_config
-                        && matches!(ex.status, crate::storage::ContainerStatus::Running)
-                    {
+                    let running = matches!(ex.status, crate::storage::ContainerStatus::Running);
+                    if !should_recreate(recreate, same_cmd, same_config, running) {
                         println!(" Container {}  Running", container_name);
                         continue;
                     }
