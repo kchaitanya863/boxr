@@ -702,6 +702,24 @@ pub fn wait_k8s_log_quiescent(bundle_path: &Path) {
     }
 }
 
+/// Prefix every line of log text with the `--details` prefix.
+fn prefix_log_text(text: &str, prefix: &str) -> String {
+    if prefix.is_empty() || text.is_empty() {
+        return text.to_string();
+    }
+    let trailing_newline = text.ends_with('\n');
+    let mut out = text
+        .trim_end_matches('\n')
+        .split('\n')
+        .map(|line| format!("{prefix}{line}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    if trailing_newline {
+        out.push('\n');
+    }
+    out
+}
+
 pub fn stream_k8s_container_logs(
     path: &Path,
     since: Option<&str>,
@@ -709,6 +727,7 @@ pub fn stream_k8s_container_logs(
     tail: Option<usize>,
     follow: bool,
     timestamps: bool,
+    details_prefix: &str,
     mut is_running: impl FnMut() -> bool,
 ) -> Result<()> {
     validate_logs_time_filters(since, until)?;
@@ -716,7 +735,11 @@ pub fn stream_k8s_container_logs(
         if lines.is_empty() {
             return Ok(());
         }
-        write_log_text_opts(&format_log_lines(lines), timestamps, true)
+        write_log_text_opts(
+            &prefix_log_text(&format_log_lines(lines), details_prefix),
+            timestamps,
+            true,
+        )
     };
 
     if !follow {
@@ -740,10 +763,14 @@ pub fn stream_k8s_container_logs(
                 let out_lines = expand_embedded_newlines(reconstruct_k8s_lines(&out_entries));
                 let err_lines = expand_embedded_newlines(reconstruct_k8s_lines(&err_entries));
                 if !out_lines.is_empty() {
-                    write_log_text_opts(&format_log_lines(&out_lines), false, true)?;
+                    write_log_text_opts(
+                        &prefix_log_text(&format_log_lines(&out_lines), details_prefix),
+                        false,
+                        true,
+                    )?;
                 }
                 if !err_lines.is_empty() {
-                    let err_text = format_log_lines(&err_lines);
+                    let err_text = prefix_log_text(&format_log_lines(&err_lines), details_prefix);
                     let mut stderr = std::io::stderr();
                     stderr.write_all(err_text.as_bytes())?;
                     if !err_text.ends_with('\n') {
@@ -755,6 +782,19 @@ pub fn stream_k8s_container_logs(
             }
         }
         let text = read_log_output_opts(path, since, until, tail, timestamps)?;
+        // With timestamps each line already starts with its timestamp;
+        // the details prefix goes after it, like Docker.
+        let text = if timestamps && !details_prefix.is_empty() {
+            text.lines()
+                .map(|line| match line.split_once(' ') {
+                    Some((ts, rest)) => format!("{ts} {details_prefix}{rest}"),
+                    None => format!("{details_prefix}{line}"),
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        } else {
+            prefix_log_text(&text, details_prefix)
+        };
         return write_log_text_opts(&text, false, false);
     }
 
@@ -828,6 +868,13 @@ pub fn stream_k8s_container_logs(
 }
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn prefix_log_text_prefixes_every_line() {
+        assert_eq!(super::prefix_log_text("a\nb\n", "k=v "), "k=v a\nk=v b\n");
+        assert_eq!(super::prefix_log_text("a", "k=v "), "k=v a");
+        assert_eq!(super::prefix_log_text("a\n", ""), "a\n");
+        assert_eq!(super::prefix_log_text("", "k=v "), "");
+    }
     use super::*;
     use std::io::Write;
     use tempfile::NamedTempFile;

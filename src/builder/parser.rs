@@ -20,6 +20,7 @@ pub enum Instruction {
     Add {
         chown: Option<String>,
         chmod: Option<String>,
+        checksum: Option<String>,
         src: Vec<String>,
         dest: String,
     },
@@ -325,6 +326,7 @@ impl DockerfileParser {
                 Ok(vec![Instruction::Add {
                     chown: flags.chown,
                     chmod: flags.chmod,
+                    checksum: flags.checksum,
                     src,
                     dest,
                 }])
@@ -608,6 +610,7 @@ pub struct CopyFlags {
     pub from_stage: Option<String>,
     pub chown: Option<String>,
     pub chmod: Option<String>,
+    pub checksum: Option<String>,
     pub link: bool,
     pub remainder: String,
 }
@@ -627,6 +630,7 @@ pub fn parse_copy_flags(rest: &str, allow_from: bool) -> Result<CopyFlags> {
         let name = flag.split('=').next().unwrap_or(flag);
         let known = name == "chown"
             || name == "chmod"
+            || (!allow_from && name == "checksum")
             || (allow_from && (name == "from" || name == "link"));
         if !known {
             return Err(anyhow!("unknown {} flag: --{}", instruction, name));
@@ -653,6 +657,7 @@ pub fn parse_copy_flags(rest: &str, allow_from: bool) -> Result<CopyFlags> {
             "from" => flags.from_stage = Some(value.to_string()),
             "chown" => flags.chown = Some(value.to_string()),
             "chmod" => flags.chmod = Some(value.to_string()),
+            "checksum" => flags.checksum = Some(value.to_string()),
             _ => unreachable!(),
         }
         current = remainder;
@@ -799,9 +804,29 @@ mod copy_flag_tests {
             Instruction::Add {
                 chown: Some("1000".to_string()),
                 chmod: Some("755".to_string()),
+                checksum: None,
                 src: vec!["a.tar".to_string()],
                 dest: "/app/".to_string(),
             }
+        );
+    }
+
+    #[test]
+    fn add_checksum_flag_parses() {
+        let sum = "a".repeat(64);
+        let insts = DockerfileParser::parse_str(&format!(
+            "FROM alpine\nADD --checksum=sha256:{sum} add.txt /add.txt\n"
+        ))
+        .unwrap();
+        assert!(matches!(
+            &insts[1],
+            Instruction::Add { checksum: Some(c), src, dest, .. }
+                if c == &format!("sha256:{sum}") && src == &vec!["add.txt".to_string()] && dest == "/add.txt"
+        ));
+        // --checksum is ADD-only, like BuildKit.
+        assert!(
+            DockerfileParser::parse_str("FROM alpine\nCOPY --checksum=sha256:abc f.txt /f.txt\n")
+                .is_err()
         );
     }
 
