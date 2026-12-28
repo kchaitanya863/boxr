@@ -727,6 +727,10 @@ bats tests/podman_upstream/farm/001-farm.bats
   - **Volumes & Networking**: Host bind mounts, read-only modes, collision rejection, default `boxr0` bridge deletion protection, IPAM sequence allocation, and invalid port boundary checks.
   - **Security & Cgroups**: Custom Base64 roundtrip fuzzing across all byte lengths, default seccomp critical syscall blocking, cgroups memory unit multipliers, and Unix signal matrix.
 
+## Sponsors
+
+boxr is supported by a [Sentry](https://sentry.io/) for Good sponsored account, approved in December 2026. Thank you to Sentry for supporting open source projects.
+
 ## Contributing
 
 Contributions are welcome! Please see [CONTRIBUTING.md](CONTRIBUTING.md) for architectural invariants, coding conventions, development setup, and pull request guidelines.
