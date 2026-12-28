@@ -589,6 +589,18 @@ services:
 }
 
 #[test]
+fn test_should_recreate_honors_force_and_no_recreate_issue_721() {
+    // Unchanged running container: plain up leaves it, --force-recreate does not.
+    assert!(!should_recreate(RecreatePolicy::Auto, true, true, true));
+    assert!(should_recreate(RecreatePolicy::Force, true, true, true));
+    // Changed config recreates by default; --no-recreate keeps a running one.
+    assert!(should_recreate(RecreatePolicy::Auto, true, false, true));
+    assert!(!should_recreate(RecreatePolicy::Never, false, false, true));
+    // A stopped container is still replaced under --no-recreate.
+    assert!(should_recreate(RecreatePolicy::Never, true, true, false));
+}
+
+#[test]
 fn test_service_config_hash_changes_with_environment() {
     let dir = tempdir().unwrap();
     let make_args = |marker: &str| {
