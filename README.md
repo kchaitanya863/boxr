@@ -733,6 +733,27 @@ bats tests/podman_upstream/farm/001-farm.bats
 
 boxr is supported by a [Sentry](https://sentry.io/) for Good sponsored account, approved in December 2026. Thank you to Sentry for supporting open source projects.
 
+### Optional error reporting
+
+Sentry reporting is off by default, and boxr does not bundle a DSN. To opt in,
+set `BOXR_SENTRY_DSN` to your Sentry project DSN. An unset, empty, or invalid
+DSN disables reporting. Only panics and top-level errors are reported; there is
+no tracing, performance monitoring, or replay.
+
+Events contain a generic error or panic label, the boxr release, and the OS.
+Before sending, boxr discards error details, paths, environment values,
+container and image names, usernames, hostnames, stack traces, breadcrumbs,
+and other event data. Sentry's default PII collection is disabled. Your Sentry
+server can still see the connection's IP address.
+
+To send one diagnostic event and exit without running a command:
+
+```bash
+BOXR_SENTRY_DSN="https://YOUR_KEY@YOUR_SENTRY_HOST/PROJECT_ID" BOXR_SENTRY_TEST_EVENT=1 boxr
+```
+
+The diagnostic flag has no effect unless the DSN is valid.
+
 ## Contributing
 
 Contributions are welcome! Please see [CONTRIBUTING.md](CONTRIBUTING.md) for architectural invariants, coding conventions, development setup, and pull request guidelines.

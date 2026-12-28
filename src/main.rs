@@ -2,6 +2,8 @@ use anyhow::Result;
 use clap::Parser;
 use std::path::Path;
 
+mod sentry_reporting;
+
 #[cfg(unix)]
 fn trusted_preexec_hooks_dir(path: &Path) -> Option<std::path::PathBuf> {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -106,6 +108,18 @@ fn main() -> Result<()> {
     }
     boxr::cli::record_inherited_fds();
 
+    let sentry_guard = sentry_reporting::init();
+    if sentry_reporting::run_test_event(sentry_guard.is_some()) {
+        return Ok(());
+    }
+    let result = run_main();
+    if result.is_err() && sentry_guard.is_some() {
+        sentry_reporting::capture_error();
+    }
+    result
+}
+
+fn run_main() -> Result<()> {
     let args: Vec<String> = std::env::args().collect();
     if args
         .first()
@@ -287,6 +301,7 @@ fn main() -> Result<()> {
                 Ok(_) => std::process::exit(0),
                 Err(e) => {
                     eprintln!("Port forward daemon error: {:?}", e);
+                    sentry_reporting::report_error();
                     std::process::exit(1);
                 }
             }
@@ -330,6 +345,7 @@ fn main() -> Result<()> {
                             validation.emit_cli_diagnostics();
                             std::process::exit(validation.exit_code());
                         }
+                        sentry_reporting::report_error();
                         if msg.contains(
                             "restart policy retries can only be specified with on-failure restart policy",
                         ) || msg.contains("Invalid restart policy")
@@ -346,5 +362,8 @@ fn main() -> Result<()> {
                 std::process::exit(code);
             })
         })?;
-    handle.join().unwrap()
+    match handle.join() {
+        Ok(result) => result,
+        Err(panic) => std::panic::resume_unwind(panic),
+    }
 }
