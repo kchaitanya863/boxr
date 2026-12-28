@@ -165,7 +165,7 @@ services:
     assert_eq!(net_store.find(net_name).unwrap().containers.len(), 2);
 
     // Run compose down
-    proj.down(false).unwrap();
+    proj.down(false, None).unwrap();
 
     // Project network must be removed and not left behind
     assert!(

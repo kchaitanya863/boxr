@@ -25,6 +25,13 @@ impl ContainerEvent {
         actor_name: &str,
         attributes: HashMap<String, String>,
     ) -> Self {
+        // Internal boxr.* annotations and io.boxr.* labels are
+        // implementation state, not user labels. Some record sites load
+        // the full bundle annotation set, so filter centrally here.
+        let attributes: HashMap<String, String> = attributes
+            .into_iter()
+            .filter(|(k, _)| !k.starts_with("boxr.") && !k.starts_with("io.boxr."))
+            .collect();
         Self {
             timestamp: Utc::now(),
             event_type: event_type.to_string(),
@@ -958,5 +965,20 @@ mod tests {
         assert!(match_filter(&event, "container=test-box"));
         assert!(!match_filter(&event, "event=die"));
         assert!(!match_filter(&event, "container=other"));
+    }
+
+    #[test]
+    fn test_event_strips_internal_attributes() {
+        let mut attrs = HashMap::new();
+        attrs.insert("image".to_string(), "alpine".to_string());
+        attrs.insert("mine".to_string(), "yes".to_string());
+        attrs.insert("boxr.apparmor_profile".to_string(), "".to_string());
+        attrs.insert("io.boxr.list_digest".to_string(), "sha256:abc".to_string());
+        let event = ContainerEvent::new("container", "died", "c123", "test-box", attrs);
+        assert_eq!(event.attributes.len(), 2);
+        assert_eq!(
+            event.attributes.get("mine").map(String::as_str),
+            Some("yes")
+        );
     }
 }

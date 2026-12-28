@@ -198,7 +198,7 @@ services:
     assert_eq!(run_api.network, front_net);
 
     // Teardown with down() should remove all custom project networks
-    proj.down(false).unwrap();
+    proj.down(false, None).unwrap();
     assert!(net_store.find(front_net).is_none());
     assert!(net_store.find(back_net).is_none());
     assert!(net_store.find(def_net).is_none());

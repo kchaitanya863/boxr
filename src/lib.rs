@@ -618,10 +618,14 @@ fn validate_container_name_cli(name: &str) -> Result<()> {
     if normalized.is_empty()
         || !normalized
             .chars()
-            .all(|c| c.is_alphanumeric() || c == '_' || c == '-' || c == '.')
+            .next()
+            .is_some_and(|c| c.is_ascii_alphanumeric())
+        || !normalized
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '.')
     {
         cli::usage_errors::bail_usage!(format!(
-            "Invalid container name '{}': must be alphanumeric, '_', '-', or '.'",
+            "Invalid container name '{}': names must match [a-zA-Z0-9][a-zA-Z0-9_.-]*",
             name
         ));
     }
@@ -10809,6 +10813,7 @@ pub fn inspect_target(args: &cli::InspectArgs) -> Result<()> {
                         }
                     }
                 }
+                labels_map.retain(|k, _| !is_internal_label_key(k));
                 let size_bytes = if args.size {
                     crate::system::dir_size(&PathBuf::from(&c.bundle_path))
                 } else {
@@ -11844,12 +11849,15 @@ pub fn inspect_target(args: &cli::InspectArgs) -> Result<()> {
                     .as_ref()
                     .and_then(|c| c.working_dir.clone())
                     .unwrap_or_default();
-                let config_labels = i
+                let config_labels: std::collections::HashMap<String, String> = i
                     .config
                     .config
                     .as_ref()
                     .and_then(|c| c.labels.clone())
-                    .unwrap_or_default();
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|(k, _)| !is_internal_label_key(k))
+                    .collect();
                 let config_user = i
                     .config
                     .config
@@ -17517,7 +17525,16 @@ pub async fn handle_compose(args: ComposeArgs) -> Result<()> {
                     ));
                 }
             };
-            project.down(opts.volumes)?;
+            let down_timeout = match opts.timeout.as_deref() {
+                None => None,
+                Some(v) => Some(v.trim().parse::<u64>().unwrap_or_else(|_| {
+                    cli::usage_errors::exit_usage_error(format!(
+                        "invalid --timeout value {:?}: expected seconds",
+                        v
+                    ))
+                })),
+            };
+            project.down(opts.volumes, down_timeout)?;
             if opts.remove_orphans {
                 println!("Removing orphan containers...");
             }
@@ -17908,7 +17925,8 @@ pub async fn handle_compose(args: ComposeArgs) -> Result<()> {
                 let container = containers
                     .iter()
                     .find(|c| {
-                        c.name == format!("{}-{}-1", project.name, svc_name)
+                        svc.container_name.as_deref() == Some(c.name.as_str())
+                            || c.name == format!("{}-{}-1", project.name, svc_name)
                             || c.name == format!("{}_{}_1", project.name, svc_name)
                     })
                     .map(|c| c.name.clone())
@@ -18004,14 +18022,79 @@ pub async fn handle_compose(args: ComposeArgs) -> Result<()> {
             }
         }
         ComposeSubcommand::Port(opts) => {
+            let svc = project
+                .compose
+                .services
+                .get(&opts.service)
+                .unwrap_or_else(|| {
+                    cli::usage_errors::exit_usage_error(format!(
+                        "no such service: {}",
+                        opts.service
+                    ))
+                });
+            let (port_str, proto_in_port) = match opts.private_port.split_once('/') {
+                Some((port, proto)) => (port, Some(proto.to_ascii_lowercase())),
+                None => (opts.private_port.as_str(), None),
+            };
+            let want_port: u16 = port_str.trim().parse().unwrap_or_else(|_| {
+                cli::usage_errors::exit_usage_error(format!(
+                    "invalid private port {:?}",
+                    opts.private_port
+                ))
+            });
+            let want_proto = opts
+                .protocol
+                .as_deref()
+                .map(|p| p.to_ascii_lowercase())
+                .or(proto_in_port);
+            if let Some(proto) = &want_proto {
+                if proto != "tcp" && proto != "udp" {
+                    cli::usage_errors::exit_usage_error(format!(
+                        "invalid protocol {:?}: use tcp or udp",
+                        proto
+                    ));
+                }
+            }
+            let index = opts.index.unwrap_or(1);
+            let container_names = [
+                svc.container_name.clone().unwrap_or_default(),
+                format!("{}-{}-{}", project.name, opts.service, index),
+                format!("{}_{}_{}", project.name, opts.service, index),
+            ];
+            let mut printed = false;
             for c in project.ps()? {
-                if c.name.contains(&opts.service) {
-                    for p in &c.ports {
-                        if p.container_port == opts.private_port {
-                            println!("{}:{}", p.host_port, p.container_port);
+                if !container_names.iter().any(|n| n == &c.name) {
+                    continue;
+                }
+                for p in &c.ports {
+                    let matches = if opts.private {
+                        p.host_port == want_port
+                    } else {
+                        p.container_port == want_port
+                    };
+                    if matches
+                        && want_proto
+                            .as_deref()
+                            .is_none_or(|proto| p.protocol.eq_ignore_ascii_case(proto))
+                    {
+                        if opts.private {
+                            println!("{}", p.container_port);
+                        } else {
+                            println!(
+                                "{}:{}",
+                                p.host_ip.as_deref().unwrap_or("0.0.0.0"),
+                                p.host_port
+                            );
                         }
+                        printed = true;
                     }
                 }
+            }
+            if !printed {
+                cli::usage_errors::exit_usage_error(format!(
+                    "no port {} published for service {}",
+                    opts.private_port, opts.service
+                ));
             }
         }
         ComposeSubcommand::Pull => {
@@ -28666,6 +28749,13 @@ fn pod_id_for_container(container_id: &str) -> String {
         .unwrap_or_default()
 }
 
+/// Internal label keys boxr stores in image/container config for its own
+/// bookkeeping. They are not user labels and must not surface in inspect
+/// output or label filters.
+fn is_internal_label_key(key: &str) -> bool {
+    key.starts_with("io.boxr.") || key.starts_with("boxr.")
+}
+
 fn load_user_container_labels_from_bundle(bundle_path: &str) -> HashMap<String, String> {
     let mut labels_map = HashMap::new();
     let labels_file = PathBuf::from(bundle_path).join("labels.json");
@@ -28674,8 +28764,10 @@ fn load_user_container_labels_from_bundle(bundle_path: &str) -> HashMap<String, 
             if let Ok(labels_vec) = serde_json::from_str::<Vec<String>>(&content) {
                 for l in labels_vec {
                     if let Some((k, v)) = l.split_once('=') {
-                        labels_map.insert(k.to_string(), v.to_string());
-                    } else {
+                        if !is_internal_label_key(k) {
+                            labels_map.insert(k.to_string(), v.to_string());
+                        }
+                    } else if !is_internal_label_key(&l) {
                         labels_map.insert(l, String::new());
                     }
                 }
