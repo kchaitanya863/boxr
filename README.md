@@ -729,6 +729,8 @@ bats tests/podman_upstream/farm/001-farm.bats
 
 ## Sponsors
 
+<a href="https://sentry.io/"><img src="assets/sentry-wordmark.svg" alt="Sentry" height="36"></a>
+
 boxr is supported by a [Sentry](https://sentry.io/) for Good sponsored account, approved in December 2026. Thank you to Sentry for supporting open source projects.
 
 ## Contributing
