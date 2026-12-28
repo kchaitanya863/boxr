@@ -559,6 +559,7 @@ impl ImageBuilder {
                 Instruction::Add {
                     chown,
                     chmod,
+                    checksum,
                     src,
                     dest,
                 } => {
@@ -576,6 +577,15 @@ impl ImageBuilder {
                         .as_deref()
                         .map(parse_chmod_spec)
                         .transpose()?;
+                    let checksum_expanded = checksum
+                        .as_ref()
+                        .map(|v| expand_build_vars(v, &arg_vars, &current_config.env));
+                    if let Some(spec) = &checksum_expanded {
+                        parse_add_checksum(spec)?;
+                        if src.len() != 1 {
+                            return Err(anyhow!("ADD --checksum requires exactly one source"));
+                        }
+                    }
                     if dest.contains("..") {
                         return Err(anyhow!(
                             "Path traversal rejected in ADD destination: '{}'",
@@ -686,6 +696,14 @@ impl ImageBuilder {
                         ));
                     }
 
+                    if let Some(spec) = &checksum_expanded {
+                        if let Some(sp) = resolved_sources.first() {
+                            let bytes = fs::read(sp).with_context(|| {
+                                format!("reading ADD source {:?} for checksum", sp)
+                            })?;
+                            verify_add_checksum(spec, &bytes)?;
+                        }
+                    }
                     let mut content_hasher = Sha256::new();
                     for u in &url_sources {
                         content_hasher.update(u.as_bytes());
@@ -711,6 +729,9 @@ impl ImageBuilder {
                     }
                     if let Some(spec) = &chmod_expanded {
                         hasher.update(format!("--chmod={} ", spec).as_bytes());
+                    }
+                    if let Some(spec) = &checksum_expanded {
+                        hasher.update(format!("--checksum={} ", spec).as_bytes());
                     }
                     for s in src {
                         hasher.update(s.as_bytes());
@@ -760,6 +781,9 @@ impl ImageBuilder {
                             let resp = reqwest::get(&s).await.context("Failed to fetch ADD URL")?;
                             let bytes =
                                 resp.bytes().await.context("Failed to read ADD URL body")?;
+                            if let Some(spec) = &checksum_expanded {
+                                verify_add_checksum(spec, &bytes)?;
+                            }
                             if let Some(parent) = target_dir.parent() {
                                 fs::create_dir_all(parent)?;
                             }
@@ -1680,6 +1704,22 @@ impl ImageBuilder {
                             run_args.push(effective_cmd.clone());
                         }
                         let mut spec = build_run_spec(&current_config, &run_args);
+                        if let Some(user_spec) = current_config
+                            .user
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|u| !u.is_empty())
+                        {
+                            let (uid, gid) = resolve_build_user(&bundle_rootfs, user_spec)?;
+                            spec.process.user.uid = uid;
+                            spec.process.user.gid = gid;
+                            let uname = user_spec.split(':').next().unwrap_or(user_spec);
+                            spec.process.user.username = if uname.parse::<u32>().is_ok() {
+                                None
+                            } else {
+                                Some(uname.to_string())
+                            };
+                        }
                         if cap_drop_raw.is_some() || cap_add_raw.is_some() {
                             let drops: Vec<String> = cap_drop_raw
                                 .as_deref()
@@ -2830,6 +2870,7 @@ fn format_instruction_for_log(
         Instruction::Add {
             chown,
             chmod,
+            checksum,
             src,
             dest,
         } => {
@@ -2839,6 +2880,9 @@ fn format_instruction_for_log(
             }
             if let Some(spec) = chmod {
                 flags.push_str(&format!(" --chmod={}", spec));
+            }
+            if let Some(spec) = checksum {
+                flags.push_str(&format!(" --checksum={}", spec));
             }
             format!("ADD{} {} {}", flags, src.join(" "), dest)
         }
@@ -2919,6 +2963,40 @@ fn parse_chown_spec(spec: &str, rootfs: &Path) -> Result<(u32, u32)> {
         }
     };
     Ok((uid, gid))
+}
+
+/// Parse an ADD `--checksum` value such as `sha256:<hex>`. Only sha256
+/// is supported, matching BuildKit's documented form.
+pub fn parse_add_checksum(spec: &str) -> Result<String> {
+    let (algo, hex) = spec
+        .split_once(':')
+        .ok_or_else(|| anyhow!("invalid ADD --checksum {:?}: expected sha256:<hex>", spec))?;
+    if !algo.eq_ignore_ascii_case("sha256") {
+        return Err(anyhow!(
+            "unsupported ADD --checksum algorithm {:?}: only sha256 is supported",
+            algo
+        ));
+    }
+    let hex = hex.trim().to_ascii_lowercase();
+    if hex.len() != 64 || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err(anyhow!(
+            "invalid ADD --checksum {:?}: expected 64 hex characters",
+            spec
+        ));
+    }
+    Ok(hex)
+}
+
+/// Verify ADD source bytes against a `--checksum` value.
+pub fn verify_add_checksum(spec: &str, bytes: &[u8]) -> Result<()> {
+    let expected = parse_add_checksum(spec)?;
+    let actual = hex::encode(Sha256::digest(bytes));
+    if actual != expected {
+        return Err(anyhow!(
+            "ADD checksum mismatch: expected sha256:{expected}, got sha256:{actual}"
+        ));
+    }
+    Ok(())
 }
 
 /// Parse a COPY/ADD `--chmod` octal mode such as `600` or `0755`.
@@ -3278,6 +3356,75 @@ fn ensure_workdir_exists(rootfs: &Path, workdir: Option<&str>) {
 
 /// Spec for a build RUN step. `run_args` is already the full argv, so the
 /// inherited ENTRYPOINT/CMD must not be prepended; env and workdir are kept.
+fn resolve_build_user(rootfs: &Path, spec: &str) -> Result<(u32, u32)> {
+    let passwd = fs::read_to_string(rootfs.join("etc/passwd")).unwrap_or_default();
+    let group = fs::read_to_string(rootfs.join("etc/group")).unwrap_or_default();
+    let lookup_user = |name: &str| -> Option<(u32, u32)> {
+        passwd.lines().find_map(|line| {
+            let parts: Vec<&str> = line.split(':').collect();
+            if parts.len() >= 4 && parts[0] == name {
+                match (parts[2].parse::<u32>(), parts[3].parse::<u32>()) {
+                    (Ok(uid), Ok(gid)) => Some((uid, gid)),
+                    _ => None,
+                }
+            } else {
+                None
+            }
+        })
+    };
+    let lookup_group = |name: &str| -> Option<u32> {
+        group.lines().find_map(|line| {
+            let parts: Vec<&str> = line.split(':').collect();
+            if parts.len() >= 3 && parts[0] == name {
+                parts[2].parse::<u32>().ok()
+            } else {
+                None
+            }
+        })
+    };
+    let (user_part, group_part) = match spec.split_once(':') {
+        Some((u, g)) => (u.trim(), Some(g.trim())),
+        None => (spec.trim(), None),
+    };
+    let (uid, primary_gid) = if let Ok(uid) = user_part.parse::<u32>() {
+        let gid = passwd
+            .lines()
+            .find_map(|line| {
+                let parts: Vec<&str> = line.split(':').collect();
+                if parts.len() >= 4 && parts[2] == user_part {
+                    parts[3].parse::<u32>().ok()
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(0);
+        (uid, gid)
+    } else if let Some(found) = lookup_user(user_part) {
+        found
+    } else {
+        return Err(anyhow!(
+            "unable to find user {}: no matching entries in passwd file",
+            user_part
+        ));
+    };
+    let gid = match group_part {
+        None => primary_gid,
+        Some(g) => {
+            if let Ok(gid) = g.parse::<u32>() {
+                gid
+            } else if let Some(gid) = lookup_group(g) {
+                gid
+            } else {
+                return Err(anyhow!(
+                    "unable to find group {}: no matching entries in group file",
+                    g
+                ));
+            }
+        }
+    };
+    Ok((uid, gid))
+}
+
 fn build_run_spec(config: &ExecutionConfig, run_args: &[String]) -> Spec {
     let mut cfg = config.clone();
     cfg.entrypoint = None;
@@ -3659,5 +3806,23 @@ mod cycle19_tests {
         assert_eq!(x("${PATHY%/*}"), "/usr/local");
         assert_eq!(x("${UNSET:-${A}}"), "alpha");
         assert_eq!(x("${UNSET:-pre $A post}"), "pre alpha post");
+    }
+}
+
+#[cfg(test)]
+mod checksum_tests {
+    use super::{parse_add_checksum, verify_add_checksum};
+
+    #[test]
+    fn add_checksum_verifies_sha256() {
+        // sha256("addcontent\n")
+        let sum = format!("sha256:{}", "a".repeat(64));
+        assert!(parse_add_checksum(&sum).is_ok());
+        assert!(parse_add_checksum("md5:abc").is_err());
+        assert!(parse_add_checksum("sha256:xyz").is_err());
+        let bytes = b"hello";
+        let good = "sha256:2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824";
+        assert!(verify_add_checksum(good, bytes).is_ok());
+        assert!(verify_add_checksum(good, b"other").is_err());
     }
 }

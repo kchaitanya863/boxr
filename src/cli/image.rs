@@ -186,6 +186,9 @@ pub struct LoginArgs {
     pub compat_auth_file: Option<String>,
     #[arg(long = "secret")]
     pub secret: Option<String>,
+    /// Print the username currently logged in to the registry
+    #[arg(long = "get-login")]
+    pub get_login: bool,
     #[arg(value_name = "REGISTRY")]
     pub server: Option<String>,
 }
@@ -577,6 +580,9 @@ pub struct ComposeConfigArgs {
     /// Print image names used by services, one per line
     #[arg(long = "images")]
     pub images: bool,
+    /// Print profile names, one per line
+    #[arg(long = "profiles")]
+    pub profiles: bool,
     /// Only validate the configuration, print nothing
     #[arg(short = 'q', long = "quiet")]
     pub quiet: bool,

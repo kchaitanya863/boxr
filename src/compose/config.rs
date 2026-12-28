@@ -767,6 +767,19 @@ impl DependsOnConfig {
         }
     }
 
+    /// True when this depends_on entry asks for the dependent service
+    /// to restart when `dep` restarts (`restart: true`).
+    pub fn restart_on_dependency(&self, dep: &str) -> bool {
+        match self {
+            DependsOnConfig::List(_) => false,
+            DependsOnConfig::Map(map) => map
+                .get(dep)
+                .and_then(|v| v.get("restart"))
+                .and_then(|r| r.as_bool())
+                .unwrap_or(false),
+        }
+    }
+
     /// Long syntax conditions: service_started (default),
     /// service_healthy, or service_completed_successfully.
     pub fn conditions(&self) -> Vec<(String, String)> {
@@ -871,6 +884,8 @@ pub struct ServiceConfig {
     pub cpus: Option<serde_yaml::Value>,
     pub shm_size: Option<serde_yaml::Value>,
     pub stop_grace_period: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pull_policy: Option<String>,
 }
 
 /// Service `develop:` section (Docker Compose watch).

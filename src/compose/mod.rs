@@ -175,6 +175,147 @@ pub fn discover_compose_file() -> Result<PathBuf> {
 /// (issue #562). Included files merge under the including file, so the
 /// including file wins on conflicts, matching Docker Compose. Include
 /// paths are relative to the including file (or `project_directory`).
+
+/// Reject unknown top-level and service keys so a typo such as
+/// `enviroment:` errors instead of silently changing behavior
+/// (cycle 23). Extension fields (`x-*`) stay allowed, as in the
+/// Compose specification.
+fn validate_compose_keys(doc: &serde_yaml::Value) -> Result<()> {
+    const TOP_LEVEL: &[&str] = &[
+        "name", "version", "services", "volumes", "networks", "secrets", "configs", "include",
+    ];
+    const SERVICE: &[&str] = &[
+        "annotations",
+        "attach",
+        "blkio_config",
+        "build",
+        "cap_add",
+        "cap_drop",
+        "cgroup",
+        "cgroup_parent",
+        "command",
+        "configs",
+        "container_name",
+        "cpu_count",
+        "cpu_percent",
+        "cpu_period",
+        "cpu_quota",
+        "cpu_rt_period",
+        "cpu_rt_runtime",
+        "cpu_shares",
+        "cpus",
+        "cpuset",
+        "credential_spec",
+        "depends_on",
+        "deploy",
+        "develop",
+        "device_cgroup_rules",
+        "devices",
+        "dns",
+        "dns_opt",
+        "dns_search",
+        "domainname",
+        "entrypoint",
+        "env_file",
+        "environment",
+        "expose",
+        "extends",
+        "external_links",
+        "extra_hosts",
+        "gpu",
+        "gpus",
+        "group_add",
+        "healthcheck",
+        "hostname",
+        "image",
+        "init",
+        "ipc",
+        "isolation",
+        "labels",
+        "links",
+        "logging",
+        "mac_address",
+        "mem_limit",
+        "mem_reservation",
+        "mem_swappiness",
+        "memswap_limit",
+        "network_mode",
+        "networks",
+        "oom_kill_disable",
+        "oom_score_adj",
+        "pid",
+        "pids_limit",
+        "platform",
+        "ports",
+        "post_start",
+        "pre_stop",
+        "privileged",
+        "profiles",
+        "pull_policy",
+        "read_only",
+        "restart",
+        "runtime",
+        "scale",
+        "secrets",
+        "security_opt",
+        "shm_size",
+        "stdin_open",
+        "stop_grace_period",
+        "stop_signal",
+        "storage_opt",
+        "sysctls",
+        "tmpfs",
+        "tty",
+        "ulimits",
+        "user",
+        "userns_mode",
+        "uts",
+        "volumes",
+        "volumes_from",
+        "working_dir",
+    ];
+    let Some(map) = doc.as_mapping() else {
+        return Ok(());
+    };
+    for (key, value) in map {
+        let Some(key) = key.as_str() else { continue };
+        if key.starts_with("x-") {
+            continue;
+        }
+        if !TOP_LEVEL.contains(&key) {
+            return Err(anyhow!(
+                "compose file has unknown top-level key {:?}: valid keys are name, version, services, volumes, networks, secrets, configs, include, and x- extensions",
+                key
+            ));
+        }
+        if key == "services" {
+            if let Some(services) = value.as_mapping() {
+                for (service_name, service) in services {
+                    let Some(service_map) = service.as_mapping() else {
+                        continue;
+                    };
+                    for service_key in service_map.keys() {
+                        let Some(service_key) = service_key.as_str() else {
+                            continue;
+                        };
+                        if service_key.starts_with("x-") {
+                            continue;
+                        }
+                        if !SERVICE.contains(&service_key) {
+                            return Err(anyhow!(
+                                "service {:?} has unknown key {:?}",
+                                service_name.as_str().unwrap_or_default(),
+                                service_key
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn load_compose_doc_with_includes(
     path: &Path,
     env: &HashMap<String, String>,
@@ -193,6 +334,7 @@ fn load_compose_doc_with_includes(
     doc.apply_merge()
         .map_err(|e| anyhow!("Failed to parse YAML compose file: {}", e))?;
     interpolate::interpolate_yaml(&mut doc, env)?;
+    validate_compose_keys(&doc)?;
 
     let includes = match &mut doc {
         serde_yaml::Value::Mapping(map) => {

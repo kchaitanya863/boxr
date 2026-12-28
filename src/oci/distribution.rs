@@ -573,9 +573,16 @@ impl RegistryClient {
             .trim_start_matches("http://")
             .trim_end_matches('/');
         let host_only = clean.split('/').next().unwrap_or(clean);
+        // docker.io is the Hub website, not the registry API; pinging it
+        // follows a redirect to an HTML page and would accept any
+        // credentials. The registry endpoint is registry-1.docker.io.
+        let ping_host = match host_only {
+            "docker.io" | "index.docker.io" => "registry-1.docker.io",
+            other => other,
+        };
         let opts = self.options();
         check_tls_details_handshake(host_only, opts.cert_dir.is_some())?;
-        let ping_url = format!("https://{}/v2/", registry_connect_host(host_only));
+        let ping_url = format!("https://{}/v2/", registry_connect_host(ping_host));
         let encoded = crate::auth::custom_base64_encode(&format!("{}:{}", username, password));
         let mut req = self.client.get(&ping_url);
         if let Ok(val) = HeaderValue::from_str(&format!("Basic {}", encoded)) {
@@ -584,7 +591,7 @@ impl RegistryClient {
         let resp = match req.send().await {
             Ok(r) => r,
             Err(_) if self.allow_http_fallback() => {
-                let http_url = format!("http://{}/v2/", registry_connect_host(host_only));
+                let http_url = format!("http://{}/v2/", registry_connect_host(ping_host));
                 let mut hreq = self.client.get(&http_url);
                 if let Ok(val) = HeaderValue::from_str(&format!("Basic {}", encoded)) {
                     hreq = hreq.header(AUTHORIZATION, val);
@@ -611,6 +618,78 @@ impl RegistryClient {
             return Ok(());
         }
         if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
+            // Registries such as Docker Hub and GHCR answer the ping with
+            // a Bearer challenge; the credentials are only proven by the
+            // token exchange against the realm.
+            if let Some(challenge) = resp
+                .headers()
+                .get("www-authenticate")
+                .and_then(|h| h.to_str().ok())
+                .map(str::to_string)
+            {
+                if let Some(params) = challenge.strip_prefix("Bearer ") {
+                    let mut realm: Option<String> = None;
+                    let mut service: Option<String> = None;
+                    let mut scope: Option<String> = None;
+                    for part in params.split(',') {
+                        if let Some((k, v)) = part.trim().split_once('=') {
+                            let v = v.trim().trim_matches('"').to_string();
+                            match k.trim() {
+                                "realm" => realm = Some(v),
+                                "service" => service = Some(v),
+                                "scope" => scope = Some(v),
+                                _ => {}
+                            }
+                        }
+                    }
+                    if let Some(realm) = realm {
+                        let mut token_req = self.client.get(&realm);
+                        let mut query: Vec<(&str, &str)> = Vec::new();
+                        if let Some(svc) = service.as_deref() {
+                            query.push(("service", svc));
+                        }
+                        if let Some(scp) = scope.as_deref() {
+                            query.push(("scope", scp));
+                        }
+                        if !query.is_empty() {
+                            token_req = token_req.query(&query);
+                        }
+                        if let Ok(val) = HeaderValue::from_str(&format!("Basic {}", encoded)) {
+                            token_req = token_req.header(AUTHORIZATION, val);
+                        }
+                        match token_req.send().await {
+                            Ok(token_resp) if token_resp.status().is_success() => {
+                                return Ok(());
+                            }
+                            Ok(token_resp)
+                                if token_resp.status() == reqwest::StatusCode::UNAUTHORIZED
+                                    || token_resp.status() == reqwest::StatusCode::FORBIDDEN =>
+                            {
+                                return Err(anyhow!(
+                                    "logging into \"{}\": invalid username/password",
+                                    server
+                                ));
+                            }
+                            Ok(token_resp) => {
+                                return Err(anyhow!(
+                                    "logging into \"{}\": token request to {} returned status {}",
+                                    server,
+                                    realm,
+                                    token_resp.status()
+                                ));
+                            }
+                            Err(e) => {
+                                return Err(anyhow!(
+                                    "logging into \"{}\": requesting token from {}: {}",
+                                    server,
+                                    realm,
+                                    e
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
             return Err(anyhow!(
                 "logging into \"{}\": invalid username/password",
                 server
