@@ -4538,6 +4538,84 @@ async fn prepare_run_pod(args: &mut RunArgs) -> Result<Option<String>> {
 /// Reject flag values boxr cannot honour instead of silently ignoring
 /// them, so a typo does not look like a capability, runtime, GPU, or
 /// sysctl is in effect (issue #557).
+pub(crate) fn is_valid_mac_address(mac: &str) -> bool {
+    let sep = if mac.contains(':') { ':' } else { '-' };
+    let parts: Vec<&str> = mac.split(sep).collect();
+    parts.len() == 6
+        && parts
+            .iter()
+            .all(|p| p.len() == 2 && p.chars().all(|c| c.is_ascii_hexdigit()))
+}
+
+pub(crate) fn is_valid_hostname(hostname: &str) -> bool {
+    if hostname.len() > 253 {
+        return false;
+    }
+    hostname.split('.').all(|label| {
+        !label.is_empty()
+            && label.len() <= 63
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    })
+}
+
+pub(crate) fn validate_userns_value(userns: &str) -> Result<()> {
+    let value = userns.trim();
+    let invalid = || {
+        cli::usage_errors::bail_usage!(format!(
+            "unrecognized user namespace mode {:?} passed: valid modes are host, private, keep-id, auto, nomap, container:<name-or-id>, ns:<path>",
+            userns
+        ))
+    };
+    if value.is_empty() || matches!(value, "host" | "private" | "nomap") {
+        return Ok(());
+    }
+    if let Some(rest) = value.strip_prefix("container:") {
+        if rest.trim().is_empty() {
+            return invalid();
+        }
+        return Ok(());
+    }
+    if let Some(rest) = value.strip_prefix("ns:") {
+        if rest.trim().is_empty() {
+            return invalid();
+        }
+        return Ok(());
+    }
+    // keep-id and auto take comma separated key=value options whose
+    // numeric values must actually parse.
+    let (mode, opts) = match value.split_once(':') {
+        Some((mode, opts)) => (mode, Some(opts)),
+        None => (value, None),
+    };
+    if !matches!(mode, "keep-id" | "auto") {
+        return invalid();
+    }
+    if let Some(opts) = opts {
+        if opts.trim().is_empty() {
+            return invalid();
+        }
+        for part in opts.split(',') {
+            let Some((key, val)) = part.trim().split_once('=') else {
+                return invalid();
+            };
+            let ok = match (mode, key.trim()) {
+                ("keep-id", "uid" | "gid" | "size") => val.trim().parse::<u32>().is_ok(),
+                ("auto", "size") => val.trim().parse::<u32>().is_ok(),
+                ("auto", "uidmapping" | "gidmapping") => !val.trim().is_empty(),
+                _ => false,
+            };
+            if !ok {
+                return invalid();
+            }
+        }
+    }
+    Ok(())
+}
+
 fn validate_run_flag_values(args: &RunArgs) -> Result<()> {
     let known_caps = security::CapabilityProfile::all_known_caps();
     for (flag, caps) in [("--cap-add", &args.cap_add), ("--cap-drop", &args.cap_drop)] {
@@ -4618,6 +4696,35 @@ fn validate_run_flag_values(args: &RunArgs) -> Result<()> {
             cli::usage_errors::bail_usage!(format!(
                 "invalid sysctl {:?}: no such sysctl on this host",
                 key
+            ));
+        }
+    }
+    for userns in &args.userns {
+        validate_userns_value(userns)?;
+    }
+    if let Some(mac) = args
+        .mac_address
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if !is_valid_mac_address(mac) {
+            cli::usage_errors::bail_usage!(format!(
+                "invalid MAC address {:?}: expected six hex octets separated by colons",
+                mac
+            ));
+        }
+    }
+    if let Some(hostname) = args
+        .hostname
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if !is_valid_hostname(hostname) {
+            cli::usage_errors::bail_usage!(format!(
+                "invalid hostname {:?}: labels may contain letters, digits, and hyphens and must not start or end with a hyphen",
+                hostname
             ));
         }
     }
@@ -11497,6 +11604,25 @@ pub fn wait_container(args: &cli::WaitArgs) -> Result<i32> {
             }
         }
     }
+    for cond in &conds {
+        if !matches!(
+            cond.as_str(),
+            "running"
+                | "stopped"
+                | "exited"
+                | "created"
+                | "removing"
+                | "removed"
+                | "healthy"
+                | "unhealthy"
+                | "next-exit"
+        ) {
+            cli::usage_errors::exit_usage_error(format!(
+                "invalid --condition {:?}: valid conditions are running, stopped, exited, created, removing, removed, healthy, unhealthy, next-exit",
+                cond
+            ));
+        }
+    }
     let want_only_running = conds.len() == 1 && conds[0] == "running";
     let mut last_code = 0;
     let c_store = ContainerStore::new();
@@ -16017,7 +16143,38 @@ pub async fn handle_compose(args: ComposeArgs) -> Result<()> {
             }
         }
         ComposeSubcommand::Ps(ps_args) => {
-            let containers = project.ps()?;
+            for status in &ps_args.status {
+                if !matches!(
+                    status.to_ascii_lowercase().as_str(),
+                    "running"
+                        | "exited"
+                        | "created"
+                        | "paused"
+                        | "stopping"
+                        | "restarting"
+                        | "removing"
+                        | "dead"
+                ) {
+                    return Err(anyhow!(
+                        "invalid --status {:?}: valid values are running, exited, created, paused, stopping, restarting, removing, dead",
+                        status
+                    ));
+                }
+            }
+            let containers: Vec<_> = project
+                .ps()?
+                .into_iter()
+                .filter(|c| {
+                    ps_args.status.is_empty()
+                        || ps_args.status.iter().any(|s| {
+                            let want = s.to_ascii_lowercase();
+                            let state = compose_ps_state(c);
+                            state == want
+                                || (want == "restarting" && state == "stopping")
+                                || (want == "removing" && state == "stopping")
+                        })
+                })
+                .collect();
             if ps_args.services {
                 for svc in project.compose.services.keys() {
                     println!("{}", svc);
@@ -16125,6 +16282,18 @@ pub async fn handle_compose(args: ComposeArgs) -> Result<()> {
             } else if opts.services {
                 let mut names: Vec<&String> = project.compose.services.keys().collect();
                 names.sort();
+                for name in names {
+                    println!("{}", name);
+                }
+            } else if opts.profiles {
+                let mut names: Vec<String> = project
+                    .compose
+                    .services
+                    .values()
+                    .flat_map(|svc| svc.profiles.iter().cloned())
+                    .collect();
+                names.sort();
+                names.dedup();
                 for name in names {
                     println!("{}", name);
                 }
@@ -17052,6 +17221,36 @@ pub fn handle_network(args: NetworkSubcommands) -> Result<()> {
             if !subnet.is_empty() && ip_range.len() > subnet.len() {
                 cli::usage_errors::exit_usage_error("cannot set more ranges than subnets");
             }
+            // An ip-range outside its subnet can never allocate sanely;
+            // reject it instead of handing out the gateway address.
+            for (idx, r) in ip_range.iter().enumerate() {
+                let Some(raw_subnet) = subnet.get(idx) else {
+                    continue;
+                };
+                let Ok((sub_start, sub_end)) = network::parse_cidr_range(raw_subnet.trim()) else {
+                    continue;
+                };
+                let (range_start, range_end) = if let Some((sip, eip)) = r.trim().split_once('-') {
+                    match (
+                        sip.trim().parse::<std::net::Ipv4Addr>(),
+                        eip.trim().parse::<std::net::Ipv4Addr>(),
+                    ) {
+                        (Ok(s), Ok(e)) => (u32::from(s), u32::from(e)),
+                        _ => continue,
+                    }
+                } else if let Ok(pair) = network::parse_cidr_range(r.trim()) {
+                    pair
+                } else {
+                    continue;
+                };
+                if range_start > range_end || range_start < sub_start || range_end > sub_end {
+                    cli::usage_errors::exit_usage_error(format!(
+                        "ip-range {} is not within subnet {}",
+                        r.trim(),
+                        raw_subnet.trim()
+                    ));
+                }
+            }
 
             let mut opt_map = HashMap::new();
             let mut resolved_iface = interface_name;
@@ -17184,7 +17383,13 @@ pub fn handle_network(args: NetworkSubcommands) -> Result<()> {
                             let sub_start = network::parse_cidr_range(&norm_s)
                                 .map(|(s, _)| s)
                                 .unwrap_or(r_start);
-                            let sip = std::net::Ipv4Addr::from(r_start.max(sub_start + 1));
+                            let gw_u32 = gw_use
+                                .parse::<std::net::Ipv4Addr>()
+                                .map(u32::from)
+                                .unwrap_or(sub_start + 1);
+                            let sip = std::net::Ipv4Addr::from(
+                                r_start.max(sub_start + 1).max(gw_u32 + 1),
+                            );
                             let eip = std::net::Ipv4Addr::from(r_end);
                             Some(network::NetworkLeaseRange {
                                 start_ip: sip.to_string(),
@@ -36457,6 +36662,33 @@ mod tests {
         assert_eq!(parse_env_file_line("# comment"), None);
         assert_eq!(parse_env_file_line("   "), None);
         assert_eq!(parse_env_file_line("BARE_KEY").as_deref(), Some("BARE_KEY"));
+    }
+
+    #[test]
+    #[test]
+    fn cycle21_hostname_mac_userns_validation() {
+        assert!(is_valid_hostname("web-1"));
+        assert!(is_valid_hostname("web.example.com"));
+        assert!(!is_valid_hostname("-bad-"));
+        assert!(!is_valid_hostname("bad_name!"));
+        assert!(!is_valid_hostname("bad..name"));
+        assert!(!is_valid_hostname("-"));
+        assert!(is_valid_mac_address("02:42:ac:11:00:02"));
+        assert!(!is_valid_mac_address("bogus"));
+        assert!(!is_valid_mac_address("02:42:ac:11:00"));
+        assert!(!is_valid_mac_address("zz:42:ac:11:00:02"));
+        assert!(validate_userns_value("host").is_ok());
+        assert!(validate_userns_value("keep-id").is_ok());
+        assert!(validate_userns_value("keep-id:uid=1000,gid=1000").is_ok());
+        assert!(validate_userns_value("auto:size=65536").is_ok());
+        assert!(validate_userns_value("nomap").is_ok());
+        assert!(validate_userns_value("container:abc").is_ok());
+        assert!(validate_userns_value("ns:/proc/1/ns/user").is_ok());
+        assert!(validate_userns_value("bogus").is_err());
+        assert!(validate_userns_value("keep-id:uid=abc").is_err());
+        assert!(validate_userns_value("nomap:foo").is_err());
+        assert!(validate_userns_value("auto:size=abc").is_err());
+        assert!(validate_userns_value("container:").is_err());
     }
 
     #[test]

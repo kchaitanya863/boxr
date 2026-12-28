@@ -580,6 +580,9 @@ pub struct ComposeConfigArgs {
     /// Print image names used by services, one per line
     #[arg(long = "images")]
     pub images: bool,
+    /// Print profile names, one per line
+    #[arg(long = "profiles")]
+    pub profiles: bool,
     /// Only validate the configuration, print nothing
     #[arg(short = 'q', long = "quiet")]
     pub quiet: bool,

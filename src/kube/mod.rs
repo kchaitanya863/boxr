@@ -4156,6 +4156,7 @@ impl KubeManager {
         let mut kube_volumes: Vec<KubeVolume> = Vec::new();
         let mut seen_vol_names = std::collections::HashSet::new();
         let mut metadata_annotations = HashMap::new();
+        let mut metadata_labels: HashMap<String, String> = HashMap::new();
         let mut dns_nameservers = Vec::new();
         let mut dns_searches = Vec::new();
         let mut dns_options: Vec<KubeDnsOption> = Vec::new();
@@ -4375,6 +4376,13 @@ impl KubeManager {
                             {
                                 metadata_annotations
                                     .insert(format!("{}/{}", k, short_name), v.to_string());
+                            } else if !k.starts_with("io.boxr.") && !k.starts_with("boxr.") {
+                                // User labels belong on the generated Pod,
+                                // as Podman copies them; internal boxr
+                                // bookkeeping labels stay behind.
+                                metadata_labels
+                                    .entry(k.to_string())
+                                    .or_insert_with(|| v.to_string());
                             }
                         }
                     }
@@ -4403,8 +4411,6 @@ impl KubeManager {
                                 "bind-mount-options".to_string(),
                                 format!("{}:{}", src_p.display(), opts),
                             );
-                            metadata_annotations
-                                .insert(format!("bind-mount-options:{}", src_p.display()), opts);
                         }
                     }
                 }
@@ -4965,8 +4971,16 @@ impl KubeManager {
             }
         }
 
-        let mut labels = HashMap::new();
-        labels.insert("app".to_string(), app_label.clone());
+        let mut labels = metadata_labels;
+        labels
+            .entry("app".to_string())
+            .or_insert_with(|| app_label.clone());
+        // Selectors and template labels must agree with the Pod labels,
+        // so a user supplied app label wins over the generated one.
+        let app_label = labels
+            .get("app")
+            .cloned()
+            .unwrap_or_else(|| app_label.clone());
         let creation_ts = Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
 
         let dns_config =
