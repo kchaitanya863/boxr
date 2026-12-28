@@ -1956,7 +1956,7 @@ pub async fn run_cli(cli: Cli) -> Result<i32> {
         }
         Commands::Completion(args) => {
             let shell = completions::ShellType::parse(&args.shell)
-                .unwrap_or_else(|_| completions::ShellType::detect());
+                .map_err(|e| cli::usage_errors::usage_error(e.to_string()))?;
 
             if args.install {
                 completions::CompletionGenerator::install(shell)?;
@@ -4135,6 +4135,27 @@ fn validate_and_apply_security_options(
                 opt
             ));
         }
+        if key == "label" {
+            let value = opt
+                .split_once(['=', ':'])
+                .map(|(_, v)| v.trim())
+                .unwrap_or_default();
+            let valid = value == "disable"
+                || value == "nested"
+                || ["user:", "role:", "type:", "level:", "filetype:"]
+                    .iter()
+                    .any(|prefix| {
+                        value
+                            .strip_prefix(prefix)
+                            .is_some_and(|rest| !rest.trim().is_empty())
+                    });
+            if !valid {
+                cli::usage_errors::bail_usage!(format!(
+                    "invalid --security-opt {:?}: label must be disable, nested, or user:/role:/type:/level:/filetype: with a value",
+                    opt
+                ));
+            }
+        }
     }
     for opt in &args.security_opt {
         if let Some(val) = opt
@@ -4852,6 +4873,295 @@ pub(crate) fn validate_userns_value(userns: &str) -> Result<()> {
     Ok(())
 }
 
+/// Validate --cpu-quota / --cpu-period values (cycle 23). Quota -1 means
+/// unlimited; period is bounded by the kernel CFS range.
+fn validate_cpu_quota_period(quota: Option<i64>, period: Option<u64>) -> Result<()> {
+    if let Some(q) = quota {
+        if q == 0 || q < -1 {
+            cli::usage_errors::bail_usage!(format!(
+                "invalid cpu quota {}: must be -1 (unlimited) or a positive number of microseconds",
+                q
+            ));
+        }
+    }
+    if let Some(p) = period {
+        if !(1_000..=1_000_000).contains(&p) {
+            cli::usage_errors::bail_usage!(format!(
+                "invalid cpu period {}: must be between 1000 and 1000000 microseconds",
+                p
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Validate memory / memory-swap / memory-reservation relations (cycle 23).
+fn validate_memory_relations(
+    memory: Option<&str>,
+    memory_swap: Option<&str>,
+    memory_reservation: Option<&str>,
+) -> Result<()> {
+    let mem = match memory {
+        Some(m) => Some(cgroups::ResourceLimits::parse_memory(m)?),
+        None => None,
+    };
+    if let Some(swap) = memory_swap {
+        if swap.trim() != "-1" {
+            let swap_bytes = cgroups::ResourceLimits::parse_memory(swap)?;
+            if let Some(mem_bytes) = mem {
+                if mem_bytes > 0 && swap_bytes < mem_bytes {
+                    cli::usage_errors::bail_usage!(format!(
+                        "invalid memory-swap {}: must be at least the memory limit {} or -1 for unlimited swap",
+                        swap,
+                        memory.unwrap_or_default()
+                    ));
+                }
+            }
+        }
+    }
+    if let Some(res) = memory_reservation {
+        let res_bytes = cgroups::ResourceLimits::parse_memory(res)?;
+        if let Some(mem_bytes) = mem {
+            if mem_bytes > 0 && res_bytes > mem_bytes {
+                cli::usage_errors::bail_usage!(format!(
+                    "invalid memory-reservation {}: must not exceed the memory limit {}",
+                    res,
+                    memory.unwrap_or_default()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Validate one --device-*-bps / --device-*-iops entry (cycle 23).
+fn validate_device_rate_limit(flag: &str, entry: &str) -> Result<()> {
+    let Some((device, rate)) = entry.rsplit_once(':') else {
+        cli::usage_errors::bail_usage!(format!(
+            "invalid {} {:?}: expected DEVICE:RATE",
+            flag, entry
+        ));
+    };
+    let device = device.trim();
+    let rate = rate.trim();
+    if device.is_empty() || rate.is_empty() {
+        cli::usage_errors::bail_usage!(format!(
+            "invalid {} {:?}: expected DEVICE:RATE",
+            flag, entry
+        ));
+    }
+    // Rates are byte counts (with optional unit suffix) for bps and plain
+    // counts for iops; parse_memory rejects bogus and negative values.
+    let parsed = cgroups::ResourceLimits::parse_memory(rate).map_err(|_| {
+        cli::usage_errors::usage_error(format!(
+            "invalid {} {:?}: rate {:?} is not a valid non-negative number",
+            flag, entry, rate
+        ))
+    })?;
+    if parsed <= 0 {
+        cli::usage_errors::bail_usage!(format!(
+            "invalid {} {:?}: rate must be greater than 0",
+            flag, entry
+        ));
+    }
+    if !Path::new(device).exists() {
+        cli::usage_errors::bail_usage!(format!(
+            "invalid {} {:?}: device {:?} does not exist",
+            flag, entry, device
+        ));
+    }
+    Ok(())
+}
+
+/// Validate a --detach-keys sequence such as ctrl-p,ctrl-q (cycle 23).
+fn validate_detach_keys(keys: &str) -> Result<()> {
+    for part in keys.split(',') {
+        let part = part.trim().to_ascii_lowercase();
+        let valid = match part.strip_prefix("ctrl-") {
+            Some(rest) => {
+                rest.len() == 1
+                    && rest.chars().next().is_some_and(|c| {
+                        c.is_ascii_alphabetic() || matches!(c, '[' | ']' | '\\' | '^' | '_')
+                    })
+            }
+            None => part.len() == 1 && part.chars().next().is_some_and(|c| !c.is_control()),
+        };
+        if !valid {
+            cli::usage_errors::bail_usage!(format!(
+                "invalid detach keys {:?}: expected a comma separated list such as ctrl-p,ctrl-q",
+                keys
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Validate --dns-search domains and --dns-option values (cycle 23).
+fn validate_dns_search_and_options(search: &[String], options: &[String]) -> Result<()> {
+    for domain in search {
+        let domain = domain.trim().trim_end_matches('.');
+        let valid = !domain.is_empty()
+            && domain.len() <= 253
+            && domain.split('.').all(|label| {
+                !label.is_empty()
+                    && label.len() <= 63
+                    && label
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+                    && !label.starts_with('-')
+                    && !label.ends_with('-')
+            });
+        if !valid {
+            cli::usage_errors::bail_usage!(format!("invalid dns search domain {:?}", domain));
+        }
+    }
+    for opt in options {
+        let opt = opt.trim();
+        let (name, value) = match opt.split_once(':') {
+            Some((n, v)) => (n.trim(), Some(v.trim())),
+            None => (opt, None),
+        };
+        let name_ok = !name.is_empty()
+            && name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+        let value_ok = match value {
+            None => true,
+            Some(v) => {
+                !v.is_empty()
+                    && v.chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+                    && (name != "ndots" || v.parse::<u32>().is_ok_and(|n| n <= 15))
+            }
+        };
+        if !name_ok || !value_ok {
+            cli::usage_errors::bail_usage!(format!("invalid dns option {:?}", opt));
+        }
+    }
+    Ok(())
+}
+
+/// Validate --tmpfs specs: known options and a parseable size (cycle 23).
+fn validate_tmpfs_specs(specs: &[String]) -> Result<()> {
+    const KNOWN: &[&str] = &[
+        "rw",
+        "ro",
+        "nosuid",
+        "suid",
+        "nodev",
+        "dev",
+        "noexec",
+        "exec",
+        "sync",
+        "async",
+        "dirsync",
+        "mand",
+        "nomand",
+        "atime",
+        "noatime",
+        "nodiratime",
+        "relatime",
+        "norelatime",
+        "strictatime",
+        "nostrictatime",
+        "shared",
+        "rshared",
+        "slave",
+        "rslave",
+        "private",
+        "rprivate",
+        "unbindable",
+        "runbindable",
+        "noswap",
+        "tmpcopyup",
+        "notmpcopyup",
+        "Z",
+        "z",
+        "U",
+        "chown",
+    ];
+    for spec in specs {
+        let Some((_dest, opts)) = spec.split_once(':') else {
+            continue;
+        };
+        for opt in opts.split(',').map(str::trim).filter(|o| !o.is_empty()) {
+            if let Some((key, value)) = opt.split_once('=') {
+                match key {
+                    "size" => {
+                        cgroups::ResourceLimits::parse_memory(value).map_err(|_| {
+                            cli::usage_errors::usage_error(format!(
+                                "invalid tmpfs size {:?} in {:?}",
+                                value, spec
+                            ))
+                        })?;
+                    }
+                    "mode" => {
+                        if u32::from_str_radix(value, 8).is_err() {
+                            cli::usage_errors::bail_usage!(format!(
+                                "invalid tmpfs mode {:?} in {:?}",
+                                value, spec
+                            ));
+                        }
+                    }
+                    "uid" | "gid" | "nr_inodes" | "nr_blocks" | "inodes" => {
+                        if value.parse::<u64>().is_err() {
+                            cli::usage_errors::bail_usage!(format!(
+                                "invalid tmpfs option {:?} in {:?}",
+                                opt, spec
+                            ));
+                        }
+                    }
+                    "mpol" | "huge" => {}
+                    other => {
+                        cli::usage_errors::bail_usage!(format!(
+                            "invalid tmpfs option {:?} in {:?}",
+                            other, spec
+                        ));
+                    }
+                }
+            } else if !KNOWN.contains(&opt) {
+                cli::usage_errors::bail_usage!(format!(
+                    "invalid tmpfs option {:?} in {:?}",
+                    opt, spec
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Validate a build --platform value (cycle 23).
+fn validate_build_platform(platform: &str) -> Result<()> {
+    const ARCHES: &[&str] = &[
+        "amd64", "arm64", "arm", "386", "ppc64le", "ppc64", "s390x", "riscv64", "mips64le",
+        "mips64", "mipsle", "mips", "loong64", "wasm",
+    ];
+    let parts: Vec<&str> = platform.trim().split('/').collect();
+    let (os, arch) = match parts.as_slice() {
+        [arch] => ("linux", *arch),
+        [os, arch] | [os, arch, _] => (*os, *arch),
+        _ => {
+            cli::usage_errors::bail_usage!(format!(
+                "invalid platform {:?}: expected os/architecture",
+                platform
+            ));
+        }
+    };
+    if os != "linux" {
+        cli::usage_errors::bail_usage!(format!(
+            "invalid platform {:?}: boxr builds linux images, os {:?} is not supported",
+            platform, os
+        ));
+    }
+    if !ARCHES.contains(&arch) {
+        cli::usage_errors::bail_usage!(format!(
+            "invalid platform {:?}: unknown architecture {:?}",
+            platform, arch
+        ));
+    }
+    Ok(())
+}
+
 fn validate_run_flag_values(args: &RunArgs) -> Result<()> {
     let known_caps = security::CapabilityProfile::all_known_caps();
     for (flag, caps) in [("--cap-add", &args.cap_add), ("--cap-drop", &args.cap_drop)] {
@@ -4972,6 +5282,46 @@ fn validate_run_flag_values(args: &RunArgs) -> Result<()> {
             ));
         }
     }
+    validate_cpu_quota_period(args.cpu_quota, args.cpu_period)?;
+    validate_memory_relations(
+        args.memory.as_deref(),
+        args.memory_swap.as_deref(),
+        args.memory_reservation.as_deref(),
+    )?;
+    for (flag, entries) in [
+        ("--device-read-bps", &args.device_read_bps),
+        ("--device-write-bps", &args.device_write_bps),
+        ("--device-read-iops", &args.device_read_iops),
+        ("--device-write-iops", &args.device_write_iops),
+    ] {
+        for entry in entries {
+            validate_device_rate_limit(flag, entry)?;
+        }
+    }
+    if let Some(keys) = &args.detach_keys {
+        validate_detach_keys(keys)?;
+    }
+    for opt in &args.storage_opt {
+        let (key, value) = match opt.split_once('=') {
+            Some((k, v)) => (k.trim(), Some(v.trim())),
+            None => (opt.trim(), None),
+        };
+        match key {
+            "size" => {
+                let value = value.unwrap_or_default();
+                cgroups::ResourceLimits::parse_memory(value).map_err(|_| {
+                    cli::usage_errors::usage_error(format!("invalid storage-opt size {:?}", value))
+                })?;
+            }
+            "mountopt" | "overlay.mountopt" | "overlay.size" | "overlay.override_kernel_check" => {}
+            other => {
+                cli::usage_errors::bail_usage!(format!(
+                    "invalid storage-opt {:?}: unknown option {:?}",
+                    opt, other
+                ));
+            }
+        }
+    }
     for spec in &args.expose {
         expand_expose_spec(spec)?;
     }
@@ -5026,6 +5376,8 @@ fn validate_run_flag_values(args: &RunArgs) -> Result<()> {
             }
         }
     }
+    validate_tmpfs_specs(&args.tmpfs)?;
+    validate_dns_search_and_options(&args.dns_search, &args.dns_option)?;
     for spec in &args.volumes {
         validate_volume_option_tokens(spec)?;
     }
@@ -11442,6 +11794,22 @@ pub fn top_container(args: &TopArgs) -> Result<()> {
 }
 
 pub fn commit_container(args: &cli::CommitArgs) -> Result<()> {
+    if let Some(format) = &args.format {
+        if !matches!(format.to_ascii_lowercase().as_str(), "oci" | "docker") {
+            cli::usage_errors::exit_usage_error(format!(
+                "invalid format {:?}: valid formats are oci and docker",
+                format
+            ));
+        }
+    }
+    if let Some(repo_tag) = &args.repo_tag {
+        crate::oci::reference::ImageReference::parse(repo_tag).map_err(|e| {
+            cli::usage_errors::usage_error(format!(
+                "invalid target reference '{}': {}",
+                repo_tag, e
+            ))
+        })?;
+    }
     if args.message.is_some()
         && !args
             .format
@@ -12259,6 +12627,17 @@ pub fn cp_container(args: &cli::CpArgs) -> Result<()> {
 }
 
 pub fn update_container(args: &cli::UpdateArgs) -> Result<()> {
+    // Validate before touching anything so a bogus value cannot leave a
+    // half-applied update or silently keep the old setting (cycle 23).
+    if let Some(policy) = &args.restart {
+        health::parse_restart_policy(policy)?;
+    }
+    validate_cpu_quota_period(args.cpu_quota, args.cpu_period)?;
+    validate_memory_relations(
+        args.memory.as_deref(),
+        args.memory_swap.as_deref(),
+        args.memory_reservation.as_deref(),
+    )?;
     if args.latest && !args.container.is_empty() {
         cli::usage_errors::exit_usage_error("--latest and containers cannot be used together");
     }
@@ -12594,11 +12973,10 @@ pub fn update_container(args: &cli::UpdateArgs) -> Result<()> {
     }
 
     if let Some(r_policy_str) = &args.restart {
-        if let Ok(policy) = health::parse_restart_policy(r_policy_str) {
-            let mut updated_cont = cont.clone();
-            updated_cont.restart_policy = policy;
-            let _ = c_store.add(updated_cont);
-        }
+        let policy = health::parse_restart_policy(r_policy_str)?;
+        let mut updated_cont = cont.clone();
+        updated_cont.restart_policy = policy;
+        let _ = c_store.add(updated_cont);
     }
 
     let mut attrs = HashMap::new();
@@ -15516,6 +15894,9 @@ fn resolve_dockerfile_in_context(context_dir: &Path, file: &str) -> PathBuf {
 }
 
 pub async fn build_image(args: BuildArgs) -> Result<()> {
+    if let Some(platform) = &args.platform {
+        validate_build_platform(platform)?;
+    }
     if let Some(fmt) = args
         .format
         .as_deref()
@@ -16448,6 +16829,37 @@ pub async fn handle_compose(args: ComposeArgs) -> Result<()> {
     let path = paths[0].clone();
     let project =
         compose::ComposeProject::load_multiple_with_options(&paths, args.project_name.as_deref())?;
+
+    // Service arguments must name a service in the compose file; the
+    // handlers below filter containers by name and would otherwise
+    // silently do nothing for a typo (cycle 23).
+    {
+        let requested: Vec<String> = match &args.command {
+            ComposeSubcommand::Up(opts) => opts.services.clone(),
+            ComposeSubcommand::Logs(opts) => opts.service.iter().cloned().collect(),
+            ComposeSubcommand::Restart(opts) => opts.service.iter().cloned().collect(),
+            ComposeSubcommand::Exec(opts) => vec![opts.service.clone()],
+            ComposeSubcommand::Build(opts) => opts.services.clone(),
+            ComposeSubcommand::Stop(opts)
+            | ComposeSubcommand::Start(opts)
+            | ComposeSubcommand::Kill(opts)
+            | ComposeSubcommand::Pause(opts)
+            | ComposeSubcommand::Unpause(opts)
+            | ComposeSubcommand::Top(opts)
+            | ComposeSubcommand::Wait(opts) => opts.service.iter().cloned().collect(),
+            ComposeSubcommand::Rm(opts) => opts.service.iter().cloned().collect(),
+            ComposeSubcommand::Images(opts) => opts.services.clone(),
+            ComposeSubcommand::Port(opts) => vec![opts.service.clone()],
+            ComposeSubcommand::Run(opts) => vec![opts.service.clone()],
+            ComposeSubcommand::Watch(opts) => opts.services.clone(),
+            _ => Vec::new(),
+        };
+        for service in &requested {
+            if !project.compose.services.contains_key(service) {
+                return Err(anyhow!("no such service: {}", service));
+            }
+        }
+    }
 
     match args.command {
         ComposeSubcommand::Up(opts) => {
@@ -23465,14 +23877,11 @@ pub fn import_image(args: &cli::ImportArgs) -> Result<()> {
         .clone()
         .unwrap_or_else(|| format!("boxr-import:{}", &random_id[..8]));
     // Normalize so imported images store canonical registry/repo/tag.
-    let parsed = oci::reference::ImageReference::parse(&target_ref).unwrap_or(
-        oci::reference::ImageReference {
-            registry: oci::reference::ImageReference::DEFAULT_REGISTRY.to_string(),
-            repository: target_ref.clone(),
-            tag: oci::reference::ImageReference::DEFAULT_TAG.to_string(),
-            digest: None,
-        },
-    );
+    // An invalid reference errors instead of creating an image whose
+    // name can never be referenced again (cycle 23).
+    let parsed = oci::reference::ImageReference::parse(&target_ref).map_err(|e| {
+        cli::usage_errors::usage_error(format!("invalid target reference '{}': {}", target_ref, e))
+    })?;
 
     let mut exec_config = oci::image::ExecutionConfig::default();
     apply_import_changes(&mut exec_config, &args.change);
@@ -35276,20 +35685,10 @@ fn build_manifest_descriptors_for_source(
         )];
     }
 
-    let fallback_digest = format!(
-        "sha256:{}",
-        hex::encode(Sha256::digest(clean_src.as_bytes()))
-    );
-    let base = serde_json::json!({
-        "mediaType": "application/vnd.oci.image.manifest.v1+json",
-        "size": 527,
-        "digest": fallback_digest,
-        "platform": {
-            "architecture": "amd64",
-            "os": "linux"
-        }
-    });
-    vec![apply_platform_and_annotations(base, "linux", "amd64")]
+    // Unknown image: no descriptors. Callers error instead of storing a
+    // fabricated manifest entry for an image that does not exist
+    // (cycle 23).
+    Vec::new()
 }
 
 /// Build an OCI image manifest from a locally stored image record: full
@@ -35560,6 +35959,12 @@ pub async fn handle_manifest(
                     None,
                     &empty_ann,
                 );
+                if descs.is_empty() {
+                    cli::usage_errors::exit_usage_error(format!(
+                        "image {:?} not known: pull or build it before adding it to a manifest",
+                        src
+                    ));
+                }
                 manifests_arr.extend(descs);
             }
 
@@ -36478,6 +36883,12 @@ pub async fn handle_manifest(
                             variant.as_deref(),
                             &parsed_annotations,
                         );
+                        if descs.is_empty() {
+                            cli::usage_errors::exit_usage_error(format!(
+                                "image {:?} not known: pull or build it before adding it to a manifest",
+                                src
+                            ));
+                        }
                         if let Some(img) = find_image_with_shortname(&store, &src, None) {
                             for d in &mut descs {
                                 if let Some(obj) = d.as_object_mut() {
@@ -36568,6 +36979,51 @@ mod tests {
             let msg = kill_not_running_error(&status, "c8k1").unwrap();
             assert_eq!(msg, "container c8k1 is not running");
         }
+    }
+
+    #[test]
+    fn cycle23_cpu_memory_device_detach_dns_validation() {
+        assert!(validate_cpu_quota_period(Some(-1), Some(100_000)).is_ok());
+        assert!(validate_cpu_quota_period(Some(-999), None).is_err());
+        assert!(validate_cpu_quota_period(Some(0), None).is_err());
+        assert!(validate_cpu_quota_period(None, Some(100)).is_err());
+        assert!(validate_cpu_quota_period(None, Some(2_000_000)).is_err());
+
+        assert!(validate_memory_relations(Some("64m"), Some("128m"), Some("32m")).is_ok());
+        assert!(validate_memory_relations(Some("64m"), Some("-1"), None).is_ok());
+        assert!(validate_memory_relations(Some("128m"), Some("64m"), None).is_err());
+        assert!(validate_memory_relations(Some("64m"), None, Some("128m")).is_err());
+
+        assert!(validate_device_rate_limit("--device-read-bps", "/dev/null:1mb").is_ok());
+        assert!(validate_device_rate_limit("--device-read-bps", "/dev/null:bogus").is_err());
+        assert!(validate_device_rate_limit("--device-read-bps", "/dev/null").is_err());
+        assert!(validate_device_rate_limit("--device-write-iops", "/dev/null:-5").is_err());
+        assert!(
+            validate_device_rate_limit("--device-read-bps", "/nonexistent-dev-xyz:1mb").is_err()
+        );
+
+        assert!(validate_detach_keys("ctrl-p,ctrl-q").is_ok());
+        assert!(validate_detach_keys("bogus").is_err());
+        assert!(validate_detach_keys("ctrl-zz").is_err());
+
+        assert!(
+            validate_dns_search_and_options(&["example.com".to_string()], &["ndots:5".to_string()])
+                .is_ok()
+        );
+        assert!(validate_dns_search_and_options(&["bad domain!".to_string()], &[]).is_err());
+        assert!(validate_dns_search_and_options(&[], &[":::".to_string()]).is_err());
+        assert!(validate_dns_search_and_options(&[], &["ndots:abc".to_string()]).is_err());
+        assert!(validate_dns_search_and_options(&[], &["ndots:99".to_string()]).is_err());
+
+        assert!(validate_tmpfs_specs(&["/mnt:rw,size=10m".to_string()]).is_ok());
+        assert!(validate_tmpfs_specs(&["/mnt:bogusopt".to_string()]).is_err());
+        assert!(validate_tmpfs_specs(&["/mnt:size=bogus".to_string()]).is_err());
+
+        assert!(validate_build_platform("linux/amd64").is_ok());
+        assert!(validate_build_platform("linux/arm64/v8").is_ok());
+        assert!(validate_build_platform("linux/bogusarch").is_err());
+        assert!(validate_build_platform("windows/amd64").is_err());
+        assert!(validate_build_platform("bogus/arch/extra").is_err());
     }
 
     #[test]

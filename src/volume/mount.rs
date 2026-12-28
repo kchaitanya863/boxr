@@ -351,7 +351,16 @@ pub fn parse_mount_flag(
                         volume_opts.insert(v.trim().to_string(), String::new());
                     }
                 }
-                _ => {}
+                // Known keys boxr accepts for compatibility even when the
+                // value does not change the mount it builds.
+                "relabel" | "idmap" | "bind-nonrecursive" | "consistency" | "cached"
+                | "delegated" | "volume-driver" | "image-subpath" | "overlay" => {}
+                other => {
+                    crate::cli::usage_errors::bail_usage!(format!(
+                        "invalid mount option {:?}: unknown option",
+                        other
+                    ));
+                }
             }
         } else {
             match kv.trim() {
@@ -381,7 +390,13 @@ pub fn parse_mount_flag(
                 | "unbindable" | "runbindable" => {
                     propagation = Some(kv.trim().to_string());
                 }
-                _ => {}
+                "Z" | "z" | "idmap" | "bind-nonrecursive" | "relabel" => {}
+                other => {
+                    crate::cli::usage_errors::bail_usage!(format!(
+                        "invalid mount option {:?}: unknown option",
+                        other
+                    ));
+                }
             }
         }
     }
