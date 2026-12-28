@@ -648,6 +648,117 @@ pub enum DependsOnConfig {
     Map(HashMap<String, serde_yaml::Value>),
 }
 
+/// Validate one compose `ports:` short-syntax entry: optional host IP,
+/// optional host port or range, container port or range, optional
+/// protocol. Ports must be in 1..=65535 (host port may be empty).
+pub fn validate_compose_port(spec: &str) -> std::result::Result<(), String> {
+    let spec = spec.trim();
+    let (body, proto) = match spec.rsplit_once('/') {
+        Some((b, p)) => (b, Some(p.trim().to_ascii_lowercase())),
+        None => (spec, None),
+    };
+    if let Some(p) = &proto {
+        if !matches!(p.as_str(), "tcp" | "udp" | "sctp") {
+            return Err(format!("invalid port protocol {:?} in {:?}", p, spec));
+        }
+    }
+    // Split host IP (possibly bracketed IPv6) from the port parts.
+    let rest = if let Some(stripped) = body.strip_prefix('[') {
+        match stripped.split_once(']') {
+            Some((ip, tail)) => {
+                if ip.parse::<std::net::IpAddr>().is_err() {
+                    return Err(format!("invalid host IP in port {:?}", spec));
+                }
+                tail.strip_prefix(':').unwrap_or(tail).to_string()
+            }
+            None => return Err(format!("invalid port specification {:?}", spec)),
+        }
+    } else {
+        body.to_string()
+    };
+    let parts: Vec<&str> = rest.split(':').collect();
+    if parts.len() > 3 {
+        return Err(format!("invalid port specification {:?}", spec));
+    }
+    let check_range = |value: &str, allow_empty: bool| -> std::result::Result<(), String> {
+        let value = value.trim();
+        if value.is_empty() {
+            return if allow_empty {
+                Ok(())
+            } else {
+                Err(format!("invalid port specification {:?}", spec))
+            };
+        }
+        let (start, end) = match value.split_once('-') {
+            Some((a, b)) => (a.trim(), Some(b.trim())),
+            None => (value, None),
+        };
+        let parse = |s: &str| -> std::result::Result<u32, String> {
+            s.parse::<u32>()
+                .ok()
+                .filter(|n| (1..=65535).contains(n))
+                .ok_or_else(|| format!("invalid port {:?} in {:?}", s, spec))
+        };
+        let start_n = parse(start)?;
+        if let Some(end) = end {
+            let end_n = parse(end)?;
+            if end_n < start_n {
+                return Err(format!("invalid port range {:?} in {:?}", value, spec));
+            }
+        }
+        Ok(())
+    };
+    match parts.len() {
+        1 => check_range(parts[0], false),
+        2 => {
+            // Either host:container or ip:container.
+            if parts[0].trim().parse::<std::net::IpAddr>().is_ok() {
+                check_range(parts[1], false)
+            } else {
+                check_range(parts[0], true)?;
+                check_range(parts[1], false)
+            }
+        }
+        _ => {
+            if parts[0].trim().parse::<std::net::IpAddr>().is_err() {
+                return Err(format!("invalid host IP in port {:?}", spec));
+            }
+            check_range(parts[1], true)?;
+            check_range(parts[2], false)
+        }
+    }
+}
+
+impl ComposeFile {
+    /// Cross-field validation that serde cannot express: port ranges and
+    /// depends_on conditions. Runs at load so `compose config` and
+    /// `compose up` reject the same files.
+    pub fn validate(&self) -> std::result::Result<(), String> {
+        for (svc_name, svc) in &self.services {
+            if let Some(ports) = &svc.ports {
+                for port in ports {
+                    validate_compose_port(port)
+                        .map_err(|e| format!("service {:?}: {}", svc_name, e))?;
+                }
+            }
+            if let Some(deps) = &svc.depends_on {
+                for (dep, condition) in deps.conditions() {
+                    if !matches!(
+                        condition.as_str(),
+                        "service_started" | "service_healthy" | "service_completed_successfully"
+                    ) {
+                        return Err(format!(
+                            "service {:?} depends on {:?} with unknown condition {:?}",
+                            svc_name, dep, condition
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 impl DependsOnConfig {
     pub fn dependency_names(&self) -> Vec<String> {
         match self {
@@ -980,6 +1091,17 @@ impl EnvironmentConfig {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn validate_compose_port_ranges() {
+        assert!(super::validate_compose_port("8080:80").is_ok());
+        assert!(super::validate_compose_port("127.0.0.1:8080:80/udp").is_ok());
+        assert!(super::validate_compose_port("80").is_ok());
+        assert!(super::validate_compose_port("99999:80").is_err());
+        assert!(super::validate_compose_port("8080:99999").is_err());
+        assert!(super::validate_compose_port("8080:80/bogus").is_err());
+        assert!(super::validate_compose_port("9000-8000:80").is_err());
+    }
+
     use super::*;
 
     #[test]

@@ -169,9 +169,12 @@ impl ImageBuilder {
         let mut log_buf = String::new();
         let mut chown_map: HashMap<String, (u32, u32)> = HashMap::new();
         let mut arg_vars: HashMap<String, String> = HashMap::new();
+        let mut build_arg_overrides: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
         for (k, v) in &opts.build_args {
             if !k.starts_with("__BOXR_") {
                 arg_vars.insert(k.clone(), v.clone());
+                build_arg_overrides.insert(k.clone());
             }
         }
         let from_override = opts.build_args.get("__BOXR_FROM_OVERRIDE").cloned();
@@ -2067,7 +2070,13 @@ impl ImageBuilder {
                     cache_key = format!("{}_hc_{:?}", cache_key, hc.test);
                 }
                 Instruction::Arg { name, default } => {
-                    let val = arg_vars.get(name).cloned().or(default.clone());
+                    // A repeated ARG takes the latest default; an explicit
+                    // --build-arg value always wins over defaults.
+                    let val = if build_arg_overrides.contains(name) {
+                        arg_vars.get(name).cloned()
+                    } else {
+                        default.clone().or_else(|| arg_vars.get(name).cloned())
+                    };
                     let val_str = val.clone().unwrap_or_default();
                     if let Some(v) = val {
                         arg_vars.insert(name.clone(), v);

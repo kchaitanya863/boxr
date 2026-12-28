@@ -825,6 +825,25 @@ fn validate_runtime_flags(flags: &[String]) -> Result<()> {
 }
 
 pub async fn run_cli(cli: Cli) -> Result<i32> {
+    let global_url = cli
+        .url
+        .clone()
+        .or_else(|| cli::podman_globals::podman_global_options().url.clone());
+    if let Some(url) = global_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let scheme = url.split("://").next().unwrap_or("");
+        if !url.contains("://")
+            || !matches!(scheme, "unix" | "tcp" | "ssh" | "http" | "https" | "npipe")
+        {
+            cli::usage_errors::exit_usage_error(format!(
+                "invalid --host/--url {:?}: unsupported scheme {:?}",
+                url, scheme
+            ));
+        }
+    }
     ensure_directories()?;
     let global_auth = cli.authfile.as_deref();
     let global_tls_cert = cli.tls_cert.clone();
@@ -960,6 +979,50 @@ pub async fn run_cli(cli: Cli) -> Result<i32> {
         }
         Commands::Push(args) => {
             authfile_exit_125(global_auth, args.registry_auth.authfile.as_deref())?;
+            if let Some(fmt) = args
+                .format
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if !matches!(fmt, "oci" | "v2s2" | "v2s1") {
+                    cli::usage_errors::exit_usage_error(format!(
+                        "invalid --format {:?}: valid formats are oci, v2s2, and v2s1",
+                        fmt
+                    ));
+                }
+            }
+            if let Some(cf) = args
+                .compression_format
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if !matches!(cf, "gzip" | "zstd" | "zstd:chunked" | "uncompressed") {
+                    cli::usage_errors::exit_usage_error(format!(
+                        "invalid --compression-format {:?}: valid formats are gzip, zstd, zstd:chunked, and uncompressed",
+                        cf
+                    ));
+                }
+            }
+            if let Some(key) = args
+                .sign_by
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let key_ok = std::process::Command::new("gpg")
+                    .args(["--batch", "--list-keys", key])
+                    .output()
+                    .map(|o| o.status.success())
+                    .unwrap_or(false);
+                if !key_ok {
+                    cli::usage_errors::exit_usage_error(format!(
+                        "invalid --sign-by {:?}: no such GPG key",
+                        key
+                    ));
+                }
+            }
             if let Some(lvl) = args.compression_level {
                 let fmt = args.compression_format.as_deref().unwrap_or("gzip");
                 if fmt == "gzip" && !(-2..=9).contains(&lvl) {
@@ -4521,6 +4584,200 @@ async fn prepare_run_pod(args: &mut RunArgs) -> Result<Option<String>> {
 /// Reject flag values boxr cannot honour instead of silently ignoring
 /// them, so a typo does not look like a capability, runtime, GPU, or
 /// sysctl is in effect (issue #557).
+
+fn validate_label_specs(labels: &[String]) -> Result<()> {
+    for label in labels {
+        let key = label.split('=').next().unwrap_or("").trim();
+        if key.is_empty() {
+            cli::usage_errors::bail_usage!(format!(
+                "invalid label {:?}: label key must not be empty",
+                label
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_network_alias(alias: &str) -> Result<()> {
+    let a = alias.trim();
+    let valid = !a.is_empty()
+        && a.len() <= 253
+        && a.split('.').all(|part| {
+            !part.is_empty()
+                && part.len() <= 63
+                && !part.starts_with('-')
+                && !part.ends_with('-')
+                && part
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        });
+    if !valid {
+        cli::usage_errors::bail_usage!(format!("invalid network alias {:?}", alias));
+    }
+    Ok(())
+}
+
+fn validate_add_host_specs(entries: &[String]) -> Result<()> {
+    for entry in entries {
+        let Some((host, ip)) = entry.rsplit_once(':') else {
+            cli::usage_errors::bail_usage!(format!("bad format for add-host: {:?}", entry));
+        };
+        if host.trim().is_empty() {
+            cli::usage_errors::bail_usage!(format!("bad format for add-host: {:?}", entry));
+        }
+        let ip = ip.trim();
+        if !ip.eq_ignore_ascii_case("host-gateway") && ip.parse::<std::net::IpAddr>().is_err() {
+            cli::usage_errors::bail_usage!(format!(
+                "bad format for add-host: {:?}: invalid IP address in add-host: {:?}",
+                entry, ip
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_dns_specs(entries: &[String]) -> Result<()> {
+    for entry in entries {
+        if entry.trim().parse::<std::net::IpAddr>().is_err() {
+            cli::usage_errors::bail_usage!(format!(
+                "invalid DNS server {:?}: not an IP address",
+                entry
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_id_map_specs(flag: &str, specs: &[String]) -> Result<()> {
+    for spec in specs {
+        for part in spec.split(',') {
+            let fields: Vec<&str> = part.trim().split(':').collect();
+            let valid = fields.len() == 3
+                && fields.iter().all(|f| f.trim().parse::<u32>().is_ok())
+                && fields[2]
+                    .trim()
+                    .parse::<u32>()
+                    .map(|n| n > 0)
+                    .unwrap_or(false);
+            if !valid {
+                cli::usage_errors::bail_usage!(format!(
+                    "invalid {} {:?}: expected container-id:host-id:size",
+                    flag, spec
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_subid_name(flag: &str, name: &str, file: &str) -> Result<()> {
+    let name = name.trim();
+    if name.is_empty() {
+        cli::usage_errors::bail_usage!(format!("invalid {}: name must not be empty", flag));
+    }
+    if name.parse::<u32>().is_ok() {
+        return Ok(());
+    }
+    let found = fs::read_to_string(file)
+        .map(|content| {
+            content
+                .lines()
+                .any(|line| line.split(':').next().map(str::trim) == Some(name))
+        })
+        .unwrap_or(false);
+    if !found {
+        cli::usage_errors::bail_usage!(format!(
+            "invalid {} {:?}: no entry in {}",
+            flag, name, file
+        ));
+    }
+    Ok(())
+}
+
+fn validate_entry_spec(flag: &str, entry: &str, fields: usize) -> Result<()> {
+    let parts: Vec<&str> = entry.split(':').collect();
+    if parts.len() != fields || parts[0].trim().is_empty() {
+        cli::usage_errors::bail_usage!(format!(
+            "invalid {} {:?}: expected {} colon-separated fields",
+            flag, entry, fields
+        ));
+    }
+    // uid/gid fields must be numeric when present.
+    let numeric_idx: &[usize] = if fields == 7 { &[2, 3] } else { &[2] };
+    for &i in numeric_idx {
+        let v = parts[i].trim();
+        if !v.is_empty() && v.parse::<u32>().is_err() {
+            cli::usage_errors::bail_usage!(format!(
+                "invalid {} {:?}: field {} must be numeric",
+                flag,
+                entry,
+                i + 1
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_publish_protocols(ports: &[String]) -> Result<()> {
+    for spec in ports {
+        if let Some((_, proto)) = spec.rsplit_once('/') {
+            if !matches!(
+                proto.trim().to_ascii_lowercase().as_str(),
+                "tcp" | "udp" | "sctp"
+            ) {
+                cli::usage_errors::bail_usage!(format!(
+                    "invalid port protocol {:?} in {:?}: valid protocols are tcp, udp, and sctp",
+                    proto, spec
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_volume_specs(volumes: &[String]) -> Result<()> {
+    for spec in volumes {
+        // Forms: dst | src:dst[:opts]. A Windows drive prefix is not a
+        // separator here; boxr runs on Linux and macOS hosts.
+        let parts: Vec<&str> = spec.split(':').collect();
+        if parts.len() >= 3 {
+            let joined = parts[2..].join(":");
+            let opts: Vec<&str> = joined.split(',').map(str::trim).collect();
+            if opts.contains(&"ro") && opts.contains(&"rw") {
+                cli::usage_errors::bail_usage!(format!(
+                    "invalid volume {:?}: conflicting options ro and rw",
+                    spec
+                ));
+            }
+        }
+        if parts.len() >= 2 {
+            let src = parts[0].trim();
+            let is_bind_path = src.starts_with('/')
+                || src.starts_with("./")
+                || src.starts_with("../")
+                || src == "."
+                || src == ".."
+                || src.starts_with("~/");
+            if is_bind_path {
+                let expanded = if let Some(rest) = src.strip_prefix("~/") {
+                    std::env::var("HOME")
+                        .map(|h| format!("{}/{}", h, rest))
+                        .unwrap_or_else(|_| src.to_string())
+                } else {
+                    src.to_string()
+                };
+                if !Path::new(&expanded).exists() {
+                    cli::usage_errors::bail_usage!(format!(
+                        "statfs {}: no such file or directory",
+                        src
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn validate_run_flag_values(args: &RunArgs) -> Result<()> {
     let known_caps = security::CapabilityProfile::all_known_caps();
     for (flag, caps) in [("--cap-add", &args.cap_add), ("--cap-drop", &args.cap_drop)] {
@@ -4609,6 +4866,171 @@ fn validate_run_flag_values(args: &RunArgs) -> Result<()> {
             cli::usage_errors::bail_usage!(format!(
                 "invalid blkio weight {}: must be between 10 and 1000",
                 weight
+            ));
+        }
+    }
+    validate_label_specs(&args.labels)?;
+    if let Some(swappiness) = args.memory_swappiness {
+        if swappiness > 100 {
+            cli::usage_errors::bail_usage!(format!(
+                "invalid --memory-swappiness {}: must be between 0 and 100",
+                swappiness
+            ));
+        }
+    }
+    if let Some(personality) = args
+        .personality
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        const KNOWN: &[&str] = &[
+            "LINUX",
+            "LINUX32",
+            "LINUX32_3GB",
+            "LINUX64",
+            "SVR4",
+            "SVR3",
+            "SCOSVR3",
+            "OSR5",
+            "WINE",
+            "HP-UX",
+            "XENIX",
+            "BSD",
+            "SUNOS",
+            "IRIX32",
+            "IRIXN32",
+            "IRIX64",
+            "RIS",
+            "SOLARIS",
+            "UWIN",
+            "OSF4",
+            "OSF5",
+            "PER_LINUX",
+            "PER_LINUX32",
+            "PER_LINUX_32BIT",
+        ];
+        if !KNOWN.contains(&personality.to_ascii_uppercase().as_str())
+            && personality.parse::<u32>().is_err()
+        {
+            cli::usage_errors::bail_usage!(format!(
+                "invalid --personality {:?}: unknown personality",
+                personality
+            ));
+        }
+    }
+    validate_id_map_specs("--uidmap", &args.uidmap)?;
+    validate_id_map_specs("--gidmap", &args.gidmap)?;
+    if let Some(name) = &args.subuidname {
+        validate_subid_name("--subuidname", name, "/etc/subuid")?;
+    }
+    if let Some(name) = &args.subgidname {
+        validate_subid_name("--subgidname", name, "/etc/subgid")?;
+    }
+    if let Some(hosts_file) = args
+        .hosts_file
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "none")
+    {
+        if !Path::new(hosts_file).exists() {
+            cli::usage_errors::bail_usage!(format!(
+                "open {}: no such file or directory",
+                hosts_file
+            ));
+        }
+    }
+    if let Some(init_path) = args
+        .init_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if !Path::new(init_path).exists() {
+            cli::usage_errors::bail_usage!(format!(
+                "stat {}: no such file or directory",
+                init_path
+            ));
+        }
+    }
+    for ip in &args.link_local_ip {
+        if ip.trim().parse::<std::net::IpAddr>().is_err() {
+            cli::usage_errors::bail_usage!(format!(
+                "invalid --link-local-ip {:?}: not an IP address",
+                ip
+            ));
+        }
+    }
+    for alias in &args.network_alias {
+        validate_network_alias(alias)?;
+    }
+    if let Some(bw) = args
+        .io_maxbandwidth
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if cgroups::ResourceLimits::parse_memory(bw).is_err() {
+            cli::usage_errors::bail_usage!(format!(
+                "invalid --io-maxbandwidth {:?}: not a valid size",
+                bw
+            ));
+        }
+    }
+    if args.io_maxiops == Some(0) {
+        cli::usage_errors::bail_usage!("invalid --io-maxiops 0: must be greater than 0");
+    }
+    if let Some(rdt) = args
+        .rdt_class
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let class_dir = Path::new("/sys/fs/resctrl").join(rdt);
+        if !class_dir.is_dir() {
+            cli::usage_errors::bail_usage!(format!(
+                "invalid --rdt-class {:?}: no such resctrl class on this host",
+                rdt
+            ));
+        }
+    }
+    if let Some(entry) = &args.passwd_entry {
+        validate_entry_spec("--passwd-entry", entry, 7)?;
+    }
+    for entry in &args.group_entry {
+        validate_entry_spec("--group-entry", entry, 4)?;
+    }
+    validate_publish_protocols(&args.ports)?;
+    validate_volume_specs(&args.volumes)?;
+    // References to other containers must resolve at create time, like
+    // --pid container:missing already does.
+    let store = ContainerStore::new();
+    for required in &args.requires {
+        if store.find(required.trim()).is_none() {
+            cli::usage_errors::bail_usage!(format!(
+                "no container with name or ID {:?} found: no such container",
+                required
+            ));
+        }
+    }
+    for vf in &args.volumes_from {
+        let name = vf.split(':').next().unwrap_or(vf).trim();
+        if store.find(name).is_none() {
+            cli::usage_errors::bail_usage!(format!(
+                "no container with name or ID {:?} found: no such container",
+                name
+            ));
+        }
+    }
+    let net = args.network.trim();
+    if let Some(target) = net
+        .strip_prefix("container:")
+        .or_else(|| net.strip_prefix("container://"))
+    {
+        if store.find(target.trim()).is_none() {
+            cli::usage_errors::bail_usage!(format!(
+                "no container with name or ID {:?} found: no such container",
+                target.trim()
             ));
         }
     }
@@ -8383,6 +8805,16 @@ pub async fn start_containers(args: &cli::StartArgs) -> Result<i32> {
 }
 
 pub fn stop_containers(args: &cli::StopArgs) -> Result<()> {
+    if let Some(signal) = args
+        .signal
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if let Err(e) = runtime::kill::validate_podman_signal(signal) {
+            cli::usage_errors::exit_usage_error(e);
+        }
+    }
     if !args.cidfile.is_empty() && (args.all || args.latest) {
         cli::usage_errors::exit_usage_error(
             "--all, --latest, and --cidfile cannot be used together",
@@ -14960,6 +15392,23 @@ fn resolve_dockerfile_in_context(context_dir: &Path, file: &str) -> PathBuf {
 }
 
 pub async fn build_image(args: BuildArgs) -> Result<()> {
+    validate_label_specs(&args.labels)?;
+    validate_add_host_specs(&args.add_host)?;
+    for annotation in &args.annotations {
+        match annotation.split_once('=') {
+            Some((k, _)) if !k.trim().is_empty() => {}
+            _ => cli::usage_errors::exit_usage_error(format!(
+                "invalid annotation {:?}: expected key=value",
+                annotation
+            )),
+        }
+    }
+    for device in &args.devices {
+        let src = device.split(':').next().unwrap_or(device).trim();
+        if !src.is_empty() && !Path::new(src).exists() {
+            cli::usage_errors::exit_usage_error(format!("stat {}: no such file or directory", src));
+        }
+    }
     if args.squash && args.squash_all {
         cli::usage_errors::exit_usage_error("cannot specify --squash-all with --squash");
     }
@@ -16567,6 +17016,9 @@ pub fn handle_volume(args: VolumeSubcommands) -> Result<()> {
                     ));
                 }
             }
+            if let Err(e) = validate_label_specs(&args.labels) {
+                crate::cli::usage_errors::exit_usage_error(e.to_string());
+            }
             let mut label_map = HashMap::new();
             for l in args.labels {
                 if let Some((k, v)) = l.split_once('=') {
@@ -16857,8 +17309,49 @@ pub fn handle_network(args: NetworkSubcommands) -> Result<()> {
             dns,
             disable_dns,
             ipam_driver,
+            aux_address,
             ..
         } => {
+            if let Err(e) = validate_label_specs(&labels) {
+                cli::usage_errors::exit_usage_error(e.to_string());
+            }
+            if let Err(e) = validate_dns_specs(&dns) {
+                cli::usage_errors::exit_usage_error(e.to_string());
+            }
+            for aux in &aux_address {
+                match aux.split_once('=') {
+                    Some((name, ip))
+                        if !name.trim().is_empty()
+                            && ip.trim().parse::<std::net::IpAddr>().is_ok() => {}
+                    _ => cli::usage_errors::exit_usage_error(format!(
+                        "invalid --aux-address {:?}: expected name=ip-address",
+                        aux
+                    )),
+                }
+            }
+            if subnet.is_empty() && !gateway.is_empty() {
+                cli::usage_errors::exit_usage_error("--gateway requires --subnet");
+            }
+            if subnet.is_empty() && !ip_range.is_empty() {
+                cli::usage_errors::exit_usage_error("--ip-range requires --subnet");
+            }
+            for rt in &route {
+                let parts: Vec<&str> = rt.split(',').map(str::trim).collect();
+                let valid = parts.len() >= 2
+                    && network::normalize_cidr_and_default_gateway(parts[0]).is_ok()
+                    && (matches!(parts[1], "blackhole" | "unreachable" | "prohibit")
+                        || parts[1].parse::<std::net::IpAddr>().is_ok())
+                    && parts
+                        .get(2)
+                        .map(|m| m.parse::<u32>().is_ok())
+                        .unwrap_or(true);
+                if !valid {
+                    cli::usage_errors::exit_usage_error(format!(
+                        "invalid --route {:?}: expected destination,gateway[,metric]",
+                        rt
+                    ));
+                }
+            }
             for gw in &gateway {
                 if gw.trim().parse::<std::net::IpAddr>().is_err() {
                     cli::usage_errors::exit_usage_error(format!(
@@ -16923,6 +17416,30 @@ pub fn handle_network(args: NetworkSubcommands) -> Result<()> {
                     cli::usage_errors::exit_usage_error(format!(
                         "unsupported bridge network option: {}",
                         k
+                    ));
+                }
+                if k == "mtu" || k == "com.docker.network.driver.mtu" {
+                    match v.parse::<u32>() {
+                        Ok(mtu) if (68..=65535).contains(&mtu) => {}
+                        _ => cli::usage_errors::exit_usage_error(format!(
+                            "invalid mtu {:?}: must be between 68 and 65535",
+                            v
+                        )),
+                    }
+                }
+                if k == "mode"
+                    && driver == "macvlan"
+                    && !matches!(v, "bridge" | "private" | "vepa" | "passthru")
+                {
+                    cli::usage_errors::exit_usage_error(format!(
+                        "invalid macvlan mode {:?}: valid modes are bridge, private, vepa, and passthru",
+                        v
+                    ));
+                }
+                if k == "mode" && driver == "ipvlan" && !matches!(v, "l2" | "l3" | "l3s") {
+                    cli::usage_errors::exit_usage_error(format!(
+                        "invalid ipvlan mode {:?}: valid modes are l2, l3, and l3s",
+                        v
                     ));
                 }
                 if k == "parent" && (driver == "macvlan" || driver == "ipvlan") {
@@ -17705,6 +18222,11 @@ pub fn handle_network(args: NetworkSubcommands) -> Result<()> {
                     if !aliases.contains(a) {
                         aliases.push(a.clone());
                     }
+                }
+            }
+            for a in &aliases {
+                if let Err(e) = validate_network_alias(a) {
+                    cli::usage_errors::exit_usage_error(e.to_string());
                 }
             }
             let ep = match store.connect_container_with_details(
@@ -29365,6 +29887,15 @@ pub async fn handle_pod(args: PodSubcommands, output_policy: &CliOutputPolicy) -
                 infra_conmon_pidfile,
                 pod,
             } = create_args;
+            if let Err(e) = validate_label_specs(&labels) {
+                cli::usage_errors::exit_usage_error(e.to_string());
+            }
+            if let Err(e) = validate_dns_specs(&dns) {
+                cli::usage_errors::exit_usage_error(e.to_string());
+            }
+            if let Err(e) = validate_add_host_specs(&add_host) {
+                cli::usage_errors::exit_usage_error(e.to_string());
+            }
             let pod_name = name.or(pod);
             if replace && pod_name.is_none() {
                 cli::usage_errors::exit_usage_error("cannot replace pod without --name being set");
@@ -34061,6 +34592,29 @@ pub fn handle_context(args: cli::ContextSubcommands) -> Result<()> {
             if data.contexts.contains_key(&name) {
                 return Err(anyhow!("context \"{}\" already exists", name));
             }
+            let docker = docker.map(|d| {
+                // Docker context syntax is host=<url>[,ca=..][,cert=..][,key=..];
+                // store only the host URL as the endpoint.
+                let mut host: Option<String> = None;
+                for part in d.split(',') {
+                    if let Some((k, v)) = part.split_once('=') {
+                        if k.trim() == "host" {
+                            host = Some(v.trim().to_string());
+                        }
+                    }
+                }
+                host.unwrap_or(d)
+            });
+            if let Some(ep) = &docker {
+                let scheme = ep.split("://").next().unwrap_or("");
+                if !ep.contains("://") || !matches!(scheme, "unix" | "tcp" | "ssh" | "npipe") {
+                    return Err(anyhow!(
+                        "invalid context host {:?}: unsupported scheme {:?}",
+                        ep,
+                        scheme
+                    ));
+                }
+            }
             let (target_desc, target_ep) = if let Some(from_ctx_name) = from {
                 if let Some(src) = data.contexts.get(&from_ctx_name) {
                     (
@@ -35595,6 +36149,30 @@ pub async fn handle_manifest(
 mod tests {
     use super::*;
     use crate::oci::image::ImageConfig;
+
+    #[test]
+    fn cycle25_validation_helpers() {
+        assert!(validate_label_specs(&["=value".to_string()]).is_err());
+        assert!(validate_label_specs(&["good=1".to_string(), "bare".to_string()]).is_ok());
+        assert!(validate_network_alias("bad alias!").is_err());
+        assert!(validate_network_alias("web-1").is_ok());
+        assert!(validate_add_host_specs(&["foo:999.1.1.1".to_string()]).is_err());
+        assert!(validate_add_host_specs(&["foo:10.0.0.1".to_string()]).is_ok());
+        assert!(validate_dns_specs(&["999.1.1.1".to_string()]).is_err());
+        assert!(validate_dns_specs(&["8.8.8.8".to_string()]).is_ok());
+        assert!(validate_id_map_specs("--uidmap", &["bogus".to_string()]).is_err());
+        assert!(validate_id_map_specs("--uidmap", &["0:0".to_string()]).is_err());
+        assert!(validate_id_map_specs("--uidmap", &["0:1:1000".to_string()]).is_ok());
+        assert!(validate_entry_spec("--passwd-entry", "bogus", 7).is_err());
+        assert!(validate_entry_spec("--passwd-entry", "u:x:1000:1000::/home/u:/bin/sh", 7).is_ok());
+        assert!(validate_entry_spec("--group-entry", "g:x:1000:u", 4).is_ok());
+        assert!(validate_publish_protocols(&["18081:80/bogus".to_string()]).is_err());
+        assert!(validate_publish_protocols(&["18081:80/udp".to_string()]).is_ok());
+        assert!(validate_volume_specs(&["/tmp:/mnt:ro,rw".to_string()]).is_err());
+        assert!(validate_volume_specs(&["/nonexistent-xyz:/mnt".to_string()]).is_err());
+        assert!(validate_volume_specs(&["namedvol:/mnt:ro".to_string()]).is_ok());
+        assert!(validate_subid_name("--subuidname", "nonexistentuserxyz", "/etc/subuid").is_err());
+    }
 
     #[test]
     fn kill_rejects_non_running_containers() {
