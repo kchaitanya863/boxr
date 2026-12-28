@@ -1616,7 +1616,7 @@ impl ComposeProject {
         Ok(())
     }
 
-    pub fn down(&self, remove_volumes: bool) -> Result<()> {
+    pub fn down(&self, remove_volumes: bool, timeout_secs: Option<u64>) -> Result<()> {
         println!("Stopping compose project '{}'...", self.name);
         let store = ContainerStore::new();
         let prefix_under = format!("{}_", self.name);
@@ -1654,7 +1654,14 @@ impl ComposeProject {
 
             if matches_project {
                 println!("Stopping container {}", c.name);
-                let _ = crate::stop_container(&c.id, None);
+                let _ = crate::stop_container_with_home_and_timeout(
+                    &c.id,
+                    None,
+                    timeout_secs,
+                    None,
+                    false,
+                    None,
+                );
                 println!("Removing container {}", c.name);
                 let _ = crate::remove_container(&c.id, true);
             }

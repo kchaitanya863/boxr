@@ -639,7 +639,8 @@ pub struct ComposeDownArgs {
     pub remove_orphans: bool,
     #[arg(long = "rmi")]
     pub rmi: Option<String>,
-    #[arg(long = "timeout")]
+    /// Seconds to wait for containers to stop before killing them
+    #[arg(short = 't', long = "timeout")]
     pub timeout: Option<String>,
 }
 
@@ -813,7 +814,17 @@ pub struct ComposeRunArgs {
 #[command(help_template = crate::cli::PODMAN_LEAF_HELP)]
 pub struct ComposePortArgs {
     pub service: String,
-    pub private_port: u16,
+    /// Private port, optionally with protocol (for example 8080/tcp)
+    pub private_port: String,
+    /// Print the private port for a published port instead
+    #[arg(long = "private")]
+    pub private: bool,
+    /// Restrict to a protocol (tcp or udp)
+    #[arg(long = "protocol")]
+    pub protocol: Option<String>,
+    /// Service replica index
+    #[arg(long = "index")]
+    pub index: Option<u32>,
 }
 
 #[derive(Args, Debug)]

@@ -244,10 +244,14 @@ impl ContainerStore {
         if name.is_empty()
             || !name
                 .chars()
-                .all(|c| c.is_alphanumeric() || c == '_' || c == '-' || c == '.')
+                .next()
+                .is_some_and(|c| c.is_ascii_alphanumeric())
+            || !name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '.')
         {
             return Err(anyhow!(
-                "Invalid container name '{}': must be alphanumeric, '_', '-', or '.'",
+                "Invalid container name '{}': names must match [a-zA-Z0-9][a-zA-Z0-9_.-]*",
                 record.name
             ));
         }

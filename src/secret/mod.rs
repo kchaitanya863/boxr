@@ -142,12 +142,16 @@ impl SecretStore {
 
             if secret_name.is_empty()
                 || secret_name.len() > 253
-                || secret_name
+                || !secret_name
                     .chars()
-                    .any(|c| c == '=' || c == '/' || c == ',' || c == '\0')
+                    .next()
+                    .is_some_and(|c| c.is_ascii_alphanumeric())
+                || !secret_name
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '.')
             {
                 return Err(anyhow!(
-                    "secret name {:?} can not include '=', '/', ',', or the '\\0' (NULL) and be between 1 and 253 characters: invalid secret name",
+                    "secret name {:?} must match [a-zA-Z0-9][a-zA-Z0-9_.-]* and be between 1 and 253 characters: invalid secret name",
                     secret_name
                 ));
             }
@@ -284,6 +288,21 @@ mod tests {
         assert_eq!(store.read_data("db-password").unwrap(), b"s3cr3t");
 
         store.remove("db-password").unwrap();
+        assert!(store.list().is_empty());
+    }
+
+    #[test]
+    fn test_secret_create_rejects_invalid_names() {
+        let temp = tempdir().unwrap();
+        let store = SecretStore::with_home(temp.path().to_path_buf());
+        for bad in ["bad name!", ".bad", "_bad", "a/b", "a=b"] {
+            assert!(
+                store
+                    .create(Some(bad), b"x", std::collections::HashMap::new())
+                    .is_err(),
+                "secret name {bad:?} should be rejected"
+            );
+        }
         assert!(store.list().is_empty());
     }
 }
