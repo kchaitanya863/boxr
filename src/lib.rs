@@ -618,10 +618,14 @@ fn validate_container_name_cli(name: &str) -> Result<()> {
     if normalized.is_empty()
         || !normalized
             .chars()
-            .all(|c| c.is_alphanumeric() || c == '_' || c == '-' || c == '.')
+            .next()
+            .is_some_and(|c| c.is_ascii_alphanumeric())
+        || !normalized
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '.')
     {
         cli::usage_errors::bail_usage!(format!(
-            "Invalid container name '{}': must be alphanumeric, '_', '-', or '.'",
+            "Invalid container name '{}': names must match [a-zA-Z0-9][a-zA-Z0-9_.-]*",
             name
         ));
     }
@@ -825,6 +829,25 @@ fn validate_runtime_flags(flags: &[String]) -> Result<()> {
 }
 
 pub async fn run_cli(cli: Cli) -> Result<i32> {
+    let global_url = cli
+        .url
+        .clone()
+        .or_else(|| cli::podman_globals::podman_global_options().url.clone());
+    if let Some(url) = global_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let scheme = url.split("://").next().unwrap_or("");
+        if !url.contains("://")
+            || !matches!(scheme, "unix" | "tcp" | "ssh" | "http" | "https" | "npipe")
+        {
+            cli::usage_errors::exit_usage_error(format!(
+                "invalid --host/--url {:?}: unsupported scheme {:?}",
+                url, scheme
+            ));
+        }
+    }
     ensure_directories()?;
     let global_auth = cli.authfile.as_deref();
     let global_tls_cert = cli.tls_cert.clone();
@@ -960,6 +983,50 @@ pub async fn run_cli(cli: Cli) -> Result<i32> {
         }
         Commands::Push(args) => {
             authfile_exit_125(global_auth, args.registry_auth.authfile.as_deref())?;
+            if let Some(fmt) = args
+                .format
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if !matches!(fmt, "oci" | "v2s2" | "v2s1") {
+                    cli::usage_errors::exit_usage_error(format!(
+                        "invalid --format {:?}: valid formats are oci, v2s2, and v2s1",
+                        fmt
+                    ));
+                }
+            }
+            if let Some(cf) = args
+                .compression_format
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if !matches!(cf, "gzip" | "zstd" | "zstd:chunked" | "uncompressed") {
+                    cli::usage_errors::exit_usage_error(format!(
+                        "invalid --compression-format {:?}: valid formats are gzip, zstd, zstd:chunked, and uncompressed",
+                        cf
+                    ));
+                }
+            }
+            if let Some(key) = args
+                .sign_by
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let key_ok = std::process::Command::new("gpg")
+                    .args(["--batch", "--list-keys", key])
+                    .output()
+                    .map(|o| o.status.success())
+                    .unwrap_or(false);
+                if !key_ok {
+                    cli::usage_errors::exit_usage_error(format!(
+                        "invalid --sign-by {:?}: no such GPG key",
+                        key
+                    ));
+                }
+            }
             if let Some(lvl) = args.compression_level {
                 let fmt = args.compression_format.as_deref().unwrap_or("gzip");
                 if fmt == "gzip" && !(-2..=9).contains(&lvl) {
@@ -1111,6 +1178,23 @@ pub async fn run_cli(cli: Cli) -> Result<i32> {
                 );
             }
             let server = args.server.as_deref().unwrap_or("docker.io");
+            if args.get_login {
+                let target_auth = eff_auth.or(args.compat_auth_file.as_deref());
+                let cred_store = if let Some(p) = target_auth {
+                    auth::CredentialStore::with_file(PathBuf::from(p))
+                } else {
+                    auth::CredentialStore::new()
+                };
+                match cred_store.get_credentials(server) {
+                    Some((user, _)) => {
+                        println!("{user}");
+                        return Ok(0);
+                    }
+                    None => {
+                        cli::usage_errors::exit_usage_error(format!("not logged in to {server}"));
+                    }
+                }
+            }
             let (username, password) = if let Some(sec_q) = &args.secret {
                 let sec_store = secret::SecretStore::new();
                 let sec_rec = match sec_store.find(sec_q) {
@@ -1154,7 +1238,7 @@ pub async fn run_cli(cli: Cli) -> Result<i32> {
                 target_auth,
                 args.registry_auth.tls_verify,
             );
-            if server.starts_with("localhost:") || server.starts_with("127.0.0.1:") {
+            {
                 let client = RegistryClient::for_registry(server);
                 if let Err(e) = client.verify_login(server, &username, &password).await {
                     cli::usage_errors::exit_usage_error(e.to_string());
@@ -1410,6 +1494,12 @@ pub async fn run_cli(cli: Cli) -> Result<i32> {
                         println!("{}", c.id);
                     }
                 } else if let Some(target) = &cl_args.container {
+                    if store.find(target).is_none() {
+                        cli::usage_errors::exit_usage_error(format!(
+                            "no container with name or ID {:?} found: no such container",
+                            target
+                        ));
+                    }
                     if let Some(c) = store.find(target) {
                         if !matches!(c.status, ContainerStatus::Running | ContainerStatus::Paused) {
                             let _ = mount::MountManager::new().unmount_container(&c.id);
@@ -1939,7 +2029,7 @@ pub async fn run_cli(cli: Cli) -> Result<i32> {
         }
         Commands::Completion(args) => {
             let shell = completions::ShellType::parse(&args.shell)
-                .unwrap_or_else(|_| completions::ShellType::detect());
+                .map_err(|e| cli::usage_errors::usage_error(e.to_string()))?;
 
             if args.install {
                 completions::CompletionGenerator::install(shell)?;
@@ -2669,7 +2759,9 @@ fn parse_group_add_gids_with_rootfs(
             }
             if let Ok(gid) = part.parse::<u32>() {
                 gids.push(gid);
-            } else if let Ok(gid) = lookup_group_gid(&group_content, part) {
+            } else {
+                let gid = lookup_group_gid(&group_content, part)
+                    .map_err(|e| cli::usage_errors::usage_error(e.to_string()))?;
                 gids.push(gid);
             }
         }
@@ -4116,6 +4208,27 @@ fn validate_and_apply_security_options(
                 opt
             ));
         }
+        if key == "label" {
+            let value = opt
+                .split_once(['=', ':'])
+                .map(|(_, v)| v.trim())
+                .unwrap_or_default();
+            let valid = value == "disable"
+                || value == "nested"
+                || ["user:", "role:", "type:", "level:", "filetype:"]
+                    .iter()
+                    .any(|prefix| {
+                        value
+                            .strip_prefix(prefix)
+                            .is_some_and(|rest| !rest.trim().is_empty())
+                    });
+            if !valid {
+                cli::usage_errors::bail_usage!(format!(
+                    "invalid --security-opt {:?}: label must be disable, nested, or user:/role:/type:/level:/filetype: with a value",
+                    opt
+                ));
+            }
+        }
     }
     for opt in &args.security_opt {
         if let Some(val) = opt
@@ -4521,7 +4634,855 @@ async fn prepare_run_pod(args: &mut RunArgs) -> Result<Option<String>> {
 /// Reject flag values boxr cannot honour instead of silently ignoring
 /// them, so a typo does not look like a capability, runtime, GPU, or
 /// sysctl is in effect (issue #557).
+
+fn validate_label_specs(labels: &[String]) -> Result<()> {
+    for label in labels {
+        let key = label.split('=').next().unwrap_or("").trim();
+        if key.is_empty() {
+            cli::usage_errors::bail_usage!(format!(
+                "invalid label {:?}: label key must not be empty",
+                label
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_network_alias(alias: &str) -> Result<()> {
+    let a = alias.trim();
+    let valid = !a.is_empty()
+        && a.len() <= 253
+        && a.split('.').all(|part| {
+            !part.is_empty()
+                && part.len() <= 63
+                && !part.starts_with('-')
+                && !part.ends_with('-')
+                && part
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        });
+    if !valid {
+        cli::usage_errors::bail_usage!(format!("invalid network alias {:?}", alias));
+    }
+    Ok(())
+}
+
+fn validate_add_host_specs(entries: &[String]) -> Result<()> {
+    for entry in entries {
+        let Some((host, ip)) = entry.rsplit_once(':') else {
+            cli::usage_errors::bail_usage!(format!("bad format for add-host: {:?}", entry));
+        };
+        if host.trim().is_empty() {
+            cli::usage_errors::bail_usage!(format!("bad format for add-host: {:?}", entry));
+        }
+        let ip = ip.trim();
+        if !ip.eq_ignore_ascii_case("host-gateway") && ip.parse::<std::net::IpAddr>().is_err() {
+            cli::usage_errors::bail_usage!(format!(
+                "bad format for add-host: {:?}: invalid IP address in add-host: {:?}",
+                entry, ip
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn valid_env_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        && !name.chars().next().is_some_and(|c| c.is_ascii_digit())
+}
+
+fn validate_env_entries(entries: &[String], flag: &str) -> Result<()> {
+    for entry in entries {
+        let name = entry.split('=').next().unwrap_or("").trim();
+        if !valid_env_name(name) {
+            cli::usage_errors::bail_usage!(format!(
+                "invalid environment variable {:?} for {}: name must not be empty and may only contain letters, digits, and underscores",
+                entry, flag
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_dns_specs(entries: &[String]) -> Result<()> {
+    for entry in entries {
+        if entry.trim().parse::<std::net::IpAddr>().is_err() {
+            cli::usage_errors::bail_usage!(format!(
+                "invalid DNS server {:?}: not an IP address",
+                entry
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_id_map_specs(flag: &str, specs: &[String]) -> Result<()> {
+    for spec in specs {
+        for part in spec.split(',') {
+            let fields: Vec<&str> = part.trim().split(':').collect();
+            let valid = fields.len() == 3
+                && fields.iter().all(|f| f.trim().parse::<u32>().is_ok())
+                && fields[2]
+                    .trim()
+                    .parse::<u32>()
+                    .map(|n| n > 0)
+                    .unwrap_or(false);
+            if !valid {
+                cli::usage_errors::bail_usage!(format!(
+                    "invalid {} {:?}: expected container-id:host-id:size",
+                    flag, spec
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Expand one `--expose` value into normalized `port/proto` entries.
+/// A range expands to one entry per port, like Docker and Podman.
+fn expand_expose_spec(spec: &str) -> Result<Vec<String>> {
+    let spec = spec.trim();
+    let (port_part, proto) = match spec.split_once('/') {
+        Some((p, pr)) => (p.trim(), pr.trim().to_ascii_lowercase()),
+        None => (spec, "tcp".to_string()),
+    };
+    if !matches!(proto.as_str(), "tcp" | "udp" | "sctp") {
+        cli::usage_errors::bail_usage!(format!(
+            "invalid expose protocol {:?} in {:?}: must be tcp, udp, or sctp",
+            proto, spec
+        ));
+    }
+    let parse_port = |v: &str| -> Result<u32> {
+        let n: u32 = v.trim().parse().map_err(|_| {
+            cli::usage_errors::usage_error(format!(
+                "invalid expose port {:?} in {:?}",
+                v.trim(),
+                spec
+            ))
+        })?;
+        if !(1..=65535).contains(&n) {
+            cli::usage_errors::bail_usage!(format!(
+                "invalid expose port {} in {:?}: must be between 1 and 65535",
+                n, spec
+            ));
+        }
+        Ok(n)
+    };
+    let (start, end) = match port_part.split_once('-') {
+        Some((a, b)) => (parse_port(a)?, parse_port(b)?),
+        None => {
+            let n = parse_port(port_part)?;
+            (n, n)
+        }
+    };
+    if start > end {
+        cli::usage_errors::bail_usage!(format!(
+            "invalid expose range {:?}: start port is greater than end port",
+            spec
+        ));
+    }
+    Ok((start..=end).map(|n| format!("{}/{}", n, proto)).collect())
+}
+
+fn expand_expose_specs(specs: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for spec in specs {
+        match expand_expose_spec(spec) {
+            Ok(entries) => {
+                for e in entries {
+                    if !out.contains(&e) {
+                        out.push(e);
+                    }
+                }
+            }
+            Err(_) => {
+                // Validation runs before creation; keep the raw value here
+                // so this helper stays total for internal callers.
+                let norm = if spec.contains('/') {
+                    spec.to_ascii_lowercase()
+                } else {
+                    format!("{}/tcp", spec)
+                };
+                if !out.contains(&norm) {
+                    out.push(norm);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Highest CPU or NUMA node index the host reports online, when known.
+fn host_online_max(path: &str) -> Option<u32> {
+    let content = fs::read_to_string(path).ok()?;
+    let mut max: Option<u32> = None;
+    for part in content.trim().split(',') {
+        let part = part.trim();
+        if let Some((_, end)) = part.split_once('-') {
+            if let Ok(e) = end.trim().parse::<u32>() {
+                max = Some(max.map_or(e, |m: u32| m.max(e)));
+            }
+        } else if let Ok(n) = part.parse::<u32>() {
+            max = Some(max.map_or(n, |m: u32| m.max(n)));
+        }
+    }
+    max
+}
+
+fn validate_cpuset_value(flag: &str, value: &str) -> Result<()> {
+    let value = value.trim();
+    if value.is_empty() {
+        cli::usage_errors::bail_usage!(format!("invalid {} value: must not be empty", flag));
+    }
+    let online_max = if flag == "--cpuset-cpus" {
+        host_online_max("/sys/devices/system/cpu/online")
+    } else {
+        host_online_max("/sys/devices/system/node/online")
+    };
+    for part in value.split(',') {
+        let part = part.trim();
+        let (start, end) = match part.split_once('-') {
+            Some((a, b)) => {
+                let start: u32 = a.trim().parse().map_err(|_| {
+                    cli::usage_errors::usage_error(format!("invalid {} value {:?}", flag, value))
+                })?;
+                let end: u32 = b.trim().parse().map_err(|_| {
+                    cli::usage_errors::usage_error(format!("invalid {} value {:?}", flag, value))
+                })?;
+                (start, end)
+            }
+            None => {
+                let n: u32 = part.parse().map_err(|_| {
+                    cli::usage_errors::usage_error(format!("invalid {} value {:?}", flag, value))
+                })?;
+                (n, n)
+            }
+        };
+        if start > end {
+            cli::usage_errors::bail_usage!(format!(
+                "invalid {} value {:?}: range start is greater than range end",
+                flag, value
+            ));
+        }
+        if let Some(max) = online_max {
+            if end > max {
+                cli::usage_errors::bail_usage!(format!(
+                    "invalid {} value {:?}: {} is not available on this host",
+                    flag, value, end
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_subid_name(flag: &str, name: &str, file: &str) -> Result<()> {
+    let name = name.trim();
+    if name.is_empty() {
+        cli::usage_errors::bail_usage!(format!("invalid {}: name must not be empty", flag));
+    }
+    if name.parse::<u32>().is_ok() {
+        return Ok(());
+    }
+    let found = fs::read_to_string(file)
+        .map(|content| {
+            content
+                .lines()
+                .any(|line| line.split(':').next().map(str::trim) == Some(name))
+        })
+        .unwrap_or(false);
+    if !found {
+        cli::usage_errors::bail_usage!(format!(
+            "invalid {} {:?}: no entry in {}",
+            flag, name, file
+        ));
+    }
+    Ok(())
+}
+
+fn validate_volume_option_tokens(spec: &str) -> Result<()> {
+    // Forms: dest, dest:opts, src:dest, src:dest:opts. The options segment
+    // is the last colon segment when the destination segment is absolute
+    // and the segment itself contains no path separator.
+    let parts: Vec<&str> = spec.split(':').collect();
+    let opts = if parts.len() >= 3 {
+        let dest = parts[parts.len() - 2].trim();
+        let last = parts[parts.len() - 1].trim();
+        if dest.starts_with('/') && !last.contains('/') && !last.is_empty() {
+            Some(last)
+        } else {
+            None
+        }
+    } else if parts.len() == 2 {
+        let first = parts[0].trim();
+        let last = parts[1].trim();
+        if first.starts_with('/') && !last.starts_with('/') && !last.is_empty() {
+            Some(last)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let Some(opts) = opts else {
+        return Ok(());
+    };
+    const KNOWN: &[&str] = &[
+        "ro",
+        "rw",
+        "z",
+        "Z",
+        "O",
+        "U",
+        "idmap",
+        "copy",
+        "copyup",
+        "nocopy",
+        "nocreate",
+        "cached",
+        "delegated",
+        "consistent",
+        "noexec",
+        "exec",
+        "nosuid",
+        "suid",
+        "nodev",
+        "dev",
+        "private",
+        "rprivate",
+        "shared",
+        "rshared",
+        "slave",
+        "rslave",
+        "unbindable",
+        "runbindable",
+        "bind",
+        "rbind",
+        "chown",
+        "tmpcopyup",
+        "notmpcopyup",
+        "relatime",
+        "noatime",
+        "strictatime",
+    ];
+    for token in opts.split(',') {
+        let token = token.trim();
+        if token.is_empty() || KNOWN.contains(&token) {
+            continue;
+        }
+        if let Some((key, _)) = token.split_once('=') {
+            if matches!(
+                key.trim(),
+                "idmap"
+                    | "upperdir"
+                    | "workdir"
+                    | "consistency"
+                    | "subpath"
+                    | "volume-subpath"
+                    | "volume-label"
+                    | "size"
+                    | "mode"
+                    | "uid"
+                    | "gid"
+                    | "chown"
+                    | "U"
+            ) {
+                continue;
+            }
+        }
+        cli::usage_errors::bail_usage!(format!("invalid volume option {:?} in {:?}", token, spec));
+    }
+    Ok(())
+}
+
+pub(crate) fn is_valid_mac_address(mac: &str) -> bool {
+    let sep = if mac.contains(':') { ':' } else { '-' };
+    let parts: Vec<&str> = mac.split(sep).collect();
+    parts.len() == 6
+        && parts
+            .iter()
+            .all(|p| p.len() == 2 && p.chars().all(|c| c.is_ascii_hexdigit()))
+}
+
+pub(crate) fn is_valid_hostname(hostname: &str) -> bool {
+    if hostname.len() > 253 {
+        return false;
+    }
+    hostname.split('.').all(|label| {
+        !label.is_empty()
+            && label.len() <= 63
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    })
+}
+
+pub(crate) fn validate_userns_value(userns: &str) -> Result<()> {
+    let value = userns.trim();
+    let invalid = || {
+        cli::usage_errors::bail_usage!(format!(
+            "unrecognized user namespace mode {:?} passed: valid modes are host, private, keep-id, auto, nomap, container:<name-or-id>, ns:<path>",
+            userns
+        ))
+    };
+    if value.is_empty() || matches!(value, "host" | "private" | "nomap") {
+        return Ok(());
+    }
+    if let Some(rest) = value.strip_prefix("container:") {
+        if rest.trim().is_empty() {
+            return invalid();
+        }
+        return Ok(());
+    }
+    if let Some(rest) = value.strip_prefix("ns:") {
+        if rest.trim().is_empty() {
+            return invalid();
+        }
+        return Ok(());
+    }
+    // keep-id and auto take comma separated key=value options whose
+    // numeric values must actually parse.
+    let (mode, opts) = match value.split_once(':') {
+        Some((mode, opts)) => (mode, Some(opts)),
+        None => (value, None),
+    };
+    if !matches!(mode, "keep-id" | "auto") {
+        return invalid();
+    }
+    if let Some(opts) = opts {
+        if opts.trim().is_empty() {
+            return invalid();
+        }
+        for part in opts.split(',') {
+            let Some((key, val)) = part.trim().split_once('=') else {
+                return invalid();
+            };
+            let ok = match (mode, key.trim()) {
+                ("keep-id", "uid" | "gid" | "size") => val.trim().parse::<u32>().is_ok(),
+                ("auto", "size") => val.trim().parse::<u32>().is_ok(),
+                ("auto", "uidmapping" | "gidmapping") => !val.trim().is_empty(),
+                _ => false,
+            };
+            if !ok {
+                return invalid();
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_entry_spec(flag: &str, entry: &str, fields: usize) -> Result<()> {
+    let parts: Vec<&str> = entry.split(':').collect();
+    if parts.len() != fields || parts[0].trim().is_empty() {
+        cli::usage_errors::bail_usage!(format!(
+            "invalid {} {:?}: expected {} colon-separated fields",
+            flag, entry, fields
+        ));
+    }
+    // uid/gid fields must be numeric when present.
+    let numeric_idx: &[usize] = if fields == 7 { &[2, 3] } else { &[2] };
+    for &i in numeric_idx {
+        let v = parts[i].trim();
+        if !v.is_empty() && v.parse::<u32>().is_err() {
+            cli::usage_errors::bail_usage!(format!(
+                "invalid {} {:?}: field {} must be numeric",
+                flag,
+                entry,
+                i + 1
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Validate --cpu-quota / --cpu-period values (cycle 23). Quota -1 means
+/// unlimited; period is bounded by the kernel CFS range.
+fn validate_cpu_quota_period(quota: Option<i64>, period: Option<u64>) -> Result<()> {
+    if let Some(q) = quota {
+        if q == 0 || q < -1 {
+            cli::usage_errors::bail_usage!(format!(
+                "invalid cpu quota {}: must be -1 (unlimited) or a positive number of microseconds",
+                q
+            ));
+        }
+    }
+    if let Some(p) = period {
+        if !(1_000..=1_000_000).contains(&p) {
+            cli::usage_errors::bail_usage!(format!(
+                "invalid cpu period {}: must be between 1000 and 1000000 microseconds",
+                p
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_publish_protocols(ports: &[String]) -> Result<()> {
+    for spec in ports {
+        if let Some((_, proto)) = spec.rsplit_once('/') {
+            if !matches!(
+                proto.trim().to_ascii_lowercase().as_str(),
+                "tcp" | "udp" | "sctp"
+            ) {
+                cli::usage_errors::bail_usage!(format!(
+                    "invalid port protocol {:?} in {:?}: valid protocols are tcp, udp, and sctp",
+                    proto, spec
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_detach_keys_value(raw: &str) -> Result<()> {
+    let valid_part = |part: &str| {
+        let part = part.trim().to_ascii_lowercase();
+        if let Some(key) = part.strip_prefix("ctrl-") {
+            key.len() == 1
+                && key
+                    .chars()
+                    .all(|c| c.is_ascii_alphabetic() || c == '[' || c == ']')
+        } else {
+            part.len() == 1
+        }
+    };
+    if raw.trim().is_empty() || !raw.split(',').all(valid_part) {
+        cli::usage_errors::bail_usage!(format!(
+            "invalid detach keys {:?}: expected a sequence such as ctrl-p,ctrl-q",
+            raw
+        ));
+    }
+    Ok(())
+}
+
+fn validate_volume_specs(volumes: &[String]) -> Result<()> {
+    // Duplicate destinations are a usage error regardless of whether the
+    // bind sources exist, so report them before the statfs checks below.
+    validate_unique_volume_destinations(volumes, &[])?;
+    for spec in volumes {
+        // Forms: dst | src:dst[:opts]. A Windows drive prefix is not a
+        // separator here; boxr runs on Linux and macOS hosts.
+        let parts: Vec<&str> = spec.split(':').collect();
+        if parts.len() >= 3 {
+            let joined = parts[2..].join(":");
+            let opts: Vec<&str> = joined.split(',').map(str::trim).collect();
+            if opts.contains(&"ro") && opts.contains(&"rw") {
+                cli::usage_errors::bail_usage!(format!(
+                    "invalid volume {:?}: conflicting options ro and rw",
+                    spec
+                ));
+            }
+        }
+        if parts.len() >= 2 {
+            let src = parts[0].trim();
+            let is_bind_path = src.starts_with('/')
+                || src.starts_with("./")
+                || src.starts_with("../")
+                || src == "."
+                || src == ".."
+                || src.starts_with("~/");
+            if is_bind_path {
+                let expanded = if let Some(rest) = src.strip_prefix("~/") {
+                    std::env::var("HOME")
+                        .map(|h| format!("{}/{}", h, rest))
+                        .unwrap_or_else(|_| src.to_string())
+                } else {
+                    src.to_string()
+                };
+                if !Path::new(&expanded).exists() {
+                    cli::usage_errors::bail_usage!(format!(
+                        "statfs {}: no such file or directory",
+                        src
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Validate memory / memory-swap / memory-reservation relations (cycle 23).
+fn validate_memory_relations(
+    memory: Option<&str>,
+    memory_swap: Option<&str>,
+    memory_reservation: Option<&str>,
+) -> Result<()> {
+    let mem = match memory {
+        Some(m) => Some(cgroups::ResourceLimits::parse_memory(m)?),
+        None => None,
+    };
+    if let Some(swap) = memory_swap {
+        if swap.trim() != "-1" {
+            let swap_bytes = cgroups::ResourceLimits::parse_memory(swap)?;
+            if let Some(mem_bytes) = mem {
+                if mem_bytes > 0 && swap_bytes < mem_bytes {
+                    cli::usage_errors::bail_usage!(format!(
+                        "invalid memory-swap {}: must be at least the memory limit {} or -1 for unlimited swap",
+                        swap,
+                        memory.unwrap_or_default()
+                    ));
+                }
+            }
+        }
+    }
+    if let Some(res) = memory_reservation {
+        let res_bytes = cgroups::ResourceLimits::parse_memory(res)?;
+        if let Some(mem_bytes) = mem {
+            if mem_bytes > 0 && res_bytes > mem_bytes {
+                cli::usage_errors::bail_usage!(format!(
+                    "invalid memory-reservation {}: must not exceed the memory limit {}",
+                    res,
+                    memory.unwrap_or_default()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Validate one --device-*-bps / --device-*-iops entry (cycle 23).
+fn validate_device_rate_limit(flag: &str, entry: &str) -> Result<()> {
+    let Some((device, rate)) = entry.rsplit_once(':') else {
+        cli::usage_errors::bail_usage!(format!(
+            "invalid {} {:?}: expected DEVICE:RATE",
+            flag, entry
+        ));
+    };
+    let device = device.trim();
+    let rate = rate.trim();
+    if device.is_empty() || rate.is_empty() {
+        cli::usage_errors::bail_usage!(format!(
+            "invalid {} {:?}: expected DEVICE:RATE",
+            flag, entry
+        ));
+    }
+    // Rates are byte counts (with optional unit suffix) for bps and plain
+    // counts for iops; parse_memory rejects bogus and negative values.
+    let parsed = cgroups::ResourceLimits::parse_memory(rate).map_err(|_| {
+        cli::usage_errors::usage_error(format!(
+            "invalid {} {:?}: rate {:?} is not a valid non-negative number",
+            flag, entry, rate
+        ))
+    })?;
+    if parsed <= 0 {
+        cli::usage_errors::bail_usage!(format!(
+            "invalid {} {:?}: rate must be greater than 0",
+            flag, entry
+        ));
+    }
+    if !Path::new(device).exists() {
+        cli::usage_errors::bail_usage!(format!(
+            "invalid {} {:?}: device {:?} does not exist",
+            flag, entry, device
+        ));
+    }
+    Ok(())
+}
+
+/// Validate a --detach-keys sequence such as ctrl-p,ctrl-q (cycle 23).
+fn validate_detach_keys(keys: &str) -> Result<()> {
+    for part in keys.split(',') {
+        let part = part.trim().to_ascii_lowercase();
+        let valid = match part.strip_prefix("ctrl-") {
+            Some(rest) => {
+                rest.len() == 1
+                    && rest.chars().next().is_some_and(|c| {
+                        c.is_ascii_alphabetic() || matches!(c, '[' | ']' | '\\' | '^' | '_')
+                    })
+            }
+            None => part.len() == 1 && part.chars().next().is_some_and(|c| !c.is_control()),
+        };
+        if !valid {
+            cli::usage_errors::bail_usage!(format!(
+                "invalid detach keys {:?}: expected a comma separated list such as ctrl-p,ctrl-q",
+                keys
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Validate --dns-search domains and --dns-option values (cycle 23).
+fn validate_dns_search_and_options(search: &[String], options: &[String]) -> Result<()> {
+    for domain in search {
+        let domain = domain.trim().trim_end_matches('.');
+        let valid = !domain.is_empty()
+            && domain.len() <= 253
+            && domain.split('.').all(|label| {
+                !label.is_empty()
+                    && label.len() <= 63
+                    && label
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+                    && !label.starts_with('-')
+                    && !label.ends_with('-')
+            });
+        if !valid {
+            cli::usage_errors::bail_usage!(format!("invalid dns search domain {:?}", domain));
+        }
+    }
+    for opt in options {
+        let opt = opt.trim();
+        let (name, value) = match opt.split_once(':') {
+            Some((n, v)) => (n.trim(), Some(v.trim())),
+            None => (opt, None),
+        };
+        let name_ok = !name.is_empty()
+            && name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+        let value_ok = match value {
+            None => true,
+            Some(v) => {
+                !v.is_empty()
+                    && v.chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+                    && (name != "ndots" || v.parse::<u32>().is_ok_and(|n| n <= 15))
+            }
+        };
+        if !name_ok || !value_ok {
+            cli::usage_errors::bail_usage!(format!("invalid dns option {:?}", opt));
+        }
+    }
+    Ok(())
+}
+
+/// Validate --tmpfs specs: known options and a parseable size (cycle 23).
+fn validate_tmpfs_specs(specs: &[String]) -> Result<()> {
+    const KNOWN: &[&str] = &[
+        "rw",
+        "ro",
+        "nosuid",
+        "suid",
+        "nodev",
+        "dev",
+        "noexec",
+        "exec",
+        "sync",
+        "async",
+        "dirsync",
+        "mand",
+        "nomand",
+        "atime",
+        "noatime",
+        "nodiratime",
+        "relatime",
+        "norelatime",
+        "strictatime",
+        "nostrictatime",
+        "shared",
+        "rshared",
+        "slave",
+        "rslave",
+        "private",
+        "rprivate",
+        "unbindable",
+        "runbindable",
+        "noswap",
+        "tmpcopyup",
+        "notmpcopyup",
+        "Z",
+        "z",
+        "U",
+        "chown",
+    ];
+    for spec in specs {
+        let Some((_dest, opts)) = spec.split_once(':') else {
+            continue;
+        };
+        for opt in opts.split(',').map(str::trim).filter(|o| !o.is_empty()) {
+            if let Some((key, value)) = opt.split_once('=') {
+                match key {
+                    "size" => {
+                        cgroups::ResourceLimits::parse_memory(value).map_err(|_| {
+                            cli::usage_errors::usage_error(format!(
+                                "invalid tmpfs size {:?} in {:?}",
+                                value, spec
+                            ))
+                        })?;
+                    }
+                    "mode" => {
+                        if u32::from_str_radix(value, 8).is_err() {
+                            cli::usage_errors::bail_usage!(format!(
+                                "invalid tmpfs mode {:?} in {:?}",
+                                value, spec
+                            ));
+                        }
+                    }
+                    "uid" | "gid" | "nr_inodes" | "nr_blocks" | "inodes" => {
+                        if value.parse::<u64>().is_err() {
+                            cli::usage_errors::bail_usage!(format!(
+                                "invalid tmpfs option {:?} in {:?}",
+                                opt, spec
+                            ));
+                        }
+                    }
+                    "mpol" | "huge" => {}
+                    other => {
+                        cli::usage_errors::bail_usage!(format!(
+                            "invalid tmpfs option {:?} in {:?}",
+                            other, spec
+                        ));
+                    }
+                }
+            } else if !KNOWN.contains(&opt) {
+                cli::usage_errors::bail_usage!(format!(
+                    "invalid tmpfs option {:?} in {:?}",
+                    opt, spec
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Validate a build --platform value (cycle 23).
+fn validate_build_platform(platform: &str) -> Result<()> {
+    const ARCHES: &[&str] = &[
+        "amd64", "arm64", "arm", "386", "ppc64le", "ppc64", "s390x", "riscv64", "mips64le",
+        "mips64", "mipsle", "mips", "loong64", "wasm",
+    ];
+    let parts: Vec<&str> = platform.trim().split('/').collect();
+    let (os, arch) = match parts.as_slice() {
+        [arch] => ("linux", *arch),
+        [os, arch] | [os, arch, _] => (*os, *arch),
+        _ => {
+            cli::usage_errors::bail_usage!(format!(
+                "invalid platform {:?}: expected os/architecture",
+                platform
+            ));
+        }
+    };
+    if os != "linux" {
+        cli::usage_errors::bail_usage!(format!(
+            "invalid platform {:?}: boxr builds linux images, os {:?} is not supported",
+            platform, os
+        ));
+    }
+    if !ARCHES.contains(&arch) {
+        cli::usage_errors::bail_usage!(format!(
+            "invalid platform {:?}: unknown architecture {:?}",
+            platform, arch
+        ));
+    }
+    Ok(())
+}
+
 fn validate_run_flag_values(args: &RunArgs) -> Result<()> {
+    validate_env_entries(&args.env, "--env")?;
+    validate_env_entries(&args.env_merge, "--env-merge")?;
+    for label in &args.labels {
+        let key = label.split('=').next().unwrap_or("").trim();
+        if key.is_empty() {
+            cli::usage_errors::bail_usage!(format!(
+                "invalid label {:?}: label key must not be empty",
+                label
+            ));
+        }
+    }
     let known_caps = security::CapabilityProfile::all_known_caps();
     for (flag, caps) in [("--cap-add", &args.cap_add), ("--cap-drop", &args.cap_drop)] {
         for cap in caps {
@@ -4604,6 +5565,35 @@ fn validate_run_flag_values(args: &RunArgs) -> Result<()> {
             ));
         }
     }
+    for userns in &args.userns {
+        validate_userns_value(userns)?;
+    }
+    if let Some(mac) = args
+        .mac_address
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if !is_valid_mac_address(mac) {
+            cli::usage_errors::bail_usage!(format!(
+                "invalid MAC address {:?}: expected six hex octets separated by colons",
+                mac
+            ));
+        }
+    }
+    if let Some(hostname) = args
+        .hostname
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if !is_valid_hostname(hostname) {
+            cli::usage_errors::bail_usage!(format!(
+                "invalid hostname {:?}: labels may contain letters, digits, and hyphens and must not start or end with a hyphen",
+                hostname
+            ));
+        }
+    }
     if let Some(weight) = args.blkio_weight {
         if !(10..=1000).contains(&weight) {
             cli::usage_errors::bail_usage!(format!(
@@ -4611,6 +5601,270 @@ fn validate_run_flag_values(args: &RunArgs) -> Result<()> {
                 weight
             ));
         }
+    }
+    validate_label_specs(&args.labels)?;
+    if let Some(swappiness) = args.memory_swappiness {
+        if swappiness > 100 {
+            cli::usage_errors::bail_usage!(format!(
+                "invalid --memory-swappiness {}: must be between 0 and 100",
+                swappiness
+            ));
+        }
+    }
+    if let Some(personality) = args
+        .personality
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        const KNOWN: &[&str] = &[
+            "LINUX",
+            "LINUX32",
+            "LINUX32_3GB",
+            "LINUX64",
+            "SVR4",
+            "SVR3",
+            "SCOSVR3",
+            "OSR5",
+            "WINE",
+            "HP-UX",
+            "XENIX",
+            "BSD",
+            "SUNOS",
+            "IRIX32",
+            "IRIXN32",
+            "IRIX64",
+            "RIS",
+            "SOLARIS",
+            "UWIN",
+            "OSF4",
+            "OSF5",
+            "PER_LINUX",
+            "PER_LINUX32",
+            "PER_LINUX_32BIT",
+        ];
+        if !KNOWN.contains(&personality.to_ascii_uppercase().as_str())
+            && personality.parse::<u32>().is_err()
+        {
+            cli::usage_errors::bail_usage!(format!(
+                "invalid --personality {:?}: unknown personality",
+                personality
+            ));
+        }
+    }
+    validate_id_map_specs("--uidmap", &args.uidmap)?;
+    validate_id_map_specs("--gidmap", &args.gidmap)?;
+    if let Some(name) = &args.subuidname {
+        validate_subid_name("--subuidname", name, "/etc/subuid")?;
+    }
+    if let Some(name) = &args.subgidname {
+        validate_subid_name("--subgidname", name, "/etc/subgid")?;
+    }
+    if let Some(hosts_file) = args
+        .hosts_file
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "none")
+    {
+        if !Path::new(hosts_file).exists() {
+            cli::usage_errors::bail_usage!(format!(
+                "open {}: no such file or directory",
+                hosts_file
+            ));
+        }
+    }
+    if let Some(init_path) = args
+        .init_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if !Path::new(init_path).exists() {
+            cli::usage_errors::bail_usage!(format!(
+                "stat {}: no such file or directory",
+                init_path
+            ));
+        }
+    }
+    for ip in &args.link_local_ip {
+        if ip.trim().parse::<std::net::IpAddr>().is_err() {
+            cli::usage_errors::bail_usage!(format!(
+                "invalid --link-local-ip {:?}: not an IP address",
+                ip
+            ));
+        }
+    }
+    for alias in &args.network_alias {
+        validate_network_alias(alias)?;
+    }
+    if let Some(bw) = args
+        .io_maxbandwidth
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if cgroups::ResourceLimits::parse_memory(bw).is_err() {
+            cli::usage_errors::bail_usage!(format!(
+                "invalid --io-maxbandwidth {:?}: not a valid size",
+                bw
+            ));
+        }
+    }
+    if args.io_maxiops == Some(0) {
+        cli::usage_errors::bail_usage!("invalid --io-maxiops 0: must be greater than 0");
+    }
+    if let Some(rdt) = args
+        .rdt_class
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let class_dir = Path::new("/sys/fs/resctrl").join(rdt);
+        if !class_dir.is_dir() {
+            cli::usage_errors::bail_usage!(format!(
+                "invalid --rdt-class {:?}: no such resctrl class on this host",
+                rdt
+            ));
+        }
+    }
+    if let Some(entry) = &args.passwd_entry {
+        validate_entry_spec("--passwd-entry", entry, 7)?;
+    }
+    for entry in &args.group_entry {
+        validate_entry_spec("--group-entry", entry, 4)?;
+    }
+    validate_publish_protocols(&args.ports)?;
+    validate_volume_specs(&args.volumes)?;
+    // References to other containers must resolve at create time, like
+    // --pid container:missing already does.
+    let store = ContainerStore::new();
+    for required in &args.requires {
+        if store.find(required.trim()).is_none() {
+            cli::usage_errors::bail_usage!(format!(
+                "no container with name or ID {:?} found: no such container",
+                required
+            ));
+        }
+    }
+    for vf in &args.volumes_from {
+        let name = vf.split(':').next().unwrap_or(vf).trim();
+        if store.find(name).is_none() {
+            cli::usage_errors::bail_usage!(format!(
+                "no container with name or ID {:?} found: no such container",
+                name
+            ));
+        }
+    }
+    let net = args.network.trim();
+    if let Some(target) = net
+        .strip_prefix("container:")
+        .or_else(|| net.strip_prefix("container://"))
+    {
+        if store.find(target.trim()).is_none() {
+            cli::usage_errors::bail_usage!(format!(
+                "no container with name or ID {:?} found: no such container",
+                target.trim()
+            ));
+        }
+    }
+    validate_cpu_quota_period(args.cpu_quota, args.cpu_period)?;
+    validate_memory_relations(
+        args.memory.as_deref(),
+        args.memory_swap.as_deref(),
+        args.memory_reservation.as_deref(),
+    )?;
+    for (flag, entries) in [
+        ("--device-read-bps", &args.device_read_bps),
+        ("--device-write-bps", &args.device_write_bps),
+        ("--device-read-iops", &args.device_read_iops),
+        ("--device-write-iops", &args.device_write_iops),
+    ] {
+        for entry in entries {
+            validate_device_rate_limit(flag, entry)?;
+        }
+    }
+    if let Some(keys) = &args.detach_keys {
+        validate_detach_keys(keys)?;
+    }
+    for opt in &args.storage_opt {
+        let (key, value) = match opt.split_once('=') {
+            Some((k, v)) => (k.trim(), Some(v.trim())),
+            None => (opt.trim(), None),
+        };
+        match key {
+            "size" => {
+                let value = value.unwrap_or_default();
+                cgroups::ResourceLimits::parse_memory(value).map_err(|_| {
+                    cli::usage_errors::usage_error(format!("invalid storage-opt size {:?}", value))
+                })?;
+            }
+            "mountopt" | "overlay.mountopt" | "overlay.size" | "overlay.override_kernel_check" => {}
+            other => {
+                cli::usage_errors::bail_usage!(format!(
+                    "invalid storage-opt {:?}: unknown option {:?}",
+                    opt, other
+                ));
+            }
+        }
+    }
+    for spec in &args.expose {
+        expand_expose_spec(spec)?;
+    }
+    if let Some(cpus) = &args.cpuset_cpus {
+        validate_cpuset_value("--cpuset-cpus", cpus)?;
+    }
+    if let Some(mems) = &args.cpuset_mems {
+        validate_cpuset_value("--cpuset-mems", mems)?;
+    }
+    if let Some(adj) = args.oom_score_adj {
+        if !(-1000..=1000).contains(&adj) {
+            cli::usage_errors::bail_usage!(format!(
+                "invalid oom-score-adj {}: must be between -1000 and 1000",
+                adj
+            ));
+        }
+    }
+    if let Some(sd) = args
+        .sdnotify
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+    {
+        if !matches!(sd, "container" | "conmon" | "healthy" | "ignore") {
+            cli::usage_errors::bail_usage!(format!(
+                "invalid sdnotify policy {:?}: must be container, conmon, healthy, or ignore",
+                sd
+            ));
+        }
+    }
+    if let Some(iv) = args
+        .image_volume
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+    {
+        if !matches!(iv, "bind" | "tmpfs" | "anonymous" | "ignore") {
+            cli::usage_errors::bail_usage!(format!(
+                "invalid image-volume value {:?}: must be bind, tmpfs, anonymous, or ignore",
+                iv
+            ));
+        }
+    }
+    for ann in &args.annotations {
+        match ann.split_once('=') {
+            Some((key, _)) if !key.trim().is_empty() => {}
+            _ => {
+                cli::usage_errors::bail_usage!(format!(
+                    "invalid annotation {:?}: must be in the form key=value",
+                    ann
+                ));
+            }
+        }
+    }
+    validate_tmpfs_specs(&args.tmpfs)?;
+    validate_dns_search_and_options(&args.dns_search, &args.dns_option)?;
+    for spec in &args.volumes {
+        validate_volume_option_tokens(spec)?;
     }
     Ok(())
 }
@@ -6169,12 +7423,7 @@ pub async fn run_container_with_output(
             }
         }
     }
-    for ep in &args.expose {
-        let norm = if ep.contains('/') {
-            ep.to_ascii_lowercase()
-        } else {
-            format!("{}/tcp", ep)
-        };
+    for norm in expand_expose_specs(&args.expose) {
         if !merged_exposed_ports.contains(&norm) {
             merged_exposed_ports.push(norm);
         }
@@ -6611,7 +7860,7 @@ pub async fn run_container_with_output(
         ContainerStatus::Running
     };
 
-    let mut combined_exposed = args.expose.clone();
+    let mut combined_exposed = expand_expose_specs(&args.expose);
     if let Some(img) = &image_record {
         if let Some(cfg) = &img.config.config {
             if let Some(exp) = &cfg.exposed_ports {
@@ -8215,6 +9464,12 @@ pub async fn start_containers(args: &cli::StartArgs) -> Result<i32> {
             spec.annotations
                 .get_or_insert_with(HashMap::new)
                 .insert("boxr.sig_proxy".to_string(), args.sig_proxy.to_string());
+            if args.interactive {
+                spec.annotations
+                    .get_or_insert_with(HashMap::new)
+                    .insert("boxr.attach_stdin".to_string(), "true".to_string());
+                let _ = spec.save_to_bundle(&bundle_path);
+            }
             if !is_remote {
                 if let Ok(fds) = std::env::var("LISTEN_FDS") {
                     if !fds.is_empty() {
@@ -8383,6 +9638,16 @@ pub async fn start_containers(args: &cli::StartArgs) -> Result<i32> {
 }
 
 pub fn stop_containers(args: &cli::StopArgs) -> Result<()> {
+    if let Some(signal) = args
+        .signal
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if let Err(e) = runtime::kill::validate_podman_signal(signal) {
+            cli::usage_errors::exit_usage_error(e);
+        }
+    }
     if !args.cidfile.is_empty() && (args.all || args.latest) {
         cli::usage_errors::exit_usage_error(
             "--all, --latest, and --cidfile cannot be used together",
@@ -8432,6 +9697,14 @@ pub fn stop_containers(args: &cli::StopArgs) -> Result<()> {
         next.cidfile.clear();
         next.containers = containers;
         return stop_containers(&next);
+    }
+    if let Some(t) = args.time {
+        if t < -1 {
+            cli::usage_errors::exit_usage_error(format!(
+                "invalid stop time {}: must be -1 or greater",
+                t
+            ));
+        }
     }
     let timeout = match args.time {
         None => None,
@@ -8947,6 +10220,48 @@ fn peel_logs_trailing_flags(args: &mut LogsArgs) {
     args.containers = names;
 }
 
+/// Docker-style `--details` prefix from the env and label names named
+/// in `--log-opt env=...` / `--log-opt labels=...` at create time.
+fn log_details_prefix(
+    annotations: &HashMap<String, String>,
+    spec: Option<&Spec>,
+    bundle_path: &Path,
+) -> String {
+    let names = |key: &str| -> Vec<String> {
+        annotations
+            .get(key)
+            .and_then(|v| serde_json::from_str::<Vec<String>>(v).ok())
+            .unwrap_or_default()
+    };
+    let env: HashMap<String, String> = spec
+        .map(|s| {
+            s.process
+                .env
+                .iter()
+                .filter_map(|e| e.split_once('='))
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect()
+        })
+        .unwrap_or_default();
+    let labels = load_container_labels_from_bundle(&bundle_path.to_string_lossy());
+    let mut pairs: Vec<String> = Vec::new();
+    for name in names("boxr.log_env") {
+        if let Some(v) = env.get(&name) {
+            pairs.push(format!("{name}={v}"));
+        }
+    }
+    for name in names("boxr.log_label_names") {
+        if let Some(v) = labels.get(&name) {
+            pairs.push(format!("{name}={v}"));
+        }
+    }
+    if pairs.is_empty() {
+        String::new()
+    } else {
+        format!("{} ", pairs.join(","))
+    }
+}
+
 fn container_logs_one(args: &LogsArgs, container: &str) -> Result<()> {
     let store = ContainerStore::new();
     let rec = match store.find(container) {
@@ -8983,11 +10298,16 @@ fn container_logs_one(args: &LogsArgs, container: &str) -> Result<()> {
         }
     }
 
+    let details_prefix = if args.details {
+        log_details_prefix(&annotations, spec.as_ref(), &bundle_path)
+    } else {
+        String::new()
+    };
     let print_line = |line: &str| {
         if args.timestamps {
-            println!("{} {}", Utc::now().to_rfc3339(), line);
+            println!("{} {}{}", Utc::now().to_rfc3339(), details_prefix, line);
         } else {
-            println!("{}", line);
+            println!("{}{}", details_prefix, line);
         }
     };
 
@@ -9007,6 +10327,7 @@ fn container_logs_one(args: &LogsArgs, container: &str) -> Result<()> {
                 args.tail,
                 args.follow,
                 args.timestamps,
+                &details_prefix,
                 move || {
                     #[cfg(target_os = "linux")]
                     if !runtime::linux::bundle_process_is_alive(&bp) {
@@ -9128,6 +10449,10 @@ fn container_logs_multi(args: &LogsArgs) -> Result<()> {
 }
 
 pub fn exec_container(args: &ExecArgs) -> Result<i32> {
+    if let Some(keys) = args.detach_keys.as_deref() {
+        validate_detach_keys_value(keys)?;
+    }
+    validate_env_entries(&args.env, "--env")?;
     if args.latest && args.cidfile.is_some() {
         cli::usage_errors::exit_usage_error("--latest and --cidfile can not be used together");
     }
@@ -9237,7 +10562,7 @@ pub fn exec_container(args: &ExecArgs) -> Result<i32> {
         quiet: false,
         capture_output: None,
     };
-    let exec_user = resolve_exec_user_spec(&bundle_path, args.user.as_deref());
+    let exec_user = resolve_exec_user_spec(&bundle_path, args.user.as_deref())?;
     let preserve_fds = args.resolved_preserve_fds();
     let bundle_labels = load_container_labels_from_bundle(&rec.bundle_path);
     let cont_priv = bundle_labels
@@ -9327,18 +10652,29 @@ pub fn exec_container(args: &ExecArgs) -> Result<i32> {
     Ok(code)
 }
 
-fn resolve_exec_user_spec(bundle_path: &Path, explicit: Option<&str>) -> Option<String> {
+fn resolve_exec_user_spec(bundle_path: &Path, explicit: Option<&str>) -> Result<Option<String>> {
     if let Some(u) = explicit {
-        return Some(u.to_string());
+        // Resolve against the container rootfs so an unknown or malformed
+        // user errors here instead of silently running as root.
+        let rootfs = bundle_path.join("rootfs");
+        let (uid, gid) = resolve_user_spec_in_rootfs(&rootfs, u)
+            .map_err(|e| cli::usage_errors::usage_error(e.to_string()))?;
+        return Ok(Some(format!("{}:{}", uid, gid)));
     }
-    let content = fs::read_to_string(bundle_path.join("config.json")).ok()?;
-    let spec: Spec = serde_json::from_str(&content).ok()?;
+    let content = match fs::read_to_string(bundle_path.join("config.json")) {
+        Ok(c) => c,
+        Err(_) => return Ok(None),
+    };
+    let spec: Spec = match serde_json::from_str(&content) {
+        Ok(sp) => sp,
+        Err(_) => return Ok(None),
+    };
     let uid = spec.process.user.uid;
     let gid = spec.process.user.gid;
     if uid == 0 && gid == 0 {
-        return None;
+        return Ok(None);
     }
-    Some(format!("{}:{}", uid, gid))
+    Ok(Some(format!("{}:{}", uid, gid)))
 }
 
 fn merge_exec_environment(
@@ -9477,6 +10813,7 @@ pub fn inspect_target(args: &cli::InspectArgs) -> Result<()> {
                         }
                     }
                 }
+                labels_map.retain(|k, _| !is_internal_label_key(k));
                 let size_bytes = if args.size {
                     crate::system::dir_size(&PathBuf::from(&c.bundle_path))
                 } else {
@@ -10512,12 +11849,15 @@ pub fn inspect_target(args: &cli::InspectArgs) -> Result<()> {
                     .as_ref()
                     .and_then(|c| c.working_dir.clone())
                     .unwrap_or_default();
-                let config_labels = i
+                let config_labels: std::collections::HashMap<String, String> = i
                     .config
                     .config
                     .as_ref()
                     .and_then(|c| c.labels.clone())
-                    .unwrap_or_default();
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|(k, _)| !is_internal_label_key(k))
+                    .collect();
                 let config_user = i
                     .config
                     .config
@@ -10957,6 +12297,22 @@ pub fn top_container(args: &TopArgs) -> Result<()> {
 }
 
 pub fn commit_container(args: &cli::CommitArgs) -> Result<()> {
+    if let Some(format) = &args.format {
+        if !matches!(format.to_ascii_lowercase().as_str(), "oci" | "docker") {
+            cli::usage_errors::exit_usage_error(format!(
+                "invalid format {:?}: valid formats are oci and docker",
+                format
+            ));
+        }
+    }
+    if let Some(repo_tag) = &args.repo_tag {
+        crate::oci::reference::ImageReference::parse(repo_tag).map_err(|e| {
+            cli::usage_errors::usage_error(format!(
+                "invalid target reference '{}': {}",
+                repo_tag, e
+            ))
+        })?;
+    }
     if args.message.is_some()
         && !args
             .format
@@ -11426,6 +12782,25 @@ pub fn wait_container(args: &cli::WaitArgs) -> Result<i32> {
             }
         }
     }
+    for cond in &conds {
+        if !matches!(
+            cond.as_str(),
+            "running"
+                | "stopped"
+                | "exited"
+                | "created"
+                | "removing"
+                | "removed"
+                | "healthy"
+                | "unhealthy"
+                | "next-exit"
+        ) {
+            cli::usage_errors::exit_usage_error(format!(
+                "invalid --condition {:?}: valid conditions are running, stopped, exited, created, removing, removed, healthy, unhealthy, next-exit",
+                cond
+            ));
+        }
+    }
     let want_only_running = conds.len() == 1 && conds[0] == "running";
     let mut last_code = 0;
     let c_store = ContainerStore::new();
@@ -11755,6 +13130,17 @@ pub fn cp_container(args: &cli::CpArgs) -> Result<()> {
 }
 
 pub fn update_container(args: &cli::UpdateArgs) -> Result<()> {
+    // Validate before touching anything so a bogus value cannot leave a
+    // half-applied update or silently keep the old setting (cycle 23).
+    if let Some(policy) = &args.restart {
+        health::parse_restart_policy(policy)?;
+    }
+    validate_cpu_quota_period(args.cpu_quota, args.cpu_period)?;
+    validate_memory_relations(
+        args.memory.as_deref(),
+        args.memory_swap.as_deref(),
+        args.memory_reservation.as_deref(),
+    )?;
     if args.latest && !args.container.is_empty() {
         cli::usage_errors::exit_usage_error("--latest and containers cannot be used together");
     }
@@ -12090,11 +13476,10 @@ pub fn update_container(args: &cli::UpdateArgs) -> Result<()> {
     }
 
     if let Some(r_policy_str) = &args.restart {
-        if let Ok(policy) = health::parse_restart_policy(r_policy_str) {
-            let mut updated_cont = cont.clone();
-            updated_cont.restart_policy = policy;
-            let _ = c_store.add(updated_cont);
-        }
+        let policy = health::parse_restart_policy(r_policy_str)?;
+        let mut updated_cont = cont.clone();
+        updated_cont.restart_policy = policy;
+        let _ = c_store.add(updated_cont);
     }
 
     let mut attrs = HashMap::new();
@@ -12184,6 +13569,32 @@ pub fn attach_container(args: &cli::AttachArgs) -> Result<()> {
     } else {
         None
     };
+
+    // Forward our stdin to the container stdin FIFO the supervisor
+    // holds open for detached interactive containers.
+    if !args.no_stdin {
+        let fifo = bundle_path.join("stdin.fifo");
+        if fifo.exists() {
+            std::thread::spawn(move || {
+                use std::io::Read;
+                if let Ok(mut writer) = fs::OpenOptions::new().write(true).open(&fifo) {
+                    let mut stdin = std::io::stdin().lock();
+                    let mut buf = [0u8; 8192];
+                    loop {
+                        match stdin.read(&mut buf) {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                if writer.write_all(&buf[..n]).is_err() {
+                                    break;
+                                }
+                                let _ = writer.flush();
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    }
 
     let started = std::time::Instant::now();
     loop {
@@ -13350,6 +14761,8 @@ fn apply_log_config_annotations(
     let mut log_rotate_opt = None;
     let mut tag_opt = None;
     let mut log_labels = Vec::new();
+    let mut log_env_names: Vec<String> = Vec::new();
+    let mut log_label_names: Vec<String> = Vec::new();
     for opt in &args.log_opt {
         let trimmed = opt.trim();
         if let Some(p) = trimmed.strip_prefix("path=") {
@@ -13383,9 +14796,21 @@ fn apply_log_config_annotations(
                     size.trim()
                 ));
             }
-        } else if trimmed.starts_with("labels=")
-            || trimmed.starts_with("env=")
-            || trimmed.starts_with("compress=")
+        } else if let Some(names) = trimmed.strip_prefix("env=") {
+            log_env_names.extend(
+                names
+                    .split(',')
+                    .map(|n| n.trim().to_string())
+                    .filter(|n| !n.is_empty()),
+            );
+        } else if let Some(names) = trimmed.strip_prefix("labels=") {
+            log_label_names.extend(
+                names
+                    .split(',')
+                    .map(|n| n.trim().to_string())
+                    .filter(|n| !n.is_empty()),
+            );
+        } else if trimmed.starts_with("compress=")
             || trimmed.starts_with("cache-disabled=")
             || trimmed.starts_with("cache-max-size=")
             || trimmed.starts_with("cache-max-file=")
@@ -13439,6 +14864,18 @@ fn apply_log_config_annotations(
         annotations.insert(
             "boxr.log_labels".to_string(),
             serde_json::to_string(&log_labels)?,
+        );
+    }
+    if !log_env_names.is_empty() {
+        annotations.insert(
+            "boxr.log_env".to_string(),
+            serde_json::to_string(&log_env_names)?,
+        );
+    }
+    if !log_label_names.is_empty() {
+        annotations.insert(
+            "boxr.log_label_names".to_string(),
+            serde_json::to_string(&log_label_names)?,
         );
     }
     let mut cfg_map = serde_json::Map::new();
@@ -14960,6 +16397,181 @@ fn resolve_dockerfile_in_context(context_dir: &Path, file: &str) -> PathBuf {
 }
 
 pub async fn build_image(args: BuildArgs) -> Result<()> {
+    validate_label_specs(&args.labels)?;
+    validate_add_host_specs(&args.add_host)?;
+    for annotation in &args.annotations {
+        match annotation.split_once('=') {
+            Some((k, _)) if !k.trim().is_empty() => {}
+            _ => cli::usage_errors::exit_usage_error(format!(
+                "invalid annotation {:?}: expected key=value",
+                annotation
+            )),
+        }
+    }
+    for device in &args.devices {
+        let src = device.split(':').next().unwrap_or(device).trim();
+        if !src.is_empty() && !Path::new(src).exists() {
+            cli::usage_errors::exit_usage_error(format!("stat {}: no such file or directory", src));
+        }
+    }
+
+    if args.jobs == Some(0) {
+        cli::usage_errors::exit_usage_error("invalid --jobs value 0: must be at least 1");
+    }
+    for (flag, val) in [("--memory", &args.memory), ("--shm-size", &args.shm_size)] {
+        if let Some(v) = val.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
+            match cgroups::ResourceLimits::parse_memory(v) {
+                Ok(n) if n > 0 => {}
+                _ => cli::usage_errors::exit_usage_error(format!(
+                    "invalid {} value {:?}: expected a positive size such as 64m",
+                    flag, v
+                )),
+            }
+        }
+    }
+    if let Some(layers) = args
+        .layers
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+    {
+        if !matches!(layers.to_ascii_lowercase().as_str(), "true" | "false") {
+            cli::usage_errors::exit_usage_error(format!(
+                "invalid --layers value {:?}: expected true or false",
+                layers
+            ));
+        }
+    }
+    if let Some(cpuset) = args.cpuset_cpus.as_deref().filter(|v| !v.trim().is_empty()) {
+        validate_cpuset_value("--cpuset-cpus", cpuset)?;
+    }
+    if let Some(cpuset) = args.cpuset_mems.as_deref().filter(|v| !v.trim().is_empty()) {
+        validate_cpuset_value("--cpuset-mems", cpuset)?;
+    }
+    validate_env_entries(&args.build_args, "--build-arg")?;
+    for secret in &args.secret {
+        let mut id: Option<&str> = None;
+        let mut src: Option<&str> = None;
+        let mut env_name: Option<&str> = None;
+        let mut bad: Option<String> = None;
+        for part in secret.split(',') {
+            match part.split_once('=') {
+                Some(("id", v)) if !v.trim().is_empty() => id = Some(v.trim()),
+                Some(("src", v)) if !v.trim().is_empty() => src = Some(v.trim()),
+                Some(("env", v)) if valid_env_name(v.trim()) => env_name = Some(v.trim()),
+                Some(("type", "file")) | Some(("type", "env")) => {}
+                Some(("required", "true")) | Some(("required", "false")) => {}
+                _ => bad = Some(part.to_string()),
+            }
+        }
+        if let Some(part) = bad {
+            cli::usage_errors::exit_usage_error(format!(
+                "invalid --secret {:?}: unknown or malformed option {:?}, expected id=<name> with src=<path> or env=<name>",
+                secret, part
+            ));
+        }
+        if id.is_none() {
+            cli::usage_errors::exit_usage_error(format!(
+                "invalid --secret {:?}: missing required id",
+                secret
+            ));
+        }
+        if src.is_none() && env_name.is_none() {
+            cli::usage_errors::exit_usage_error(format!(
+                "invalid --secret {:?}: expected src=<path> or env=<name>",
+                secret
+            ));
+        }
+        if let Some(path) = src {
+            if !Path::new(path).exists() {
+                cli::usage_errors::exit_usage_error(format!(
+                    "invalid --secret {:?}: source file {} does not exist",
+                    secret, path
+                ));
+            }
+        }
+    }
+    for ssh in &args.ssh {
+        let (id, path) = match ssh.split_once('=') {
+            Some((i, p)) => (i.trim(), Some(p.trim())),
+            None => (ssh.trim(), None),
+        };
+        if id.is_empty() || id.contains(char::is_whitespace) {
+            cli::usage_errors::exit_usage_error(format!(
+                "invalid --ssh {:?}: expected an id, optionally with =<socket path>",
+                ssh
+            ));
+        }
+        if let Some(path) = path {
+            if path.is_empty() || !Path::new(path).exists() {
+                cli::usage_errors::exit_usage_error(format!(
+                    "invalid --ssh {:?}: socket path {} does not exist",
+                    ssh, path
+                ));
+            }
+        } else if std::env::var_os("SSH_AUTH_SOCK").is_none() {
+            cli::usage_errors::exit_usage_error(format!(
+                "invalid --ssh {:?}: no SSH agent socket available, set SSH_AUTH_SOCK or pass --ssh {}=<socket path>",
+                ssh, id
+            ));
+        }
+    }
+    if let Some(platform) = &args.platform {
+        validate_build_platform(platform)?;
+    }
+    if let Some(fmt) = args
+        .format
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+    {
+        if !matches!(fmt, "docker" | "oci") {
+            cli::usage_errors::exit_usage_error(format!(
+                "invalid build format {:?}: must be docker or oci",
+                fmt
+            ));
+        }
+    }
+    if let Some(prog) = args
+        .progress
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+    {
+        if !matches!(prog, "auto" | "plain" | "tty" | "rawjson" | "quiet") {
+            cli::usage_errors::exit_usage_error(format!(
+                "invalid build progress {:?}: must be auto, plain, or tty",
+                prog
+            ));
+        }
+    }
+    if let Some(out_opt) = &args.output {
+        if out_opt != "-" {
+            if let Some(type_part) = out_opt
+                .split(',')
+                .find_map(|part| part.trim().strip_prefix("type="))
+            {
+                let out_type = type_part.trim();
+                if !matches!(
+                    out_type,
+                    "local" | "tar" | "oci" | "docker" | "image" | "cache"
+                ) {
+                    cli::usage_errors::exit_usage_error(format!(
+                        "invalid build output type {:?}: must be local, tar, oci, docker, or image",
+                        out_type
+                    ));
+                }
+            }
+        }
+    }
+    for tag in args.tags.iter().chain(args.manifest.iter()) {
+        if tag.contains('@') || crate::oci::reference::ImageReference::parse(tag).is_err() {
+            cli::usage_errors::exit_usage_error(format!(
+                "invalid tag {:?}: invalid reference format",
+                tag
+            ));
+        }
+    }
     if args.squash && args.squash_all {
         cli::usage_errors::exit_usage_error("cannot specify --squash-all with --squash");
     }
@@ -15840,6 +17452,37 @@ pub async fn handle_compose(args: ComposeArgs) -> Result<()> {
     let project =
         compose::ComposeProject::load_multiple_with_options(&paths, args.project_name.as_deref())?;
 
+    // Service arguments must name a service in the compose file; the
+    // handlers below filter containers by name and would otherwise
+    // silently do nothing for a typo (cycle 23).
+    {
+        let requested: Vec<String> = match &args.command {
+            ComposeSubcommand::Up(opts) => opts.services.clone(),
+            ComposeSubcommand::Logs(opts) => opts.service.iter().cloned().collect(),
+            ComposeSubcommand::Restart(opts) => opts.service.iter().cloned().collect(),
+            ComposeSubcommand::Exec(opts) => vec![opts.service.clone()],
+            ComposeSubcommand::Build(opts) => opts.services.clone(),
+            ComposeSubcommand::Stop(opts)
+            | ComposeSubcommand::Start(opts)
+            | ComposeSubcommand::Kill(opts)
+            | ComposeSubcommand::Pause(opts)
+            | ComposeSubcommand::Unpause(opts)
+            | ComposeSubcommand::Top(opts)
+            | ComposeSubcommand::Wait(opts) => opts.service.iter().cloned().collect(),
+            ComposeSubcommand::Rm(opts) => opts.service.iter().cloned().collect(),
+            ComposeSubcommand::Images(opts) => opts.services.clone(),
+            ComposeSubcommand::Port(opts) => vec![opts.service.clone()],
+            ComposeSubcommand::Run(opts) => vec![opts.service.clone()],
+            ComposeSubcommand::Watch(opts) => opts.services.clone(),
+            _ => Vec::new(),
+        };
+        for service in &requested {
+            if !project.compose.services.contains_key(service) {
+                return Err(anyhow!("no such service: {}", service));
+            }
+        }
+    }
+
     match args.command {
         ComposeSubcommand::Up(opts) => {
             let build = opts.build && !opts.no_build;
@@ -15893,7 +17536,16 @@ pub async fn handle_compose(args: ComposeArgs) -> Result<()> {
                     ));
                 }
             };
-            project.down(opts.volumes)?;
+            let down_timeout = match opts.timeout.as_deref() {
+                None => None,
+                Some(v) => Some(v.trim().parse::<u64>().unwrap_or_else(|_| {
+                    cli::usage_errors::exit_usage_error(format!(
+                        "invalid --timeout value {:?}: expected seconds",
+                        v
+                    ))
+                })),
+            };
+            project.down(opts.volumes, down_timeout)?;
             if opts.remove_orphans {
                 println!("Removing orphan containers...");
             }
@@ -15905,7 +17557,38 @@ pub async fn handle_compose(args: ComposeArgs) -> Result<()> {
             }
         }
         ComposeSubcommand::Ps(ps_args) => {
-            let containers = project.ps()?;
+            for status in &ps_args.status {
+                if !matches!(
+                    status.to_ascii_lowercase().as_str(),
+                    "running"
+                        | "exited"
+                        | "created"
+                        | "paused"
+                        | "stopping"
+                        | "restarting"
+                        | "removing"
+                        | "dead"
+                ) {
+                    return Err(anyhow!(
+                        "invalid --status {:?}: valid values are running, exited, created, paused, stopping, restarting, removing, dead",
+                        status
+                    ));
+                }
+            }
+            let containers: Vec<_> = project
+                .ps()?
+                .into_iter()
+                .filter(|c| {
+                    ps_args.status.is_empty()
+                        || ps_args.status.iter().any(|s| {
+                            let want = s.to_ascii_lowercase();
+                            let state = compose_ps_state(c);
+                            state == want
+                                || (want == "restarting" && state == "stopping")
+                                || (want == "removing" && state == "stopping")
+                        })
+                })
+                .collect();
             if ps_args.services {
                 for svc in project.compose.services.keys() {
                     println!("{}", svc);
@@ -16016,6 +17699,18 @@ pub async fn handle_compose(args: ComposeArgs) -> Result<()> {
                 for name in names {
                     println!("{}", name);
                 }
+            } else if opts.profiles {
+                let mut names: Vec<String> = project
+                    .compose
+                    .services
+                    .values()
+                    .flat_map(|svc| svc.profiles.iter().cloned())
+                    .collect();
+                names.sort();
+                names.dedup();
+                for name in names {
+                    println!("{}", name);
+                }
             } else if opts.volumes {
                 let mut names: Vec<&String> = project.compose.volumes.keys().collect();
                 names.sort();
@@ -16052,20 +17747,53 @@ pub async fn handle_compose(args: ComposeArgs) -> Result<()> {
             }
         }
         ComposeSubcommand::Restart(opts) => {
-            let containers = project.ps()?;
-            for c in containers {
-                if let Some(svc) = &opts.service {
-                    if !c.name.contains(svc) {
-                        continue;
+            // Services named on the command line restart first, then
+            // dependents whose depends_on entry sets restart: true,
+            // transitively, unless --no-deps was given.
+            let mut to_restart: Vec<String> = match &opts.service {
+                Some(svc) => vec![svc.clone()],
+                None => project.compose.services.keys().cloned().collect(),
+            };
+            if !opts.no_deps {
+                let mut queue = to_restart.clone();
+                while let Some(dep) = queue.pop() {
+                    for (svc_name, svc) in &project.compose.services {
+                        if to_restart.contains(svc_name) {
+                            continue;
+                        }
+                        if svc
+                            .depends_on
+                            .as_ref()
+                            .is_some_and(|d| d.restart_on_dependency(&dep))
+                        {
+                            to_restart.push(svc_name.clone());
+                            queue.push(svc_name.clone());
+                        }
                     }
                 }
-                let _ = restart_container(&cli::RestartArgs {
-                    time: 10,
-                    signal: None,
-                    containers: vec![c.name.clone()],
-                    ..Default::default()
-                })
-                .await;
+            }
+            let containers = project.ps()?;
+            for svc in &to_restart {
+                for c in &containers {
+                    let svc_container = c.name == format!("{}-{}-1", project.name, svc)
+                        || c.name.starts_with(&format!("{}-{}-", project.name, svc))
+                        || project
+                            .compose
+                            .services
+                            .get(svc)
+                            .and_then(|s| s.container_name.as_deref())
+                            .is_some_and(|n| n == c.name);
+                    if !svc_container {
+                        continue;
+                    }
+                    let _ = restart_container(&cli::RestartArgs {
+                        time: 10,
+                        signal: None,
+                        containers: vec![c.name.clone()],
+                        ..Default::default()
+                    })
+                    .await;
+                }
             }
         }
         ComposeSubcommand::Exec(opts) => {
@@ -16208,7 +17936,8 @@ pub async fn handle_compose(args: ComposeArgs) -> Result<()> {
                 let container = containers
                     .iter()
                     .find(|c| {
-                        c.name == format!("{}-{}-1", project.name, svc_name)
+                        svc.container_name.as_deref() == Some(c.name.as_str())
+                            || c.name == format!("{}-{}-1", project.name, svc_name)
                             || c.name == format!("{}_{}_1", project.name, svc_name)
                     })
                     .map(|c| c.name.clone())
@@ -16304,14 +18033,79 @@ pub async fn handle_compose(args: ComposeArgs) -> Result<()> {
             }
         }
         ComposeSubcommand::Port(opts) => {
+            let svc = project
+                .compose
+                .services
+                .get(&opts.service)
+                .unwrap_or_else(|| {
+                    cli::usage_errors::exit_usage_error(format!(
+                        "no such service: {}",
+                        opts.service
+                    ))
+                });
+            let (port_str, proto_in_port) = match opts.private_port.split_once('/') {
+                Some((port, proto)) => (port, Some(proto.to_ascii_lowercase())),
+                None => (opts.private_port.as_str(), None),
+            };
+            let want_port: u16 = port_str.trim().parse().unwrap_or_else(|_| {
+                cli::usage_errors::exit_usage_error(format!(
+                    "invalid private port {:?}",
+                    opts.private_port
+                ))
+            });
+            let want_proto = opts
+                .protocol
+                .as_deref()
+                .map(|p| p.to_ascii_lowercase())
+                .or(proto_in_port);
+            if let Some(proto) = &want_proto {
+                if proto != "tcp" && proto != "udp" {
+                    cli::usage_errors::exit_usage_error(format!(
+                        "invalid protocol {:?}: use tcp or udp",
+                        proto
+                    ));
+                }
+            }
+            let index = opts.index.unwrap_or(1);
+            let container_names = [
+                svc.container_name.clone().unwrap_or_default(),
+                format!("{}-{}-{}", project.name, opts.service, index),
+                format!("{}_{}_{}", project.name, opts.service, index),
+            ];
+            let mut printed = false;
             for c in project.ps()? {
-                if c.name.contains(&opts.service) {
-                    for p in &c.ports {
-                        if p.container_port == opts.private_port {
-                            println!("{}:{}", p.host_port, p.container_port);
+                if !container_names.iter().any(|n| n == &c.name) {
+                    continue;
+                }
+                for p in &c.ports {
+                    let matches = if opts.private {
+                        p.host_port == want_port
+                    } else {
+                        p.container_port == want_port
+                    };
+                    if matches
+                        && want_proto
+                            .as_deref()
+                            .is_none_or(|proto| p.protocol.eq_ignore_ascii_case(proto))
+                    {
+                        if opts.private {
+                            println!("{}", p.container_port);
+                        } else {
+                            println!(
+                                "{}:{}",
+                                p.host_ip.as_deref().unwrap_or("0.0.0.0"),
+                                p.host_port
+                            );
                         }
+                        printed = true;
                     }
                 }
+            }
+            if !printed {
+                cli::usage_errors::exit_usage_error(format!(
+                    "no port {} published for service {}",
+                    opts.private_port, opts.service
+                ));
             }
         }
         ComposeSubcommand::Pull => {
@@ -16577,6 +18371,9 @@ pub fn handle_volume(args: VolumeSubcommands) -> Result<()> {
                         g, g
                     ));
                 }
+            }
+            if let Err(e) = validate_label_specs(&args.labels) {
+                crate::cli::usage_errors::exit_usage_error(e.to_string());
             }
             let mut label_map = HashMap::new();
             for l in args.labels {
@@ -16868,8 +18665,49 @@ pub fn handle_network(args: NetworkSubcommands) -> Result<()> {
             dns,
             disable_dns,
             ipam_driver,
+            aux_address,
             ..
         } => {
+            if let Err(e) = validate_label_specs(&labels) {
+                cli::usage_errors::exit_usage_error(e.to_string());
+            }
+            if let Err(e) = validate_dns_specs(&dns) {
+                cli::usage_errors::exit_usage_error(e.to_string());
+            }
+            for aux in &aux_address {
+                match aux.split_once('=') {
+                    Some((name, ip))
+                        if !name.trim().is_empty()
+                            && ip.trim().parse::<std::net::IpAddr>().is_ok() => {}
+                    _ => cli::usage_errors::exit_usage_error(format!(
+                        "invalid --aux-address {:?}: expected name=ip-address",
+                        aux
+                    )),
+                }
+            }
+            if subnet.is_empty() && !gateway.is_empty() {
+                cli::usage_errors::exit_usage_error("--gateway requires --subnet");
+            }
+            if subnet.is_empty() && !ip_range.is_empty() {
+                cli::usage_errors::exit_usage_error("--ip-range requires --subnet");
+            }
+            for rt in &route {
+                let parts: Vec<&str> = rt.split(',').map(str::trim).collect();
+                let valid = parts.len() >= 2
+                    && network::normalize_cidr_and_default_gateway(parts[0]).is_ok()
+                    && (matches!(parts[1], "blackhole" | "unreachable" | "prohibit")
+                        || parts[1].parse::<std::net::IpAddr>().is_ok())
+                    && parts
+                        .get(2)
+                        .map(|m| m.parse::<u32>().is_ok())
+                        .unwrap_or(true);
+                if !valid {
+                    cli::usage_errors::exit_usage_error(format!(
+                        "invalid --route {:?}: expected destination,gateway[,metric]",
+                        rt
+                    ));
+                }
+            }
             for gw in &gateway {
                 if gw.trim().parse::<std::net::IpAddr>().is_err() {
                     cli::usage_errors::exit_usage_error(format!(
@@ -16907,6 +18745,36 @@ pub fn handle_network(args: NetworkSubcommands) -> Result<()> {
             if !subnet.is_empty() && ip_range.len() > subnet.len() {
                 cli::usage_errors::exit_usage_error("cannot set more ranges than subnets");
             }
+            // An ip-range outside its subnet can never allocate sanely;
+            // reject it instead of handing out the gateway address.
+            for (idx, r) in ip_range.iter().enumerate() {
+                let Some(raw_subnet) = subnet.get(idx) else {
+                    continue;
+                };
+                let Ok((sub_start, sub_end)) = network::parse_cidr_range(raw_subnet.trim()) else {
+                    continue;
+                };
+                let (range_start, range_end) = if let Some((sip, eip)) = r.trim().split_once('-') {
+                    match (
+                        sip.trim().parse::<std::net::Ipv4Addr>(),
+                        eip.trim().parse::<std::net::Ipv4Addr>(),
+                    ) {
+                        (Ok(s), Ok(e)) => (u32::from(s), u32::from(e)),
+                        _ => continue,
+                    }
+                } else if let Ok(pair) = network::parse_cidr_range(r.trim()) {
+                    pair
+                } else {
+                    continue;
+                };
+                if range_start > range_end || range_start < sub_start || range_end > sub_end {
+                    cli::usage_errors::exit_usage_error(format!(
+                        "ip-range {} is not within subnet {}",
+                        r.trim(),
+                        raw_subnet.trim()
+                    ));
+                }
+            }
 
             let mut opt_map = HashMap::new();
             let mut resolved_iface = interface_name;
@@ -16934,6 +18802,30 @@ pub fn handle_network(args: NetworkSubcommands) -> Result<()> {
                     cli::usage_errors::exit_usage_error(format!(
                         "unsupported bridge network option: {}",
                         k
+                    ));
+                }
+                if k == "mtu" || k == "com.docker.network.driver.mtu" {
+                    match v.parse::<u32>() {
+                        Ok(mtu) if (68..=65535).contains(&mtu) => {}
+                        _ => cli::usage_errors::exit_usage_error(format!(
+                            "invalid mtu {:?}: must be between 68 and 65535",
+                            v
+                        )),
+                    }
+                }
+                if k == "mode"
+                    && driver == "macvlan"
+                    && !matches!(v, "bridge" | "private" | "vepa" | "passthru")
+                {
+                    cli::usage_errors::exit_usage_error(format!(
+                        "invalid macvlan mode {:?}: valid modes are bridge, private, vepa, and passthru",
+                        v
+                    ));
+                }
+                if k == "mode" && driver == "ipvlan" && !matches!(v, "l2" | "l3" | "l3s") {
+                    cli::usage_errors::exit_usage_error(format!(
+                        "invalid ipvlan mode {:?}: valid modes are l2, l3, and l3s",
+                        v
                     ));
                 }
                 if k == "parent" && (driver == "macvlan" || driver == "ipvlan") {
@@ -17039,7 +18931,13 @@ pub fn handle_network(args: NetworkSubcommands) -> Result<()> {
                             let sub_start = network::parse_cidr_range(&norm_s)
                                 .map(|(s, _)| s)
                                 .unwrap_or(r_start);
-                            let sip = std::net::Ipv4Addr::from(r_start.max(sub_start + 1));
+                            let gw_u32 = gw_use
+                                .parse::<std::net::Ipv4Addr>()
+                                .map(u32::from)
+                                .unwrap_or(sub_start + 1);
+                            let sip = std::net::Ipv4Addr::from(
+                                r_start.max(sub_start + 1).max(gw_u32 + 1),
+                            );
                             let eip = std::net::Ipv4Addr::from(r_end);
                             Some(network::NetworkLeaseRange {
                                 start_ip: sip.to_string(),
@@ -17718,6 +19616,11 @@ pub fn handle_network(args: NetworkSubcommands) -> Result<()> {
                     }
                 }
             }
+            for a in &aliases {
+                if let Err(e) = validate_network_alias(a) {
+                    cli::usage_errors::exit_usage_error(e.to_string());
+                }
+            }
             let ep = match store.connect_container_with_details(
                 &net_rec.name,
                 &c.id,
@@ -18118,9 +20021,20 @@ fn run_system_check(repair: bool, force: bool, max: Option<&str>) -> Result<()> 
 pub fn list_images(args: cli::ImagesArgs) -> Result<()> {
     check_corrupted_vfs_images(&storage::boxr_home());
     for f in &args.filter {
-        if let Some((k, _)) = f.split_once('=') {
+        if let Some((k, v)) = f.split_once('=') {
             let key = k.trim().strip_suffix('!').unwrap_or(k.trim());
             validate_image_filter_key(key)?;
+            if matches!(key, "dangling" | "readonly" | "intermediate" | "manifest")
+                && !matches!(
+                    v.trim().to_ascii_lowercase().as_str(),
+                    "true" | "false" | "1" | "0"
+                )
+            {
+                cli::usage_errors::exit_usage_error(format!(
+                    "invalid {} filter {:?}: must be true or false",
+                    key, v
+                ));
+            }
         } else {
             cli::usage_errors::exit_usage_error(format!(
                 "invalid image filter \"{}\": must be in the format \"filter=value or filter!=value\"",
@@ -18156,6 +20070,24 @@ pub fn list_images(args: cli::ImagesArgs) -> Result<()> {
             })
             .map(|img| img.created_at)
     };
+
+    for f in &args.filter {
+        let parsed = if let Some((k, v)) = f.split_once("!=") {
+            Some((k.trim(), v.trim()))
+        } else if let Some((k, v)) = f.split_once('=') {
+            Some((k.trim().strip_suffix('!').unwrap_or(k.trim()), v.trim()))
+        } else {
+            None
+        };
+        if let Some((key, v)) = parsed {
+            if matches!(key, "before" | "since" | "after") && find_ref_time(v).is_none() {
+                cli::usage_errors::exit_usage_error(format!(
+                    "no image with name or ID {:?} found: no such image",
+                    v
+                ));
+            }
+        }
+    }
 
     let has_inter_filter = args
         .filter
@@ -18710,6 +20642,23 @@ pub fn list_containers(args: PsArgs, command_name: &str) -> Result<()> {
             if k_trim == "status" || k_trim == "status!" {
                 validate_ps_status_value(v);
             }
+            if k_trim == "exited" && v.trim().parse::<i32>().is_err() {
+                cli::usage_errors::exit_usage_error(format!(
+                    "invalid exited filter {:?}: must be a numeric exit code",
+                    v
+                ));
+            }
+            if k_trim == "health"
+                && !matches!(
+                    v.trim().to_ascii_lowercase().as_str(),
+                    "healthy" | "unhealthy" | "starting" | "none"
+                )
+            {
+                cli::usage_errors::exit_usage_error(format!(
+                    "invalid health filter {:?}: must be healthy, unhealthy, starting, or none",
+                    v
+                ));
+            }
         }
     }
 
@@ -18792,6 +20741,34 @@ pub fn list_containers(args: PsArgs, command_name: &str) -> Result<()> {
                     ports: Vec::new(),
                     exposed_ports: Vec::new(),
                 });
+            }
+        }
+    }
+
+    for f in &args.filter {
+        if let Some((k, v)) = f.split_once('=') {
+            let k_trim = k.trim();
+            let v_trim = v.trim();
+            if k_trim == "before" || k_trim == "since" {
+                let known = containers
+                    .iter()
+                    .any(|c| c.name == v_trim || c.id == v_trim || c.id.starts_with(v_trim));
+                if !known {
+                    cli::usage_errors::exit_usage_error(format!(
+                        "no container with name or ID {:?} found: no such container",
+                        v_trim
+                    ));
+                }
+            }
+            if k_trim == "ancestor" {
+                let known = find_image_with_shortname(&i_store, v_trim, None).is_some()
+                    || containers.iter().any(|c| c.image.contains(v_trim));
+                if !known {
+                    cli::usage_errors::exit_usage_error(format!(
+                        "no image with name or ID {:?} found: no such image",
+                        v_trim
+                    ));
+                }
             }
         }
     }
@@ -21659,12 +23636,7 @@ async fn create_only_container_after_pod_prep(
             }
         }
     }
-    for ep in &args.expose {
-        let norm = if ep.contains('/') {
-            ep.to_ascii_lowercase()
-        } else {
-            format!("{}/tcp", ep)
-        };
+    for norm in expand_expose_specs(&args.expose) {
         if !merged_exposed_ports.contains(&norm) {
             merged_exposed_ports.push(norm);
         }
@@ -21785,7 +23757,7 @@ async fn create_only_container_after_pod_prep(
         Some(h) => ContainerStore::with_home(h.to_path_buf()),
         None => ContainerStore::new(),
     };
-    let mut combined_exposed = args.expose.clone();
+    let mut combined_exposed = expand_expose_specs(&args.expose);
     if let Some(cfg) = &image_record.config.config {
         if let Some(exp) = &cfg.exposed_ports {
             for k in exp.keys() {
@@ -22089,6 +24061,12 @@ pub async fn restart_container(args: &cli::RestartArgs) -> Result<()> {
         return Box::pin(restart_container(&next)).await;
     }
 
+    if args.time < -1 {
+        cli::usage_errors::exit_usage_error(format!(
+            "invalid restart time {}: must be -1 or greater",
+            args.time
+        ));
+    }
     let timeout = match args.time {
         -1 => None,
         0 => Some(0),
@@ -22551,7 +24529,10 @@ pub fn export_container(args: &cli::ExportArgs) -> Result<()> {
 /// Apply `import --change` Dockerfile-style instructions to an image
 /// config. The instruction is the first word; the rest is its argument,
 /// so `ENV A=1` and `LABEL team=blue` keep their key/value pairs intact.
-fn apply_import_changes(exec_config: &mut oci::image::ExecutionConfig, changes: &[String]) {
+fn apply_import_changes(
+    exec_config: &mut oci::image::ExecutionConfig,
+    changes: &[String],
+) -> Result<()> {
     for ch in changes {
         let ch = ch.trim();
         let (key, val) = match ch.split_once(char::is_whitespace) {
@@ -22583,21 +24564,61 @@ fn apply_import_changes(exec_config: &mut oci::image::ExecutionConfig, changes: 
         } else if key.eq_ignore_ascii_case("WORKDIR") {
             exec_config.working_dir = Some(val.to_string());
         } else if key.eq_ignore_ascii_case("ENV") {
+            if val.trim_start().starts_with('=') {
+                return Err(anyhow!(
+                    "invalid ENV change {:?}: environment variable name must not be empty",
+                    ch
+                ));
+            }
             let mut env = exec_config.env.take().unwrap_or_default();
             for (k, v) in builder::parser::parse_key_value_pairs(val) {
+                if !valid_env_name(k.trim()) {
+                    return Err(anyhow!(
+                        "invalid ENV change {:?}: environment variable name must not be empty",
+                        ch
+                    ));
+                }
                 env.retain(|e| e.split('=').next() != Some(k.as_str()));
                 env.push(format!("{}={}", k, v));
             }
             exec_config.env = Some(env);
         } else if key.eq_ignore_ascii_case("LABEL") {
+            if val.trim_start().starts_with('=') {
+                return Err(anyhow!(
+                    "invalid LABEL change {:?}: label key must not be empty",
+                    ch
+                ));
+            }
             let mut labels = exec_config.labels.take().unwrap_or_default();
             for (k, v) in builder::parser::parse_key_value_pairs(val) {
+                if k.trim().is_empty() {
+                    return Err(anyhow!(
+                        "invalid LABEL change {:?}: label key must not be empty",
+                        ch
+                    ));
+                }
                 labels.insert(k, v);
             }
             exec_config.labels = Some(labels);
         } else if key.eq_ignore_ascii_case("EXPOSE") {
             let mut ports = exec_config.exposed_ports.take().unwrap_or_default();
             for port in val.split_whitespace() {
+                let (num, proto) = match port.split_once('/') {
+                    Some((n, pr)) => (n, pr.to_ascii_lowercase()),
+                    None => (port, "tcp".to_string()),
+                };
+                let range_ok = num.split_once('-').is_some_and(|(a, b)| {
+                    matches!((a.parse::<u16>(), b.parse::<u16>()), (Ok(a), Ok(b)) if a >= 1 && a <= b)
+                });
+                if !(num.parse::<u16>().is_ok_and(|n| n >= 1) || range_ok)
+                    || !matches!(proto.as_str(), "tcp" | "udp" | "sctp")
+                {
+                    return Err(anyhow!(
+                        "invalid EXPOSE change {:?}: {:?} is not a valid port",
+                        ch,
+                        port
+                    ));
+                }
                 let key = if port.contains('/') {
                     port.to_string()
                 } else {
@@ -22622,9 +24643,16 @@ fn apply_import_changes(exec_config: &mut oci::image::ExecutionConfig, changes: 
             on_build.push(val.to_string());
             exec_config.on_build = Some(on_build);
         } else if key.eq_ignore_ascii_case("STOPSIGNAL") {
+            if !builder::parser::valid_signal_name(val) {
+                return Err(anyhow!(
+                    "invalid STOPSIGNAL change {:?}: not a known signal",
+                    ch
+                ));
+            }
             exec_config.stop_signal = Some(val.to_string());
         }
     }
+    Ok(())
 }
 
 pub fn import_image(args: &cli::ImportArgs) -> Result<()> {
@@ -22680,17 +24708,14 @@ pub fn import_image(args: &cli::ImportArgs) -> Result<()> {
         .clone()
         .unwrap_or_else(|| format!("boxr-import:{}", &random_id[..8]));
     // Normalize so imported images store canonical registry/repo/tag.
-    let parsed = oci::reference::ImageReference::parse(&target_ref).unwrap_or(
-        oci::reference::ImageReference {
-            registry: oci::reference::ImageReference::DEFAULT_REGISTRY.to_string(),
-            repository: target_ref.clone(),
-            tag: oci::reference::ImageReference::DEFAULT_TAG.to_string(),
-            digest: None,
-        },
-    );
+    // An invalid reference errors instead of creating an image whose
+    // name can never be referenced again (cycle 23).
+    let parsed = oci::reference::ImageReference::parse(&target_ref).map_err(|e| {
+        cli::usage_errors::usage_error(format!("invalid target reference '{}': {}", target_ref, e))
+    })?;
 
     let mut exec_config = oci::image::ExecutionConfig::default();
-    apply_import_changes(&mut exec_config, &args.change);
+    apply_import_changes(&mut exec_config, &args.change)?;
 
     let mut history = Vec::new();
     if let Some(msg) = &args.message {
@@ -22968,6 +24993,41 @@ pub fn history_image(args: &cli::HistoryArgs) -> Result<()> {
     Ok(())
 }
 
+/// True when a search result passes every `--filter` (stars=N,
+/// is-official[=bool], is-automated[=bool]).
+fn search_filter_matches(filters: &[String], stars: i64, official: bool, automated: bool) -> bool {
+    filters.iter().all(|f| {
+        if let Some(st) = f.strip_prefix("stars=") {
+            st.parse::<i64>().is_ok_and(|min| stars >= min)
+        } else if f == "is-official" || f == "is-official=true" {
+            official
+        } else if f == "is-official=false" {
+            !official
+        } else if f == "is-automated" || f == "is-automated=true" {
+            automated
+        } else if f == "is-automated=false" {
+            !automated
+        } else {
+            false
+        }
+    })
+}
+
+fn search_filter_valid(f: &str) -> bool {
+    if let Some(st) = f.strip_prefix("stars=") {
+        return st.parse::<i64>().is_ok();
+    }
+    matches!(
+        f,
+        "is-official"
+            | "is-official=true"
+            | "is-official=false"
+            | "is-automated"
+            | "is-automated=true"
+            | "is-automated=false"
+    )
+}
+
 pub async fn search_hub(args: &cli::SearchArgs) -> Result<()> {
     if args
         .format
@@ -22979,6 +25039,13 @@ pub async fn search_hub(args: &cli::SearchArgs) -> Result<()> {
     }
     if args.list_tags && !args.filter.is_empty() {
         cli::usage_errors::exit_usage_error("filters are not applicable to list tags result");
+    }
+    for f in &args.filter {
+        if !search_filter_valid(f) {
+            cli::usage_errors::exit_usage_error(format!(
+                "invalid filter {f:?}: valid filters are stars=<number>, is-official[=true|false] and is-automated[=true|false]"
+            ));
+        }
     }
 
     let mut registries_conf_insecure: HashMap<String, bool> = HashMap::new();
@@ -23350,9 +25417,14 @@ pub async fn search_hub(args: &cli::SearchArgs) -> Result<()> {
         .build();
 
     if let Ok(client) = client {
+        let page_size = if args.filter.is_empty() {
+            limit
+        } else {
+            limit.max(100)
+        };
         let resp = client
             .get("https://hub.docker.com/v2/search/repositories/")
-            .query(&[("query", &args.term), ("page_size", &limit.to_string())])
+            .query(&[("query", &args.term), ("page_size", &page_size.to_string())])
             .send()
             .await;
 
@@ -23370,15 +25442,24 @@ pub async fn search_hub(args: &cli::SearchArgs) -> Result<()> {
                                 .get("short_description")
                                 .and_then(|d| d.as_str())
                                 .unwrap_or("");
-                            let stars = item
-                                .get("star_count")
-                                .and_then(|s| s.as_i64())
-                                .unwrap_or(0)
-                                .to_string();
+                            let stars =
+                                item.get("star_count").and_then(|s| s.as_i64()).unwrap_or(0);
                             let is_official = item
                                 .get("is_official")
                                 .and_then(|o| o.as_bool())
                                 .unwrap_or(false);
+                            let is_automated = item
+                                .get("is_automated")
+                                .and_then(|o| o.as_bool())
+                                .unwrap_or(false);
+                            if !search_filter_matches(
+                                &args.filter,
+                                stars,
+                                is_official,
+                                is_automated,
+                            ) {
+                                continue;
+                            }
                             let off = if is_official { "[OK]" } else { "" };
                             if !name.is_empty() {
                                 found_online = true;
@@ -23457,7 +25538,14 @@ pub async fn search_hub(args: &cli::SearchArgs) -> Result<()> {
             if count >= limit {
                 break;
             }
-            if name.contains(&term_lower) || desc.to_lowercase().contains(&term_lower) {
+            if (name.contains(&term_lower) || desc.to_lowercase().contains(&term_lower))
+                && search_filter_matches(
+                    &args.filter,
+                    stars.parse::<i64>().unwrap_or(0),
+                    off == "[OK]",
+                    false,
+                )
+            {
                 println!(
                     "{:<24} {:<50} {:<8} {:<10}",
                     name,
@@ -25242,8 +27330,16 @@ fn apply_run_secrets(
                 source = Some(trimmed.to_string());
             }
         } else {
-            for part in entry.split(',') {
+            for (idx, part) in entry.split(',').enumerate() {
                 let p = part.trim();
+                // Podman form: the secret name comes first, then comma
+                // options, as in `mysecret,type=env,target=MYSECRET`.
+                if idx == 0 && !p.contains('=') {
+                    if !p.is_empty() {
+                        source = Some(p.to_string());
+                    }
+                    continue;
+                }
                 let Some((k, v)) = p.split_once('=') else {
                     cli::usage_errors::bail_usage!(format!(
                         "option {} must be in form option=value: parsing secret",
@@ -25251,7 +27347,7 @@ fn apply_run_secrets(
                     ));
                 };
                 match k.trim() {
-                    "source" | "src" => source = Some(v.trim().to_string()),
+                    "source" | "src" | "secret" | "id" => source = Some(v.trim().to_string()),
                     "type" => {
                         let tv = v.trim();
                         if tv != "mount" && tv != "env" {
@@ -26664,6 +28760,13 @@ fn pod_id_for_container(container_id: &str) -> String {
         .unwrap_or_default()
 }
 
+/// Internal label keys boxr stores in image/container config for its own
+/// bookkeeping. They are not user labels and must not surface in inspect
+/// output or label filters.
+fn is_internal_label_key(key: &str) -> bool {
+    key.starts_with("io.boxr.") || key.starts_with("boxr.")
+}
+
 fn load_user_container_labels_from_bundle(bundle_path: &str) -> HashMap<String, String> {
     let mut labels_map = HashMap::new();
     let labels_file = PathBuf::from(bundle_path).join("labels.json");
@@ -26672,8 +28775,10 @@ fn load_user_container_labels_from_bundle(bundle_path: &str) -> HashMap<String, 
             if let Ok(labels_vec) = serde_json::from_str::<Vec<String>>(&content) {
                 for l in labels_vec {
                     if let Some((k, v)) = l.split_once('=') {
-                        labels_map.insert(k.to_string(), v.to_string());
-                    } else {
+                        if !is_internal_label_key(k) {
+                            labels_map.insert(k.to_string(), v.to_string());
+                        }
+                    } else if !is_internal_label_key(&l) {
                         labels_map.insert(l, String::new());
                     }
                 }
@@ -29376,7 +31481,73 @@ pub async fn handle_pod(args: PodSubcommands, output_policy: &CliOutputPolicy) -
                 infra_conmon_pidfile,
                 pod,
             } = create_args;
+            if let Err(e) = validate_label_specs(&labels) {
+                cli::usage_errors::exit_usage_error(e.to_string());
+            }
+            if let Err(e) = validate_dns_specs(&dns) {
+                cli::usage_errors::exit_usage_error(e.to_string());
+            }
+            if let Err(e) = validate_add_host_specs(&add_host) {
+                cli::usage_errors::exit_usage_error(e.to_string());
+            }
+
+            if let Some(cpus_val) = cpus.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
+                match cpus_val.parse::<f64>() {
+                    Ok(n) if n > 0.0 => {}
+                    _ => cli::usage_errors::exit_usage_error(format!(
+                        "invalid --cpus value {:?}: expected a positive number",
+                        cpus_val
+                    )),
+                }
+            }
+            for (flag, val) in [("--memory", &memory), ("--shm-size", &shm_size)] {
+                if let Some(v) = val.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
+                    match cgroups::ResourceLimits::parse_memory(v) {
+                        Ok(n) if n > 0 => {}
+                        _ => cli::usage_errors::exit_usage_error(format!(
+                            "invalid {} value {:?}: expected a positive size such as 64m",
+                            flag, v
+                        )),
+                    }
+                }
+            }
+            if let Some(cpuset) = cpuset_cpus.as_deref().filter(|v| !v.trim().is_empty()) {
+                validate_cpuset_value("--cpuset-cpus", cpuset)?;
+            }
             let pod_name = name.or(pod);
+            if let Some(pname) = &pod_name {
+                let normalized = ContainerStore::normalize_container_name(pname);
+                if normalized.is_empty()
+                    || !normalized
+                        .chars()
+                        .all(|c| c.is_alphanumeric() || c == '_' || c == '-' || c == '.')
+                {
+                    cli::usage_errors::exit_usage_error(format!(
+                        "Invalid pod name '{}': must be alphanumeric, '_', '-', or '.'",
+                        pname
+                    ));
+                }
+            }
+            if let Some(hn) = &hostname {
+                let hn = hn.trim();
+                let valid = !hn.is_empty()
+                    && hn.len() <= 253
+                    && hn.split('.').all(|label| {
+                        !label.is_empty()
+                            && label.len() <= 63
+                            && !label.starts_with('-')
+                            && !label.ends_with('-')
+                            && label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+                    });
+                if !valid {
+                    cli::usage_errors::exit_usage_error(format!("invalid pod hostname {:?}", hn));
+                }
+            }
+            if let Some(rp) = &restart {
+                if let Err(e) = health::parse_restart_policy(rp) {
+                    cli::usage_errors::exit_usage_error(e.to_string());
+                }
+            }
             if replace && pod_name.is_none() {
                 cli::usage_errors::exit_usage_error("cannot replace pod without --name being set");
             }
@@ -32696,6 +34867,16 @@ fn run_save_command(args: &cli::SaveArgs) -> Result<()> {
             ));
         }
     }
+    if let Some(fmt) = args.format.as_deref() {
+        if !matches!(
+            fmt,
+            "docker-archive" | "oci-archive" | "docker-dir" | "oci-dir"
+        ) {
+            cli::usage_errors::exit_usage_error(format!(
+                "invalid format {fmt:?}: valid formats are \"docker-archive\", \"oci-archive\", \"docker-dir\" and \"oci-dir\""
+            ));
+        }
+    }
     if args.compress && !matches!(args.format.as_deref(), Some("docker-dir") | Some("oci-dir")) {
         cli::usage_errors::exit_usage_error(
             "--compress can only be set when --format is 'docker-dir'",
@@ -32790,6 +34971,9 @@ pub fn sign_image_with_opts(
         let short = clean_img.rsplit('/').next().unwrap_or(clean_img);
         find_image_with_shortname(&i_store, short, None)
     });
+    if img_opt.is_none() {
+        cli::usage_errors::exit_usage_error(format!("{}: image not known", image));
+    }
 
     let base_dir = directory
         .map(PathBuf::from)
@@ -34072,6 +36256,29 @@ pub fn handle_context(args: cli::ContextSubcommands) -> Result<()> {
             if data.contexts.contains_key(&name) {
                 return Err(anyhow!("context \"{}\" already exists", name));
             }
+            let docker = docker.map(|d| {
+                // Docker context syntax is host=<url>[,ca=..][,cert=..][,key=..];
+                // store only the host URL as the endpoint.
+                let mut host: Option<String> = None;
+                for part in d.split(',') {
+                    if let Some((k, v)) = part.split_once('=') {
+                        if k.trim() == "host" {
+                            host = Some(v.trim().to_string());
+                        }
+                    }
+                }
+                host.unwrap_or(d)
+            });
+            if let Some(ep) = &docker {
+                let scheme = ep.split("://").next().unwrap_or("");
+                if !ep.contains("://") || !matches!(scheme, "unix" | "tcp" | "ssh" | "npipe") {
+                    return Err(anyhow!(
+                        "invalid context host {:?}: unsupported scheme {:?}",
+                        ep,
+                        scheme
+                    ));
+                }
+            }
             let (target_desc, target_ep) = if let Some(from_ctx_name) = from {
                 if let Some(src) = data.contexts.get(&from_ctx_name) {
                     (
@@ -34377,20 +36584,10 @@ fn build_manifest_descriptors_for_source(
         )];
     }
 
-    let fallback_digest = format!(
-        "sha256:{}",
-        hex::encode(Sha256::digest(clean_src.as_bytes()))
-    );
-    let base = serde_json::json!({
-        "mediaType": "application/vnd.oci.image.manifest.v1+json",
-        "size": 527,
-        "digest": fallback_digest,
-        "platform": {
-            "architecture": "amd64",
-            "os": "linux"
-        }
-    });
-    vec![apply_platform_and_annotations(base, "linux", "amd64")]
+    // Unknown image: no descriptors. Callers error instead of storing a
+    // fabricated manifest entry for an image that does not exist
+    // (cycle 23).
+    Vec::new()
 }
 
 /// Build an OCI image manifest from a locally stored image record: full
@@ -34661,6 +36858,12 @@ pub async fn handle_manifest(
                     None,
                     &empty_ann,
                 );
+                if descs.is_empty() {
+                    cli::usage_errors::exit_usage_error(format!(
+                        "image {:?} not known: pull or build it before adding it to a manifest",
+                        src
+                    ));
+                }
                 manifests_arr.extend(descs);
             }
 
@@ -35579,6 +37782,12 @@ pub async fn handle_manifest(
                             variant.as_deref(),
                             &parsed_annotations,
                         );
+                        if descs.is_empty() {
+                            cli::usage_errors::exit_usage_error(format!(
+                                "image {:?} not known: pull or build it before adding it to a manifest",
+                                src
+                            ));
+                        }
                         if let Some(img) = find_image_with_shortname(&store, &src, None) {
                             for d in &mut descs {
                                 if let Some(obj) = d.as_object_mut() {
@@ -35604,8 +37813,88 @@ pub async fn handle_manifest(
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn cycle22_expose_validation_and_expansion() {
+        assert_eq!(
+            expand_expose_spec("8080").unwrap(),
+            vec!["8080/tcp".to_string()]
+        );
+        assert_eq!(
+            expand_expose_spec("8000-8002/udp").unwrap(),
+            vec![
+                "8000/udp".to_string(),
+                "8001/udp".to_string(),
+                "8002/udp".to_string()
+            ]
+        );
+        assert!(expand_expose_spec("abc").is_err());
+        assert!(expand_expose_spec("99999").is_err());
+        assert!(expand_expose_spec("0").is_err());
+        assert!(expand_expose_spec("80/bogusproto").is_err());
+        assert!(expand_expose_spec("8002-8000").is_err());
+    }
+
+    #[test]
+    fn cycle22_cpuset_and_volume_option_validation() {
+        assert!(validate_cpuset_value("--cpuset-cpus", "0").is_ok());
+        assert!(validate_cpuset_value("--cpuset-cpus", "abc").is_err());
+        assert!(validate_cpuset_value("--cpuset-cpus", "3-1").is_err());
+        assert!(validate_cpuset_value("--cpuset-mems", "abc").is_err());
+        assert!(validate_volume_option_tokens("/tmp:/mnt:ro,Z").is_ok());
+        assert!(validate_volume_option_tokens("named:/mnt:nocopy").is_ok());
+        assert!(validate_volume_option_tokens("/mnt").is_ok());
+        assert!(validate_volume_option_tokens("/tmp:/mnt:bogusopt").is_err());
+    }
+
+    #[test]
+    fn cycle22_group_add_unknown_group_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("etc")).unwrap();
+        std::fs::write(dir.path().join("etc/group"), "wheel:x:10:\n").unwrap();
+        assert_eq!(
+            parse_group_add_gids(&["wheel".to_string()], Some(dir.path())).unwrap(),
+            vec![10]
+        );
+        assert_eq!(
+            parse_group_add_gids(&["12345".to_string()], Some(dir.path())).unwrap(),
+            vec![12345]
+        );
+        assert!(parse_group_add_gids(&["bogus-group-xyz".to_string()], Some(dir.path())).is_err());
+    }
     use super::*;
     use crate::oci::image::ImageConfig;
+
+    #[test]
+    fn cycle25_validation_helpers() {
+        assert!(validate_label_specs(&["=value".to_string()]).is_err());
+        assert!(validate_label_specs(&["good=1".to_string(), "bare".to_string()]).is_ok());
+        assert!(validate_network_alias("bad alias!").is_err());
+        assert!(validate_network_alias("web-1").is_ok());
+        assert!(validate_add_host_specs(&["foo:999.1.1.1".to_string()]).is_err());
+        assert!(validate_add_host_specs(&["foo:10.0.0.1".to_string()]).is_ok());
+        assert!(validate_dns_specs(&["999.1.1.1".to_string()]).is_err());
+        assert!(validate_dns_specs(&["8.8.8.8".to_string()]).is_ok());
+        assert!(validate_id_map_specs("--uidmap", &["bogus".to_string()]).is_err());
+        assert!(validate_id_map_specs("--uidmap", &["0:0".to_string()]).is_err());
+        assert!(validate_id_map_specs("--uidmap", &["0:1:1000".to_string()]).is_ok());
+        assert!(validate_entry_spec("--passwd-entry", "bogus", 7).is_err());
+        assert!(validate_entry_spec("--passwd-entry", "u:x:1000:1000::/home/u:/bin/sh", 7).is_ok());
+        assert!(validate_entry_spec("--group-entry", "g:x:1000:u", 4).is_ok());
+        assert!(validate_publish_protocols(&["18081:80/bogus".to_string()]).is_err());
+        assert!(validate_publish_protocols(&["18081:80/udp".to_string()]).is_ok());
+        assert!(validate_volume_specs(&["/tmp:/mnt:ro,rw".to_string()]).is_err());
+        assert!(validate_volume_specs(&["/nonexistent-xyz:/mnt".to_string()]).is_err());
+        assert!(validate_volume_specs(&["namedvol:/mnt:ro".to_string()]).is_ok());
+        // Duplicate destination wins over missing bind sources (statfs).
+        let dup = validate_volume_specs(&["/one:/data".to_string(), "/two:/data".to_string()])
+            .unwrap_err();
+        assert!(
+            dup.to_string().contains("duplicate mount destination"),
+            "{dup:#}"
+        );
+        assert!(validate_subid_name("--subuidname", "nonexistentuserxyz", "/etc/subuid").is_err());
+    }
 
     #[test]
     fn kill_rejects_non_running_containers() {
@@ -35620,6 +37909,51 @@ mod tests {
             let msg = kill_not_running_error(&status, "c8k1").unwrap();
             assert_eq!(msg, "container c8k1 is not running");
         }
+    }
+
+    #[test]
+    fn cycle23_cpu_memory_device_detach_dns_validation() {
+        assert!(validate_cpu_quota_period(Some(-1), Some(100_000)).is_ok());
+        assert!(validate_cpu_quota_period(Some(-999), None).is_err());
+        assert!(validate_cpu_quota_period(Some(0), None).is_err());
+        assert!(validate_cpu_quota_period(None, Some(100)).is_err());
+        assert!(validate_cpu_quota_period(None, Some(2_000_000)).is_err());
+
+        assert!(validate_memory_relations(Some("64m"), Some("128m"), Some("32m")).is_ok());
+        assert!(validate_memory_relations(Some("64m"), Some("-1"), None).is_ok());
+        assert!(validate_memory_relations(Some("128m"), Some("64m"), None).is_err());
+        assert!(validate_memory_relations(Some("64m"), None, Some("128m")).is_err());
+
+        assert!(validate_device_rate_limit("--device-read-bps", "/dev/null:1mb").is_ok());
+        assert!(validate_device_rate_limit("--device-read-bps", "/dev/null:bogus").is_err());
+        assert!(validate_device_rate_limit("--device-read-bps", "/dev/null").is_err());
+        assert!(validate_device_rate_limit("--device-write-iops", "/dev/null:-5").is_err());
+        assert!(
+            validate_device_rate_limit("--device-read-bps", "/nonexistent-dev-xyz:1mb").is_err()
+        );
+
+        assert!(validate_detach_keys("ctrl-p,ctrl-q").is_ok());
+        assert!(validate_detach_keys("bogus").is_err());
+        assert!(validate_detach_keys("ctrl-zz").is_err());
+
+        assert!(
+            validate_dns_search_and_options(&["example.com".to_string()], &["ndots:5".to_string()])
+                .is_ok()
+        );
+        assert!(validate_dns_search_and_options(&["bad domain!".to_string()], &[]).is_err());
+        assert!(validate_dns_search_and_options(&[], &[":::".to_string()]).is_err());
+        assert!(validate_dns_search_and_options(&[], &["ndots:abc".to_string()]).is_err());
+        assert!(validate_dns_search_and_options(&[], &["ndots:99".to_string()]).is_err());
+
+        assert!(validate_tmpfs_specs(&["/mnt:rw,size=10m".to_string()]).is_ok());
+        assert!(validate_tmpfs_specs(&["/mnt:bogusopt".to_string()]).is_err());
+        assert!(validate_tmpfs_specs(&["/mnt:size=bogus".to_string()]).is_err());
+
+        assert!(validate_build_platform("linux/amd64").is_ok());
+        assert!(validate_build_platform("linux/arm64/v8").is_ok());
+        assert!(validate_build_platform("linux/bogusarch").is_err());
+        assert!(validate_build_platform("windows/amd64").is_err());
+        assert!(validate_build_platform("bogus/arch/extra").is_err());
     }
 
     #[test]
@@ -35762,7 +38096,8 @@ mod tests {
                 "WORKDIR /app".to_string(),
                 "CMD [\"cat\", \"/hello.txt\"]".to_string(),
             ],
-        );
+        )
+        .unwrap();
         let env = cfg.env.unwrap();
         assert!(env.contains(&"IMPORTED=yes".to_string()), "{env:?}");
         assert!(env.contains(&"OTHER=2".to_string()), "{env:?}");
@@ -35779,6 +38114,26 @@ mod tests {
             cfg.cmd.unwrap(),
             vec!["cat".to_string(), "/hello.txt".to_string()]
         );
+    }
+
+    #[test]
+    fn cycle24_validation_rejects_bogus_values() {
+        assert!(valid_env_name("FOO_1"));
+        assert!(!valid_env_name(""));
+        assert!(!valid_env_name("=value"));
+        assert!(validate_env_entries(&["=value".to_string()], "--env").is_err());
+        assert!(validate_env_entries(&["FOO=bar".to_string()], "--env").is_ok());
+        assert!(validate_detach_keys_value("ctrl-p,ctrl-q").is_ok());
+        assert!(validate_detach_keys_value("bogus").is_err());
+        assert!(validate_detach_keys_value("ctrl-").is_err());
+        assert!(validate_cpuset_value("--cpuset-cpus", "0-1").is_ok());
+        assert!(validate_cpuset_value("--cpuset-cpus", "bogus").is_err());
+        assert!(validate_cpuset_value("--cpuset-cpus", "3-1").is_err());
+        let mut cfg = oci::image::ExecutionConfig::default();
+        assert!(apply_import_changes(&mut cfg, &["EXPOSE bogus".to_string()]).is_err());
+        assert!(apply_import_changes(&mut cfg, &["STOPSIGNAL BOGUS".to_string()]).is_err());
+        assert!(apply_import_changes(&mut cfg, &["ENV =value".to_string()]).is_err());
+        assert!(apply_import_changes(&mut cfg, &["EXPOSE 8080/udp".to_string()]).is_ok());
     }
 
     #[test]
@@ -35901,6 +38256,57 @@ mod tests {
         assert_eq!(
             log_opt_max_size_display(&args.log_opt),
             Some("400MB".to_string())
+        );
+    }
+
+    #[test]
+    #[test]
+    fn search_filters_match_stars_and_official() {
+        let f = vec!["stars=100000".to_string()];
+        assert!(!search_filter_matches(&f, 11587, true, false));
+        assert!(search_filter_matches(&f, 100000, true, false));
+        let f = vec!["is-official=true".to_string()];
+        assert!(search_filter_matches(&f, 1, true, false));
+        assert!(!search_filter_matches(&f, 1, false, false));
+        let f = vec!["is-automated=false".to_string()];
+        assert!(search_filter_matches(&f, 1, false, false));
+        assert!(!search_filter_matches(&f, 1, false, true));
+        assert!(search_filter_valid("stars=10"));
+        assert!(search_filter_valid("is-official"));
+        assert!(!search_filter_valid("bogus=1"));
+        assert!(!search_filter_valid("stars=abc"));
+    }
+
+    #[test]
+    fn log_details_prefix_uses_named_env_and_labels() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("labels.json"),
+            serde_json::json!(["det=labval"]).to_string(),
+        )
+        .unwrap();
+        let mut annotations = HashMap::new();
+        annotations.insert(
+            "boxr.log_env".to_string(),
+            serde_json::json!(["MYDETAIL"]).to_string(),
+        );
+        annotations.insert(
+            "boxr.log_label_names".to_string(),
+            serde_json::json!(["det"]).to_string(),
+        );
+        let mut spec: Spec = serde_json::from_value(serde_json::json!({
+            "ociVersion": "1.0.0",
+            "process": {"terminal": false, "user": {"uid": 0, "gid": 0},
+                        "args": ["echo"], "env": ["MYDETAIL=detailval"], "cwd": "/"},
+            "root": {"path": "rootfs", "readonly": false}, "mounts": []
+        }))
+        .unwrap();
+        spec.annotations = Some(annotations.clone());
+        let prefix = log_details_prefix(&annotations, Some(&spec), dir.path());
+        assert_eq!(prefix, "MYDETAIL=detailval,det=labval ");
+        assert_eq!(
+            log_details_prefix(&HashMap::new(), Some(&spec), dir.path()),
+            ""
         );
     }
 
@@ -36188,6 +38594,33 @@ mod tests {
         assert_eq!(parse_env_file_line("# comment"), None);
         assert_eq!(parse_env_file_line("   "), None);
         assert_eq!(parse_env_file_line("BARE_KEY").as_deref(), Some("BARE_KEY"));
+    }
+
+    #[test]
+    #[test]
+    fn cycle21_hostname_mac_userns_validation() {
+        assert!(is_valid_hostname("web-1"));
+        assert!(is_valid_hostname("web.example.com"));
+        assert!(!is_valid_hostname("-bad-"));
+        assert!(!is_valid_hostname("bad_name!"));
+        assert!(!is_valid_hostname("bad..name"));
+        assert!(!is_valid_hostname("-"));
+        assert!(is_valid_mac_address("02:42:ac:11:00:02"));
+        assert!(!is_valid_mac_address("bogus"));
+        assert!(!is_valid_mac_address("02:42:ac:11:00"));
+        assert!(!is_valid_mac_address("zz:42:ac:11:00:02"));
+        assert!(validate_userns_value("host").is_ok());
+        assert!(validate_userns_value("keep-id").is_ok());
+        assert!(validate_userns_value("keep-id:uid=1000,gid=1000").is_ok());
+        assert!(validate_userns_value("auto:size=65536").is_ok());
+        assert!(validate_userns_value("nomap").is_ok());
+        assert!(validate_userns_value("container:abc").is_ok());
+        assert!(validate_userns_value("ns:/proc/1/ns/user").is_ok());
+        assert!(validate_userns_value("bogus").is_err());
+        assert!(validate_userns_value("keep-id:uid=abc").is_err());
+        assert!(validate_userns_value("nomap:foo").is_err());
+        assert!(validate_userns_value("auto:size=abc").is_err());
+        assert!(validate_userns_value("container:").is_err());
     }
 
     #[test]

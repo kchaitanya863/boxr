@@ -481,6 +481,90 @@ fn tail_log_lines_with_ts(
     lines.split_off(lines.len() - n)
 }
 
+/// Reconstruct log lines keeping each line's stream and timestamp, in
+/// stored order. Partial records accumulate per stream, so an interleaved
+/// partial stdout record and stderr line do not merge into one line.
+pub fn reconstruct_k8s_lines_with_stream(
+    entries: &[K8sLogEntry],
+    include_trailing_partial: bool,
+) -> Vec<(bool, DateTime<FixedOffset>, Vec<u8>)> {
+    let mut lines: Vec<(bool, DateTime<FixedOffset>, Vec<u8>)> = Vec::new();
+    let mut partial_out: Vec<u8> = Vec::new();
+    let mut partial_err: Vec<u8> = Vec::new();
+    for e in entries {
+        let partial = if e.is_stderr {
+            &mut partial_err
+        } else {
+            &mut partial_out
+        };
+        if e.partial {
+            partial.extend_from_slice(&e.payload);
+            continue;
+        }
+        let mut line = std::mem::take(partial);
+        line.extend_from_slice(&e.payload);
+        for part in line.split(|b| *b == b'\n') {
+            if part.is_empty() && line.contains(&b'\n') {
+                continue;
+            }
+            lines.push((e.is_stderr, e.timestamp, part.to_vec()));
+        }
+    }
+    if include_trailing_partial {
+        if !partial_out.is_empty() {
+            if let Some(ts) = entries
+                .iter()
+                .rev()
+                .find(|e| !e.is_stderr)
+                .map(|e| e.timestamp)
+            {
+                lines.push((false, ts, partial_out));
+            }
+        }
+        if !partial_err.is_empty() {
+            if let Some(ts) = entries
+                .iter()
+                .rev()
+                .find(|e| e.is_stderr)
+                .map(|e| e.timestamp)
+            {
+                lines.push((true, ts, partial_err));
+            }
+        }
+    }
+    lines
+}
+
+fn write_stream_lines(
+    lines: &[(bool, DateTime<FixedOffset>, Vec<u8>)],
+    timestamps: bool,
+    details_prefix: &str,
+) -> Result<()> {
+    // Write line by line, flushing each, so stdout and stderr lines keep
+    // their stored interleaving when both go to the same terminal or file,
+    // while still landing on their own streams when separated.
+    for (is_stderr, ts, line) in lines {
+        let mut text = String::new();
+        if timestamps {
+            text.push_str(&ts.to_rfc3339_opts(chrono::SecondsFormat::Nanos, false));
+            text.push(' ');
+        }
+        text.push_str(details_prefix);
+        text.push_str(&String::from_utf8_lossy(line));
+        text.push('\n');
+        if *is_stderr {
+            let mut err = std::io::stderr();
+            err.write_all(text.as_bytes())?;
+            err.flush()?;
+        } else {
+            let mut out = std::io::stdout();
+            out.write_all(text.as_bytes())?;
+            out.flush()?;
+        }
+    }
+    Ok(())
+}
+
 pub fn format_log_lines_timestamped(lines: &[(DateTime<FixedOffset>, Vec<u8>)]) -> String {
     let mut out = String::new();
     for (i, (ts, line)) in lines.iter().enumerate() {
@@ -702,6 +786,24 @@ pub fn wait_k8s_log_quiescent(bundle_path: &Path) {
     }
 }
 
+/// Prefix every line of log text with the `--details` prefix.
+fn prefix_log_text(text: &str, prefix: &str) -> String {
+    if prefix.is_empty() || text.is_empty() {
+        return text.to_string();
+    }
+    let trailing_newline = text.ends_with('\n');
+    let mut out = text
+        .trim_end_matches('\n')
+        .split('\n')
+        .map(|line| format!("{prefix}{line}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    if trailing_newline {
+        out.push('\n');
+    }
+    out
+}
+
 pub fn stream_k8s_container_logs(
     path: &Path,
     since: Option<&str>,
@@ -709,52 +811,41 @@ pub fn stream_k8s_container_logs(
     tail: Option<usize>,
     follow: bool,
     timestamps: bool,
+    details_prefix: &str,
     mut is_running: impl FnMut() -> bool,
 ) -> Result<()> {
     validate_logs_time_filters(since, until)?;
-    let print_lines = |lines: &[Vec<u8>]| -> Result<()> {
-        if lines.is_empty() {
-            return Ok(());
-        }
-        write_log_text_opts(&format_log_lines(lines), timestamps, true)
+    let print_lines = |lines: &[(bool, DateTime<FixedOffset>, Vec<u8>)]| -> Result<()> {
+        write_stream_lines(lines, timestamps, details_prefix)
     };
 
     if !follow {
         if is_k8s_log_path(path) {
             let entries = filter_k8s_entries_opts(read_k8s_log_entries(path)?, since, until);
-            if entries.iter().any(|e| e.is_stderr || e.stream == "stderr")
-                && since.is_none()
-                && until.is_none()
-                && tail.is_none()
-                && !timestamps
-            {
-                let mut out_entries = Vec::new();
-                let mut err_entries = Vec::new();
-                for e in entries {
-                    if e.is_stderr || e.stream == "stderr" {
-                        err_entries.push(e);
-                    } else {
-                        out_entries.push(e);
-                    }
+            let mut lines = reconstruct_k8s_lines_with_stream(&entries, true);
+            if let Some(n) = tail {
+                if n == 0 {
+                    lines.clear();
+                } else if lines.len() > n {
+                    lines = lines.split_off(lines.len() - n);
                 }
-                let out_lines = expand_embedded_newlines(reconstruct_k8s_lines(&out_entries));
-                let err_lines = expand_embedded_newlines(reconstruct_k8s_lines(&err_entries));
-                if !out_lines.is_empty() {
-                    write_log_text_opts(&format_log_lines(&out_lines), false, true)?;
-                }
-                if !err_lines.is_empty() {
-                    let err_text = format_log_lines(&err_lines);
-                    let mut stderr = std::io::stderr();
-                    stderr.write_all(err_text.as_bytes())?;
-                    if !err_text.ends_with('\n') {
-                        stderr.write_all(b"\n")?;
-                    }
-                    stderr.flush()?;
-                }
-                return Ok(());
             }
+            return write_stream_lines(&lines, timestamps, details_prefix);
         }
         let text = read_log_output_opts(path, since, until, tail, timestamps)?;
+        // With timestamps each line already starts with its timestamp;
+        // the details prefix goes after it, like Docker.
+        let text = if timestamps && !details_prefix.is_empty() {
+            text.lines()
+                .map(|line| match line.split_once(' ') {
+                    Some((ts, rest)) => format!("{ts} {details_prefix}{rest}"),
+                    None => format!("{details_prefix}{line}"),
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        } else {
+            prefix_log_text(&text, details_prefix)
+        };
         return write_log_text_opts(&text, false, false);
     }
 
@@ -799,19 +890,27 @@ pub fn stream_k8s_container_logs(
         if since.is_some() {
             let new_entries: Vec<K8sLogEntry> =
                 entries.into_iter().skip(initial_entry_count).collect();
-            let new_lines = tail_log_lines(
-                expand_embedded_newlines(reconstruct_k8s_lines_opts(&new_entries, !running)),
-                tail,
-            );
+            let mut new_lines = reconstruct_k8s_lines_with_stream(&new_entries, !running);
+            if let Some(n) = tail {
+                if n == 0 {
+                    new_lines.clear();
+                } else if new_lines.len() > n {
+                    new_lines = new_lines.split_off(new_lines.len() - n);
+                }
+            }
             if printed_since_lines < new_lines.len() {
                 print_lines(&new_lines[printed_since_lines..])?;
                 printed_since_lines = new_lines.len();
             }
         } else {
-            let lines = tail_log_lines(
-                expand_embedded_newlines(reconstruct_k8s_lines_opts(&entries, !running)),
-                tail,
-            );
+            let mut lines = reconstruct_k8s_lines_with_stream(&entries, !running);
+            if let Some(n) = tail {
+                if n == 0 {
+                    lines.clear();
+                } else if lines.len() > n {
+                    lines = lines.split_off(lines.len() - n);
+                }
+            }
             if printed_lines < lines.len() {
                 print_lines(&lines[printed_lines..])?;
                 printed_lines = lines.len();
@@ -828,6 +927,13 @@ pub fn stream_k8s_container_logs(
 }
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn prefix_log_text_prefixes_every_line() {
+        assert_eq!(super::prefix_log_text("a\nb\n", "k=v "), "k=v a\nk=v b\n");
+        assert_eq!(super::prefix_log_text("a", "k=v "), "k=v a");
+        assert_eq!(super::prefix_log_text("a\n", ""), "a\n");
+        assert_eq!(super::prefix_log_text("", "k=v "), "");
+    }
     use super::*;
     use std::io::Write;
     use tempfile::NamedTempFile;
@@ -897,6 +1003,57 @@ mod tests {
         assert!(
             String::from_utf8_lossy(lines.last().unwrap()).contains("line-29"),
             "newest line retained"
+        );
+    }
+
+    #[test]
+    fn test_reconstruct_lines_with_stream_keeps_interleaving() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test-ctr.log");
+        let ts = "2026-10-28T16:03:41.284873688+00:00";
+        std::fs::write(
+            &path,
+            format!(
+                "{ts} stdout F out1\n{ts} stderr F err1\n{ts} stdout F out2\n{ts} stderr F err2\n"
+            ),
+        )
+        .unwrap();
+        let entries = read_k8s_log_entries(&path).unwrap();
+        let lines = reconstruct_k8s_lines_with_stream(&entries, true);
+        let got: Vec<(bool, String)> = lines
+            .iter()
+            .map(|(is_err, _, l)| (*is_err, String::from_utf8_lossy(l).to_string()))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                (false, "out1".to_string()),
+                (true, "err1".to_string()),
+                (false, "out2".to_string()),
+                (true, "err2".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_reconstruct_lines_with_stream_partial_per_stream() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test-ctr.log");
+        let ts = "2026-10-28T16:03:41.284873688+00:00";
+        std::fs::write(
+            &path,
+            format!("{ts} stdout P part\n{ts} stderr F err\n{ts} stdout F ial\n"),
+        )
+        .unwrap();
+        let entries = read_k8s_log_entries(&path).unwrap();
+        let lines = reconstruct_k8s_lines_with_stream(&entries, true);
+        let got: Vec<(bool, String)> = lines
+            .iter()
+            .map(|(is_err, _, l)| (*is_err, String::from_utf8_lossy(l).to_string()))
+            .collect();
+        assert_eq!(
+            got,
+            vec![(true, "err".to_string()), (false, "partial".to_string())]
         );
     }
 

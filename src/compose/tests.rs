@@ -165,7 +165,7 @@ services:
     assert_eq!(net_store.find(net_name).unwrap().containers.len(), 2);
 
     // Run compose down
-    proj.down(false).unwrap();
+    proj.down(false, None).unwrap();
 
     // Project network must be removed and not left behind
     assert!(
@@ -1029,4 +1029,29 @@ services:
         .select_build_services(&s(&["web", "nope"]))
         .unwrap_err();
     assert_eq!(err.to_string(), "no such service: nope");
+}
+
+#[test]
+fn depends_on_restart_true_is_detected() {
+    let project = ComposeProject::from_str(
+        "services:\n  db:\n    image: alpine\n  app:\n    image: alpine\n    depends_on:\n      db:\n        condition: service_started\n        restart: true\n  plain:\n    image: alpine\n    depends_on:\n      - db\n",
+        "c20test",
+    )
+    .unwrap();
+    let app = &project.compose.services["app"];
+    assert!(app.depends_on.as_ref().unwrap().restart_on_dependency("db"));
+    assert!(
+        !app.depends_on
+            .as_ref()
+            .unwrap()
+            .restart_on_dependency("other")
+    );
+    let plain = &project.compose.services["plain"];
+    assert!(
+        !plain
+            .depends_on
+            .as_ref()
+            .unwrap()
+            .restart_on_dependency("db")
+    );
 }

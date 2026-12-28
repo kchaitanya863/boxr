@@ -291,6 +291,20 @@ impl PodStore {
                 .filter(|n| !n.is_empty())
                 .unwrap_or_else(|| format!("pod-{}", &random_id[..6]));
 
+            if !pod_name
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphanumeric())
+                || !pod_name
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '.')
+            {
+                return Err(anyhow!(
+                    "Invalid pod name '{}': names must match [a-zA-Z0-9][a-zA-Z0-9_.-]*: invalid argument",
+                    pod_name
+                ));
+            }
+
             if data.pods.iter().any(|p| p.name == pod_name) {
                 return Err(anyhow!("Pod name '{}' already exists", pod_name));
             }

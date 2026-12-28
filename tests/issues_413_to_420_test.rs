@@ -320,7 +320,7 @@ services:
 
     assert!(net_store.find(net_name).is_some());
 
-    proj.down(false).unwrap();
+    proj.down(false, None).unwrap();
 
     assert!(
         net_store.find(net_name).is_none(),

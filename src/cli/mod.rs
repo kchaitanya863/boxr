@@ -358,6 +358,7 @@ pub fn preprocess_argv(argv: Vec<String>) -> Vec<String> {
     let is_start = sub_name == "start" || (sub_name == "container" && sub2_name == "start");
     let is_exec = sub_name == "exec" || (sub_name == "container" && sub2_name == "exec");
     let mut seen_positional_after_sub = false;
+    let mut exec_command_started = false;
     let sub_start = if sub_name == "container"
         && (sub2_name == "run" || sub2_name == "create" || sub2_name == "exec")
     {
@@ -772,6 +773,8 @@ pub fn preprocess_argv(argv: Vec<String>) -> Vec<String> {
                             | "--dns"
                             | "--dns-search"
                             | "--dns-option"
+                            | "--dns-opt"
+                            | "--detach-keys"
                             | "--device"
                             | "--cdi-spec-dir"
                             | "--tmpfs"
@@ -987,12 +990,55 @@ pub fn preprocess_argv(argv: Vec<String>) -> Vec<String> {
             i += skip;
             continue;
         }
+        if a == "--" && i > sub_start && (is_run_or_create || is_exec) {
+            // A user -- separator before the image/container, or directly
+            // after the exec container, ends option parsing and is not
+            // part of the command. The positional handling inserts its
+            // own -- after the image/container, so drop the user's.
+            // A -- after the run image or inside the exec command is a
+            // command argument and is kept. A -- that is a flag value
+            // (previous token takes a value) is also kept.
+            let prev = out.last().map(String::as_str).unwrap_or("");
+            let prev_takes_val = matches!(
+                prev,
+                "-e" | "--env"
+                    | "-p"
+                    | "--publish"
+                    | "-v"
+                    | "--volume"
+                    | "-w"
+                    | "--workdir"
+                    | "-m"
+                    | "--memory"
+                    | "-u"
+                    | "--user"
+                    | "-l"
+                    | "--label"
+                    | "--name"
+                    | "--hostname"
+                    | "--entrypoint"
+                    | "--network"
+                    | "--net"
+                    | "--pod"
+                    | "--restart"
+                    | "--pull"
+                    | "--platform"
+            );
+            if !prev_takes_val && (!seen_positional_after_sub || (is_exec && !exec_command_started))
+            {
+                i += 1;
+                continue;
+            }
+        }
         if !seen_positional_after_sub && is_run_or_create {
             out.extend(expand_combined_short_flags(a));
             i += 1;
             continue;
         }
         if seen_positional_after_sub && (is_run_or_create || is_exec) {
+            if is_exec {
+                exec_command_started = true;
+            }
             out.push(a.clone());
             i += 1;
             continue;
@@ -1398,5 +1444,45 @@ mod preprocess_tests {
             joined.contains("--cpu-rt-period 1000000 --cpu-rt-runtime 500000 alpine:latest"),
             "{joined}"
         );
+    }
+
+    #[test]
+    fn dashdash_separator_before_image_is_dropped() {
+        let argv: Vec<String> = ["boxr", "run", "--rm", "--", "alpine:latest", "echo", "hi"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let out = preprocess_argv(argv);
+        assert_eq!(out.join(" "), "boxr run --rm alpine:latest -- echo hi");
+    }
+
+    #[test]
+    fn dashdash_after_image_is_a_command_argument() {
+        let argv: Vec<String> = ["boxr", "run", "--rm", "alpine:latest", "--", "echo", "hi"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let out = preprocess_argv(argv);
+        assert_eq!(out.join(" "), "boxr run --rm alpine:latest -- -- echo hi");
+    }
+
+    #[test]
+    fn dashdash_separator_after_exec_container_is_dropped() {
+        let argv: Vec<String> = ["boxr", "exec", "myctr", "--", "echo", "hi"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let out = preprocess_argv(argv);
+        assert_eq!(out.join(" "), "boxr exec myctr -- echo hi");
+    }
+
+    #[test]
+    fn dashdash_inside_exec_command_is_kept() {
+        let argv: Vec<String> = ["boxr", "exec", "myctr", "echo", "--", "hi"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let out = preprocess_argv(argv);
+        assert_eq!(out.join(" "), "boxr exec myctr -- echo -- hi");
     }
 }

@@ -186,6 +186,9 @@ pub struct LoginArgs {
     pub compat_auth_file: Option<String>,
     #[arg(long = "secret")]
     pub secret: Option<String>,
+    /// Print the username currently logged in to the registry
+    #[arg(long = "get-login")]
+    pub get_login: bool,
     #[arg(value_name = "REGISTRY")]
     pub server: Option<String>,
 }
@@ -577,6 +580,9 @@ pub struct ComposeConfigArgs {
     /// Print image names used by services, one per line
     #[arg(long = "images")]
     pub images: bool,
+    /// Print profile names, one per line
+    #[arg(long = "profiles")]
+    pub profiles: bool,
     /// Only validate the configuration, print nothing
     #[arg(short = 'q', long = "quiet")]
     pub quiet: bool,
@@ -639,7 +645,8 @@ pub struct ComposeDownArgs {
     pub remove_orphans: bool,
     #[arg(long = "rmi")]
     pub rmi: Option<String>,
-    #[arg(long = "timeout")]
+    /// Seconds to wait for containers to stop before killing them
+    #[arg(short = 't', long = "timeout")]
     pub timeout: Option<String>,
 }
 
@@ -813,7 +820,17 @@ pub struct ComposeRunArgs {
 #[command(help_template = crate::cli::PODMAN_LEAF_HELP)]
 pub struct ComposePortArgs {
     pub service: String,
-    pub private_port: u16,
+    /// Private port, optionally with protocol (for example 8080/tcp)
+    pub private_port: String,
+    /// Print the private port for a published port instead
+    #[arg(long = "private")]
+    pub private: bool,
+    /// Restrict to a protocol (tcp or udp)
+    #[arg(long = "protocol")]
+    pub protocol: Option<String>,
+    /// Service replica index
+    #[arg(long = "index")]
+    pub index: Option<u32>,
 }
 
 #[derive(Args, Debug)]
