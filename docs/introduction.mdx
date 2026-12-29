@@ -1,0 +1,14 @@
+---
+title: "Introduction"
+description: "Learn what boxr is and how its rootless container engine works."
+---
+
+# boxr
+
+boxr is an OCI container engine and image builder written in Rust. It includes a Compose orchestrator and is designed to run containers rootless by default, without requiring a daemon or `sudo` for the default path.
+
+The current release is **v0.1.110**. boxr is in **Beta** and is maintained by a solo maintainer. The project is licensed under the **MIT License**.
+
+On Linux, boxr uses user namespaces and native kernel facilities. On macOS, it uses Apple's Virtualization.framework. An optional daemon provides a Docker Engine-compatible API; it is not required for ordinary CLI use.
+
+Start with [installation](/install) or go directly to the [quickstart](/quickstart). Detailed engineering notes remain available in the [architecture guide](ARCHITECTURE.md), [rootless guide](ROOTLESS.md), and [CLI reference](CLI_REFERENCE.md).

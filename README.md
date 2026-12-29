@@ -33,6 +33,15 @@ A fast, lightweight, production-grade **Open Container Initiative (OCI)** compli
 
 ## Architecture & Comprehensive Documentation
 
+Product documentation:
+- **[Introduction](docs/introduction.mdx)**: What boxr is, its current beta status, and the default runtime model.
+- **[Install](docs/install.mdx)** and **[Quickstart](docs/quickstart.mdx)**: Installation options and first commands.
+- **[Compatibility](docs/compatibility.mdx)**: Docker, Podman, and experimental CRI compatibility scope.
+- **[Compose](docs/compose.mdx)**, **[Networking](docs/networking.mdx)**, and **[Volumes](docs/volumes.mdx)**: Common workflows.
+- **[Rootless security](docs/security-rootless.mdx)** and **[Sentry](docs/sentry.mdx)**: Isolation model and optional error reporting.
+- **[Neon demo](docs/neon-demo.mdx)** and **[FAQ](docs/faq.mdx)**.
+- **[Contributing](docs/contributing.mdx)** and **[Code of Conduct](docs/code-of-conduct.mdx)**.
+
 Comprehensive engineering guides, architectural diagrams, and command manuals:
 - **[Architecture & Runtime Internals Guide](docs/ARCHITECTURE.md)**: Deep dive into the trampoline, storage hierarchy, and multi-platform hypervisor bridge.
 - **[Enterprise Runtimes & Hardening Guide](docs/ENTERPRISE_RUNTIMES.md)**: Privilege dropping, `/tmp` sticky `1777` permissions, POSIX `/dev/shm`, PID 1 init, and cgroups v2.

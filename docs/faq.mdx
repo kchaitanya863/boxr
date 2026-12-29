@@ -1,0 +1,30 @@
+---
+title: "FAQ"
+description: "Answers to common questions about boxr's runtime, compatibility, and reporting."
+---
+
+# FAQ
+
+## Is boxr production-ready?
+
+No production-readiness claim is made here. The current release, **v0.1.110**, is in **Beta**.
+
+## Does boxr need a daemon or sudo?
+
+The default CLI path does not require a daemon or `sudo`. boxr also provides an optional daemon API and background service.
+
+## Is Docker or Podman compatibility complete?
+
+Compatibility varies by command and feature. The CLI alias is optional and does not guarantee complete drop-in parity. See the [compatibility overview](/compatibility) and [parity matrix](PODMAN_PARITY.md).
+
+## Is the CRI endpoint Kubernetes-ready?
+
+No. The CRI endpoint is experimental and is not yet a Kubernetes-ready or CRI-conformant runtime. Historical **v0.1.75** results are labeled on the [compatibility page](/compatibility).
+
+## Is Sentry enabled by default?
+
+No. Error reporting is opt-in through `BOXR_SENTRY_DSN`; boxr does not bundle a DSN. See [Sentry reporting](/sentry).
+
+## Is the Neon stack demo production Neon?
+
+No. It is a miniature demo running under boxr, not production Neon.

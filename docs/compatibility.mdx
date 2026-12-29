@@ -1,0 +1,24 @@
+---
+title: "Compatibility"
+description: "Understand boxr's Docker, Podman, and experimental CRI support."
+---
+
+# Compatibility
+
+boxr provides Docker- and Podman-style CLI commands and an optional Docker Engine-compatible daemon API. This describes compatibility surfaces, not a guarantee that every workload or command behaves identically to Docker or Podman. See the [Podman parity matrix](PODMAN_PARITY.md) for the engineering test matrix.
+
+## Docker and Podman
+
+The README documents `boxr alias --install` and optional shell aliases for users who want Docker- or Podman-named commands to invoke boxr. Direct invocation with `boxr` is also supported. Compatibility varies by feature; do not treat the alias as a guarantee of complete drop-in parity.
+
+The optional daemon is started with `boxr daemon` and exposes documented Docker Engine API endpoints. The default CLI execution path does not require this daemon.
+
+## CRI and Kubernetes
+
+The CRI endpoint is experimental, Linux-only, and is **not yet a Kubernetes-ready or CRI-conformant runtime**. Its requirements and current limitations are detailed in the [README's CRI section](../README.md#experimental-cri-endpoint-linux).
+
+Historical results must not be read as current conformance claims: at **v0.1.75** (the source material does not specify a test date), critest reported **52 passed and 90 skipped**, with a k3s smoke test. These are version-specific results, not a claim of CRI conformance or production readiness.
+
+## Historical startup measurement
+
+The **121 ms median** and **157 ms p95** startup measurements are also from **v0.1.75**. The source material does not specify a test date or include a runtime comparison, so these are standalone historical measurements.

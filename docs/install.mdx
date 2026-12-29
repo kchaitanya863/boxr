@@ -1,0 +1,39 @@
+---
+title: "Install"
+description: "Install boxr using the release installer or Homebrew."
+---
+
+# Install boxr
+
+boxr is currently at **v0.1.110** and in Beta.
+
+## Linux and macOS
+
+The README's release installer installs the latest release:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/kchaitanya863/boxr/main/install.sh | sh
+```
+
+On macOS or Linux, install with Homebrew:
+
+```bash
+brew tap kchaitanya863/tap
+brew install boxr
+```
+
+The daemon is optional. To run it as a background service, the README documents:
+
+```bash
+brew services start boxr
+```
+
+## Windows
+
+The README documents this PowerShell installer:
+
+```powershell
+irm https://raw.githubusercontent.com/kchaitanya863/boxr/main/install.ps1 | iex
+```
+
+For other installation options and source builds, see the [installation section in README](../README.md#quick-start).
