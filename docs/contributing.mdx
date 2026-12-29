@@ -1,0 +1,18 @@
+---
+title: "Contributing"
+description: "Set up a development environment and contribute to boxr."
+---
+
+# Contributing
+
+boxr welcomes bug fixes, documentation improvements, performance work, and feature contributions. It is in Beta; contributors should preserve its rootless-by-default model and review the architectural invariants before changing runtime behavior.
+
+The project uses Rust. The [contributor guide](../CONTRIBUTING.md) documents prerequisites, development setup, formatting and test commands, pull request guidelines, and the MIT license.
+
+Start with the README's documented source build:
+
+```bash
+cargo install --path .
+```
+
+For architecture and runtime details, consult [Architecture](ARCHITECTURE.md), [Rootless Container Isolation](ROOTLESS.md), and [Networking](NETWORKING.md).

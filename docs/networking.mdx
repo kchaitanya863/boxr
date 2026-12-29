@@ -1,0 +1,25 @@
+---
+title: "Networking"
+description: "Choose a rootless network mode and publish container ports."
+---
+
+# Networking
+
+The default network mode is `auto`: boxr uses `pasta` when installed and otherwise falls back to its embedded Rust `usernet` stack. Other documented modes include `bridge`, `host`, and `none`. See the [networking engineering guide](NETWORKING.md) for implementation details.
+
+The following commands are documented in README:
+
+```bash
+boxr run --network pasta -p 8080:80 nginx:latest
+boxr run --network usernet -p 8080:80 nginx:latest
+boxr run --network none alpine ifconfig
+```
+
+To create a user-defined bridge network:
+
+```bash
+boxr network create my-net --subnet 172.30.0.0/16
+boxr network ls
+```
+
+Rootless networking behavior depends on the selected mode and platform. Consult the engineering guide for details.

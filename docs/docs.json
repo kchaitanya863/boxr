@@ -1,0 +1,47 @@
+{
+  "$schema": "https://mintlify.com/docs.json",
+  "name": "boxr",
+  "theme": "mint",
+  "colors": {
+    "primary": "#2563EB",
+    "light": "#60A5FA",
+    "dark": "#1D4ED8"
+  },
+  "navigation": {
+    "groups": [
+      {
+        "group": "Get started",
+        "pages": [
+          "introduction",
+          "install",
+          "quickstart"
+        ]
+      },
+      {
+        "group": "Use boxr",
+        "pages": [
+          "compose",
+          "networking",
+          "volumes"
+        ]
+      },
+      {
+        "group": "Reference",
+        "pages": [
+          "compatibility",
+          "security-rootless",
+          "sentry",
+          "neon-demo",
+          "faq"
+        ]
+      },
+      {
+        "group": "Community",
+        "pages": [
+          "contributing",
+          "code-of-conduct"
+        ]
+      }
+    ]
+  }
+}

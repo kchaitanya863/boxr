@@ -1,0 +1,19 @@
+---
+title: "Compose"
+description: "Start, inspect, log, and stop a multi-service Compose project."
+---
+
+# Compose
+
+boxr includes a Compose orchestrator for multi-service applications declared in `docker-compose.yml`. It resolves `depends_on` ordering, starts services, and supports status, logs, and teardown commands. See [Kubernetes and Compose engineering notes](KUBERNETES_AND_COMPOSE.md) for details and limitations.
+
+Run these README commands from the directory containing the Compose file:
+
+```bash
+boxr compose -f docker-compose.yml up -d
+boxr compose ps
+boxr compose logs
+boxr compose down
+```
+
+The README's example also includes `boxr compose down -v` to tear down and remove volumes.

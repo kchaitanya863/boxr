@@ -1,0 +1,12 @@
+---
+title: "Rootless security"
+description: "Learn about boxr's default unprivileged container execution model."
+---
+
+# Rootless by default
+
+The default boxr container path is designed to run without `sudo`, setuid helpers, or a background daemon. On Linux, boxr uses user namespaces and maps the unprivileged host user to container root inside the namespace. It drops dangerous capabilities and applies a default seccomp profile. These mechanisms do not make containers a substitute for evaluating workload-specific security requirements.
+
+On macOS, boxr runs Linux containers in an unprivileged Apple Virtualization.framework micro-VM. The runtime model differs by platform.
+
+For details about user namespace setup, UID/GID mappings, capabilities, seccomp, and platform differences, read [Rootless Container Isolation](ROOTLESS.md). The daemon and service are optional features; they are not required for the default CLI path.

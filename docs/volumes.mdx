@@ -1,0 +1,23 @@
+---
+title: "Volumes"
+description: "Create and manage persistent named volumes and container mounts."
+---
+
+# Volumes
+
+boxr supports local named volumes and host-directory bind mounts. The README demonstrates creating, listing, inspecting, and removing a named volume:
+
+```bash
+boxr volume create app-db
+boxr volume ls
+boxr volume inspect app-db
+boxr volume rm app-db
+```
+
+Mount a named volume when running a container:
+
+```bash
+boxr run -d --name web -p 8080:80 -v my-data:/data alpine /bin/sh -c "echo 'ready' > /data/status.txt; sleep 60"
+```
+
+For volume export/import and other operations, see the [CLI reference](CLI_REFERENCE.md#volumes).
